@@ -1,0 +1,120 @@
+"""Standalone training, adaptation, and Bloom expansion script for Sproutly."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from Sproutly.cli import run_train_pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create CLI argument parser for training and Bloom expansion."""
+    parser = argparse.ArgumentParser(description="Run Sproutly LoRA adaptation and Bloom loop.")
+    parser.add_argument("--config", type=str, default=None, help="Path to YAML or JSON config file.")
+    parser.add_argument(
+        "--task",
+        type=str,
+        choices=["image_cls", "text_cls"],
+        default="image_cls",
+        help="Task modality plugin.",
+    )
+    parser.add_argument(
+        "--label-mode",
+        type=str,
+        choices=["single_label", "multi_label"],
+        default="single_label",
+        help="Classification label mode.",
+    )
+    parser.add_argument("--data", type=str, default=None, help="Dataset path (ImageFolder, CSV, or JSONL).")
+    parser.add_argument("--seeds", type=str, default=None, help="Optional seed labels JSON/CSV/JSONL file.")
+    parser.add_argument("--backbone", type=str, default=None, help="Backbone model name.")
+    parser.add_argument(
+        "--adapt",
+        dest="adapt",
+        action="store_true",
+        default=None,
+        help="Enable unsupervised domain adaptation before Bloom loop.",
+    )
+    parser.add_argument(
+        "--no-adapt",
+        dest="adapt",
+        action="store_false",
+        help="Disable domain adaptation.",
+    )
+    parser.add_argument("--no-lora", action="store_true", help="Adapt full/head without LoRA adapters.")
+    parser.add_argument("--no-bloom", action="store_true", help="Skip Bloom expansion after adaptation.")
+    parser.add_argument("--output-dir", type=str, default=None, help="Directory for session, checkpoints, and exports.")
+    parser.add_argument("--assets-dir", type=str, default="Assets", help="Directory for visualization plots.")
+    parser.add_argument(
+        "--export-format",
+        type=str,
+        choices=["csv", "jsonl", "folder"],
+        default="csv",
+        help="Prediction export format.",
+    )
+    parser.add_argument("--smoke-test", action="store_true", help="Run fast synthetic CPU end-to-end smoke test.")
+    parser.add_argument("--visualize", action="store_true", help="Generate matplotlib summary plots in Assets/.")
+    parser.add_argument("--seed", type=int, default=42, help="Global random seed.")
+    parser.add_argument("--device", type=str, default="auto", help="Execution device (auto, cpu, cuda).")
+    parser.add_argument("--max-rounds", type=int, default=None, help="Override Bloom max_rounds.")
+    parser.add_argument("--text-col", type=str, default="text", help="Text/URI column for tabular datasets.")
+    parser.add_argument("--label-col", type=str, default="label", help="Label column for tabular datasets.")
+    parser.add_argument("--id-col", type=str, default="id", help="Sample ID column for tabular datasets.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
+    """Parse arguments and execute the Sproutly training pipeline."""
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
+    run_adapt = bool(args.smoke_test) if args.adapt is None else bool(args.adapt)
+    out_dir = args.output_dir or (f"Outputs/smoke_{args.task}" if args.smoke_test else f"Outputs/train_{args.task}")
+
+    result = run_train_pipeline(
+        task_name=args.task,
+        label_mode=args.label_mode,
+        config_path=args.config,
+        data_path=args.data,
+        seeds_path=args.seeds,
+        backbone_name=args.backbone,
+        adapt=run_adapt,
+        use_lora=not args.no_lora,
+        run_bloom=not args.no_bloom,
+        output_dir=out_dir,
+        assets_dir=args.assets_dir,
+        export_format=args.export_format,
+        smoke_test=args.smoke_test,
+        visualize=args.visualize,
+        seed=args.seed,
+        device=args.device,
+        max_rounds=args.max_rounds,
+        text_col=args.text_col,
+        label_col=args.label_col,
+        id_col=args.id_col,
+    )
+
+    if args.smoke_test:
+        adapt_res = result.get("adapt_result") or {}
+        train_res = adapt_res.get("train_result") or {}
+        final_loss = train_res.get("final_loss")
+        if final_loss is not None and not math.isfinite(float(final_loss)):
+            raise RuntimeError(f"Smoke test failed: non-finite loss {final_loss}")
+
+    bloom_res = result.get("bloom_result") or {}
+    print(
+        f"[train] task={result['task']} device={result['device']} "
+        f"samples={result['num_samples']} emb={result['embeddings_shape']} "
+        f"coverage={bloom_res.get('coverage', 0.0):.3f} exported={result.get('exported_path')}"
+    )
+    return result
+
+
+if __name__ == "__main__":
+    main()

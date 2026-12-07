@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import random
+from typing import Any, Callable, Mapping, Sequence
+
+from Sproutly.Core.schemas import LabelAssignment
+
+
+def _select_audit_batch(
+    candidates: Sequence[LabelAssignment],
+    sample_size: int,
+    boundary_ratio: float,
+    rng: random.Random,
+) -> list[LabelAssignment]:
+    """Select boundary-closest and random candidates for round auditing."""
+    if not candidates or sample_size <= 0:
+        return []
+
+    n_total = min(sample_size, len(candidates))
+    n_boundary = min(n_total, max(0, round(n_total * boundary_ratio)))
+
+    # Sort ascending by confidence so lowest-margin candidates are audited first.
+    ranked_indices = sorted(
+        range(len(candidates)),
+        key=lambda idx: (float(candidates[idx].confidence), candidates[idx].sample_id),
+    )
+    boundary_indices = ranked_indices[:n_boundary]
+    remaining_indices = ranked_indices[n_boundary:]
+
+    n_random = n_total - len(boundary_indices)
+    random_indices = rng.sample(remaining_indices, k=n_random) if n_random > 0 and remaining_indices else []
+
+    selected_indices = boundary_indices + random_indices
+    return [candidates[idx] for idx in selected_indices]
+
+
+class BaseAuditor(ABC):
+    """Abstract base class for round auditors in the Bloom loop."""
+
+    def __init__(self) -> None:
+        self.total_human_queries: int = 0
+        self.audit_history: list[dict[str, Any]] = []
+
+    @abstractmethod
+    def audit(
+        self,
+        candidates: Sequence[LabelAssignment],
+        round_idx: int,
+    ) -> tuple[list[LabelAssignment], float]:
+        """Audit a batch of candidate assignments and return (reviewed_assignments, error_rate)."""
+
+
+class OracleAuditor(BaseAuditor):
+    """Automated auditor backed by ground-truth labels for simulation and benchmarking."""
+
+    def __init__(
+        self,
+        ground_truth: Mapping[str, Sequence[str]],
+        sample_size: int = 16,
+        boundary_ratio: float = 0.5,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        if sample_size < 0:
+            raise ValueError("sample_size must be non-negative.")
+        if not 0.0 <= boundary_ratio <= 1.0:
+            raise ValueError("boundary_ratio must be within [0.0, 1.0].")
+
+        self.ground_truth: dict[str, list[str]] = {
+            sid: list(labels) for sid, labels in ground_truth.items()
+        }
+        self.sample_size = sample_size
+        self.boundary_ratio = boundary_ratio
+        self.seed = seed
+        self._rng = random.Random(seed)
+
+    def audit(
+        self,
+        candidates: Sequence[LabelAssignment],
+        round_idx: int,
+    ) -> tuple[list[LabelAssignment], float]:
+        """Sample boundary and random candidates, verify against ground truth, and track query cost."""
+        selected = _select_audit_batch(candidates, self.sample_size, self.boundary_ratio, self._rng)
+        if not selected:
+            return [], 0.0
+
+        reviewed: list[LabelAssignment] = []
+        errors = 0
+        for cand in selected:
+            if cand.sample_id in self.ground_truth:
+                gt_labels = list(self.ground_truth[cand.sample_id])
+                if set(cand.labels) != set(gt_labels):
+                    errors += 1
+                reviewed.append(
+                    LabelAssignment(
+                        sample_id=cand.sample_id,
+                        labels=gt_labels,
+                        source="oracle",
+                        round_idx=round_idx,
+                        confidence=1.0,
+                        status="reviewed" if gt_labels else "unknown",
+                    )
+                )
+            else:
+                reviewed.append(
+                    LabelAssignment(
+                        sample_id=cand.sample_id,
+                        labels=list(cand.labels),
+                        source="oracle",
+                        round_idx=round_idx,
+                        confidence=float(cand.confidence),
+                        status="reviewed" if cand.labels else "unknown",
+                    )
+                )
+
+        self.total_human_queries += len(selected)
+        error_rate = float(errors / len(selected))
+        self.audit_history.append(
+            {
+                "round_idx": round_idx,
+                "audited_count": len(selected),
+                "errors": errors,
+                "error_rate": error_rate,
+                "total_human_queries": self.total_human_queries,
+            }
+        )
+        return reviewed, error_rate
+
+
+class InteractiveCallbackAuditor(BaseAuditor):
+    """Auditor delegating candidate verification to an interactive UI or user callback."""
+
+    def __init__(
+        self,
+        callback: Callable[
+            [list[LabelAssignment], int],
+            tuple[list[LabelAssignment], float] | list[LabelAssignment],
+        ]
+        | None = None,
+        sample_size: int = 16,
+        boundary_ratio: float = 0.5,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        if sample_size < 0:
+            raise ValueError("sample_size must be non-negative.")
+        if not 0.0 <= boundary_ratio <= 1.0:
+            raise ValueError("boundary_ratio must be within [0.0, 1.0].")
+
+        self.callback = callback
+        self.sample_size = sample_size
+        self.boundary_ratio = boundary_ratio
+        self.seed = seed
+        self._rng = random.Random(seed)
+
+    def audit(
+        self,
+        candidates: Sequence[LabelAssignment],
+        round_idx: int,
+    ) -> tuple[list[LabelAssignment], float]:
+        """Select an audit batch and pass it to the interactive callback."""
+        selected = _select_audit_batch(candidates, self.sample_size, self.boundary_ratio, self._rng)
+        if not selected:
+            return [], 0.0
+
+        if self.callback is None:
+            reviewed = [
+                LabelAssignment(
+                    sample_id=cand.sample_id,
+                    labels=list(cand.labels),
+                    source="interactive",
+                    round_idx=round_idx,
+                    confidence=1.0 if cand.labels else 0.0,
+                    status="reviewed" if cand.labels else "unknown",
+                )
+                for cand in selected
+            ]
+            error_rate = 0.0
+        else:
+            result = self.callback(selected, round_idx)
+            if isinstance(result, tuple):
+                reviewed, raw_err = result
+                error_rate = float(raw_err)
+            else:
+                reviewed = list(result)
+                reviewed_map = {item.sample_id: set(item.labels) for item in reviewed}
+                mismatches = sum(
+                    1
+                    for cand in selected
+                    if cand.sample_id in reviewed_map and reviewed_map[cand.sample_id] != set(cand.labels)
+                )
+                error_rate = float(mismatches / len(selected))
+
+        self.total_human_queries += len(selected)
+        self.audit_history.append(
+            {
+                "round_idx": round_idx,
+                "audited_count": len(selected),
+                "error_rate": error_rate,
+                "total_human_queries": self.total_human_queries,
+            }
+        )
+        return list(reviewed), error_rate

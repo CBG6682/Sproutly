@@ -1,0 +1,41 @@
+enabled: true
+
+vision:
+  objective: "simmim"
+  patch_size: 16
+  mask_ratio_start: 0.40
+  mask_ratio_end: 0.75
+  mae_decoder_dim: 192
+  mae_decoder_depth: 2
+  mae_decoder_heads: 3
+
+nlp:
+  objective: "mlm"
+  mlm_probability: 0.15
+  simcse_temperature: 0.05
+  tsdae_delete_prob: 0.30
+
+lora:
+  rank: 8
+  alpha: 16
+  dropout: 0.05
+  target_modules: null
+
+training:
+  epochs: 3
+  batch_size: 16
+  lr: 1.0e-4
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  grad_accum_steps: 1
+  max_grad_norm: 1.0
+  amp_dtype: "auto"
+  seed: 42
+
+guard:
+  max_silhouette_samples: 2048
+  knn_k: 10
+  min_knn_stability: 0.45
+  max_silhouette_drop: 0.05
+  min_effective_rank_ratio: 0.50
+  max_loso_drop: 0.05

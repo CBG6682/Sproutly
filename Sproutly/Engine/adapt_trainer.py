@@ -1,0 +1,363 @@
+from __future__ import annotations
+
+import inspect
+import math
+from pathlib import Path
+from typing import Any, Mapping
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from Sproutly.Core.hardware import resolve_amp_dtype
+from Sproutly.Core.schemas import AdaptConfig
+from Sproutly.Utils.repro import get_rng_state, seed_everything, set_rng_state
+
+
+def _build_cosine_warmup_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    warmup_steps: int,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Create a linear-warmup + cosine-decay LR scheduler."""
+    total_steps = max(1, total_steps)
+    warmup_steps = max(0, min(warmup_steps, total_steps))
+
+    def lr_lambda(current_step: int) -> float:
+        if warmup_steps > 0 and current_step < warmup_steps:
+            return float(current_step + 1) / float(warmup_steps)
+        if total_steps <= warmup_steps:
+            return 1.0
+        progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        return max(0.0, 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def _move_batch_to_device(
+    batch: Mapping[str, Any],
+    device: torch.device,
+) -> dict[str, Any]:
+    """Move tensor entries in a batch dictionary onto the target device."""
+    moved: dict[str, Any] = {}
+    non_blocking = device.type == "cuda"
+    for key, val in batch.items():
+        if isinstance(val, torch.Tensor):
+            moved[key] = val.to(device=device, non_blocking=non_blocking)
+        else:
+            moved[key] = val
+    return moved
+
+
+def _forward_wrapper(
+    wrapper: nn.Module,
+    batch: Mapping[str, Any],
+    progress: float,
+    accepts_progress: bool,
+) -> torch.Tensor:
+    """Dispatch vision or text batch fields into wrapper.forward and return scalar loss."""
+    if "pixel_values" in batch:
+        kwargs: dict[str, Any] = {"pixel_values": batch["pixel_values"]}
+        if accepts_progress:
+            kwargs["progress"] = progress
+        outputs = wrapper(**kwargs)
+    elif "input_ids" in batch:
+        kwargs = {"input_ids": batch["input_ids"]}
+        if "attention_mask" in batch and batch["attention_mask"] is not None:
+            kwargs["attention_mask"] = batch["attention_mask"]
+        else:
+            kwargs["attention_mask"] = torch.ones_like(batch["input_ids"], dtype=torch.long)
+        for opt_key in ("labels", "noisy_input_ids", "noisy_attention_mask"):
+            if opt_key in batch and batch[opt_key] is not None:
+                kwargs[opt_key] = batch[opt_key]
+        outputs = wrapper(**kwargs)
+    else:
+        raise ValueError(
+            f"Unsupported batch keys {list(batch.keys())}; expected 'pixel_values' or 'input_ids'."
+        )
+
+    if isinstance(outputs, Mapping):
+        if "loss" not in outputs:
+            raise KeyError("Wrapper forward output dict must contain a 'loss' key.")
+        loss = outputs["loss"]
+    elif isinstance(outputs, torch.Tensor):
+        loss = outputs
+    else:
+        raise TypeError(f"Unsupported wrapper forward return type: {type(outputs).__name__}.")
+
+    return loss.float()
+
+
+class LoRAAdaptTrainer:
+    """Mixed-precision LoRA domain adaptation trainer with full checkpoint resume."""
+
+    @staticmethod
+    def save_checkpoint(
+        path: str | Path,
+        wrapper: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler.LRScheduler,
+        scaler: torch.amp.GradScaler,
+        *,
+        epoch: int,
+        next_epoch: int,
+        next_batch_idx: int,
+        step: int,
+        history: dict[str, list[float]],
+        amp_dtype: str,
+    ) -> Path:
+        """Persist model, optimizer, scheduler, scaler, progress, and RNG state."""
+        ckpt_path = Path(path)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "model": wrapper.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "scaler": scaler.state_dict(),
+            "epoch": int(epoch),
+            "next_epoch": int(next_epoch),
+            "next_batch_idx": int(next_batch_idx),
+            "step": int(step),
+            "rng_state": get_rng_state(),
+            "history": history,
+            "amp_dtype": amp_dtype,
+        }
+        torch.save(payload, ckpt_path)
+        return ckpt_path
+
+    @staticmethod
+    def load_checkpoint(
+        path: str | Path,
+        wrapper: nn.Module,
+        optimizer: torch.optim.Optimizer | None = None,
+        scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+        scaler: torch.amp.GradScaler | None = None,
+        device: str | torch.device = "cpu",
+        restore_rng: bool = True,
+    ) -> dict[str, Any]:
+        """Restore training states from a saved checkpoint onto target device."""
+        ckpt_path = Path(path)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+
+        torch_device = torch.device(device)
+        payload = torch.load(ckpt_path, map_location=torch_device, weights_only=False)
+
+        wrapper.load_state_dict(payload["model"])
+        if optimizer is not None and "optimizer" in payload:
+            optimizer.load_state_dict(payload["optimizer"])
+        if scheduler is not None and "scheduler" in payload:
+            scheduler.load_state_dict(payload["scheduler"])
+        if scaler is not None and payload.get("scaler"):
+            scaler.load_state_dict(payload["scaler"])
+        if restore_rng and "rng_state" in payload:
+            set_rng_state(payload["rng_state"])
+
+        return payload
+
+    def train(
+        self,
+        wrapper: nn.Module,
+        dataloader: DataLoader,
+        adapt_cfg: AdaptConfig,
+        device: str = "cpu",
+        amp_dtype: str = "auto",
+        checkpoint_dir: Path | str | None = None,
+        resume_from: Path | str | None = None,
+        smoke_test: bool = False,
+    ) -> dict[str, Any]:
+        """Run domain adaptation training loop and return metrics/checkpoint metadata."""
+        torch_device = torch.device(device)
+        effective_amp = adapt_cfg.training.amp_dtype if amp_dtype == "auto" else amp_dtype
+        resolved_amp = resolve_amp_dtype(effective_amp, torch_device.type)
+        use_amp = resolved_amp is not None and torch_device.type == "cuda"
+        use_scaler = use_amp and resolved_amp == torch.float16
+
+        if resume_from is None:
+            seed_everything(adapt_cfg.training.seed)
+
+        wrapper.to(torch_device)
+        trainable_params = [p for p in wrapper.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise ValueError("No trainable parameters found in adaptation wrapper.")
+
+        num_batches = len(dataloader)
+        if num_batches == 0:
+            raise ValueError("Adaptation dataloader is empty.")
+
+        max_epochs = 1 if smoke_test else max(1, adapt_cfg.training.epochs)
+        max_batches_per_epoch = min(2, num_batches) if smoke_test else num_batches
+        grad_accum = max(1, adapt_cfg.training.grad_accum_steps)
+        steps_per_epoch = max(1, math.ceil(max_batches_per_epoch / grad_accum))
+        total_steps = max(1, max_epochs * steps_per_epoch)
+        warmup_steps = int(round(total_steps * adapt_cfg.training.warmup_ratio))
+
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=adapt_cfg.training.lr,
+            weight_decay=adapt_cfg.training.weight_decay,
+        )
+        scheduler = _build_cosine_warmup_scheduler(
+            optimizer,
+            total_steps=total_steps,
+            warmup_steps=warmup_steps,
+        )
+        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+        history: dict[str, list[float]] = {
+            "train_loss": [],
+            "step_losses": [],
+            "grad_norms": [],
+            "lrs": [],
+        }
+        start_epoch = 0
+        start_batch_idx = 0
+        global_step = 0
+        last_ckpt_path: Path | None = None
+
+        if resume_from is not None:
+            payload = self.load_checkpoint(
+                resume_from,
+                wrapper=wrapper,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                device=torch_device,
+                restore_rng=True,
+            )
+            start_epoch = int(payload.get("next_epoch", int(payload.get("epoch", 0)) + 1))
+            start_batch_idx = int(payload.get("next_batch_idx", 0))
+            global_step = int(payload.get("step", 0))
+            loaded_hist = payload.get("history")
+            if isinstance(loaded_hist, dict):
+                for k in history:
+                    if k in loaded_hist:
+                        history[k] = [float(v) for v in loaded_hist[k]]
+
+        forward_params = inspect.signature(wrapper.forward).parameters
+        accepts_progress = "progress" in forward_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in forward_params.values()
+        )
+
+        wrapper.train()
+        total_batches_all = max(1, max_epochs * max_batches_per_epoch)
+
+        for epoch in range(start_epoch, max_epochs):
+            optimizer.zero_grad(set_to_none=True)
+            epoch_loss_sum = 0.0
+            epoch_batches = 0
+            window_loss_sum = 0.0
+            window_batches = 0
+
+            for batch_idx, raw_batch in enumerate(dataloader):
+                if batch_idx >= max_batches_per_epoch:
+                    break
+                if epoch == start_epoch and batch_idx < start_batch_idx:
+                    continue
+
+                batch = _move_batch_to_device(raw_batch, torch_device)
+                global_batch_idx = epoch * max_batches_per_epoch + batch_idx
+                progress = (
+                    float(global_batch_idx) / float(max(1, total_batches_all - 1))
+                    if total_batches_all > 1
+                    else 1.0
+                )
+
+                window_start = (batch_idx // grad_accum) * grad_accum
+                window_size = min(grad_accum, max_batches_per_epoch - window_start)
+
+                autocast_dtype = resolved_amp if use_amp else torch.float32
+                with torch.amp.autocast(
+                    device_type=torch_device.type,
+                    dtype=autocast_dtype,
+                    enabled=use_amp,
+                ):
+                    loss = _forward_wrapper(wrapper, batch, progress, accepts_progress)
+
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(
+                        f"Non-finite adaptation loss detected at epoch={epoch}, batch={batch_idx}: {loss.item()}."
+                    )
+
+                scaled_loss = loss / float(window_size)
+                scaler.scale(scaled_loss).backward()
+
+                raw_loss_val = float(loss.detach().item())
+                epoch_loss_sum += raw_loss_val
+                epoch_batches += 1
+                window_loss_sum += raw_loss_val
+                window_batches += 1
+
+                is_step_boundary = ((batch_idx + 1) % grad_accum == 0) or (
+                    batch_idx + 1 == max_batches_per_epoch
+                )
+                if is_step_boundary:
+                    scaler.unscale_(optimizer)
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        trainable_params,
+                        adapt_cfg.training.max_grad_norm,
+                    )
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    scheduler.step()
+
+                    global_step += 1
+                    history["step_losses"].append(window_loss_sum / float(max(1, window_batches)))
+                    history["grad_norms"].append(float(grad_norm.detach().item()))
+                    history["lrs"].append(float(optimizer.param_groups[0]["lr"]))
+                    window_loss_sum = 0.0
+                    window_batches = 0
+
+            if epoch_batches > 0:
+                history["train_loss"].append(epoch_loss_sum / float(epoch_batches))
+
+            if checkpoint_dir is not None:
+                ckpt_dir = Path(checkpoint_dir)
+                epoch_ckpt_path = self.save_checkpoint(
+                    ckpt_dir / f"checkpoint_epoch_{epoch}.pt",
+                    wrapper=wrapper,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    epoch=epoch,
+                    next_epoch=epoch + 1,
+                    next_batch_idx=0,
+                    step=global_step,
+                    history=history,
+                    amp_dtype=effective_amp,
+                )
+                last_ckpt_path = self.save_checkpoint(
+                    ckpt_dir / "last_checkpoint.pt",
+                    wrapper=wrapper,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    epoch=epoch,
+                    next_epoch=epoch + 1,
+                    next_batch_idx=0,
+                    step=global_step,
+                    history=history,
+                    amp_dtype=effective_amp,
+                )
+                _ = epoch_ckpt_path
+
+            # Reset start_batch_idx after resuming the first partial epoch
+            start_batch_idx = 0
+
+        final_loss = (
+            history["train_loss"][-1]
+            if history["train_loss"]
+            else (history["step_losses"][-1] if history["step_losses"] else 0.0)
+        )
+        return {
+            "train_loss": history["train_loss"],
+            "step_losses": history["step_losses"],
+            "grad_norms": history["grad_norms"],
+            "lrs": history["lrs"],
+            "final_loss": float(final_loss),
+            "epochs_completed": len(history["train_loss"]),
+            "steps_completed": global_step,
+            "checkpoint_path": str(last_ckpt_path) if last_ckpt_path is not None else None,
+        }

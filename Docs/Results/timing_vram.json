@@ -1,0 +1,11 @@
+{
+  "train_latency_ms": 3.9165156667877454,
+  "train_throughput_samples_per_sec": 1021.3159707032978,
+  "train_peak_vram_mb": 0.0,
+  "infer_latency_ms": 0.5969239997890933,
+  "infer_throughput_samples_per_sec": 6701.020567799736,
+  "infer_peak_vram_mb": 0.0,
+  "latency_ms": 0.5969239997890933,
+  "throughput_samples_per_sec": 6701.020567799736,
+  "peak_vram_mb": 0.0
+}

@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sproutly"
+version = "0.1.0"
+description = "Local-first seed-to-bloom annotation toolkit for CV and NLP with optional LoRA domain adaptation."
+readme = "readme.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "pydantic>=2.5",
+    "pyyaml>=6.0",
+    "safetensors>=0.4",
+    "typer>=0.12",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "matplotlib>=3.7",
+    "pillow>=10.0",
+    "scikit-learn>=1.4",
+    "huggingface_hub>=0.22",
+    "sqlmodel>=0.0.16",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+vision = [
+    "timm>=0.9",
+]
+nlp = [
+    "transformers>=4.40",
+    "peft>=0.10",
+    "sentence-transformers>=2.6",
+    "datasets>=2.18",
+]
+ui = [
+    "gradio>=4.20",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.4",
+]
+all = [
+    "sproutly[vision,nlp,ui,dev]",
+]
+
+[project.scripts]
+sproutly = "Sproutly.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["Sproutly*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["Tests"]
+pythonpath = ["."]

@@ -1,0 +1,296 @@
+"""Unit tests for Sproutly Gradio UI controller, callbacks, and edge cases."""
+
+from __future__ import annotations
+
+import csv
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import Sproutly.Ui.gradio_app as gradio_mod
+from Sproutly.Core.schemas import LabelAssignment, LabelMode
+from Sproutly.Ui import SproutlyUIController, build_gradio_app, launch_app
+
+
+class _DummyComponent:
+    """Minimal mock Gradio component recording click handlers."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.args = args
+        self.kwargs = kwargs
+        self.clicks: list[dict[str, Any]] = []
+
+    def click(self, fn: Any, inputs: list[Any], outputs: list[Any]) -> None:
+        self.clicks.append({"fn": fn, "inputs": inputs, "outputs": outputs})
+
+
+class _DummyContext:
+    """Minimal mock context manager for Blocks, Tab, and Row."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.args = args
+        self.kwargs = kwargs
+        self.launched_with: dict[str, Any] | None = None
+
+    def __enter__(self) -> "_DummyContext":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+    def launch(self, **kwargs: Any) -> dict[str, Any]:
+        self.launched_with = kwargs
+        return kwargs
+
+
+class _DummyGradio:
+    """Lightweight mock gradio namespace to test build_gradio_app without opening a server."""
+
+    def __init__(self) -> None:
+        self.buttons: list[_DummyComponent] = []
+        self.last_blocks: _DummyContext | None = None
+
+    def Blocks(self, *args: Any, **kwargs: Any) -> _DummyContext:
+        self.last_blocks = _DummyContext(*args, **kwargs)
+        return self.last_blocks
+
+    def Tab(self, *args: Any, **kwargs: Any) -> _DummyContext:
+        return _DummyContext(*args, **kwargs)
+
+    def Row(self, *args: Any, **kwargs: Any) -> _DummyContext:
+        return _DummyContext(*args, **kwargs)
+
+    def Markdown(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Textbox(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Dropdown(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Number(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Checkbox(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Button(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        btn = _DummyComponent(*args, **kwargs)
+        self.buttons.append(btn)
+        return btn
+
+    def Dataframe(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Image(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def State(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+
+class TestSproutlyUI(unittest.TestCase):
+    """Test UI state transitions, rollback edge cases, and Gradio wiring."""
+
+    def test_empty_session_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = SproutlyUIController(session_dir=tmp)
+            hw_text = ctrl.get_hardware_summary()
+            self.assertIn("Device:", hw_text)
+
+            for res in [
+                ctrl.add_seed("s0", "cat"),
+                ctrl.apply_bulk_seeds("s0: cat"),
+                ctrl.extract_features(),
+                ctrl.run_adapt(use_lora=False, smoke_test=True),
+                ctrl.step_bloom_round(),
+                ctrl.run_auto_bloom(),
+                ctrl.undo_round(),
+                ctrl.submit_review("s0", "cat", action="approve"),
+                ctrl.render_projection(method="pca"),
+                ctrl.export_results(output_dir=tmp, fmt="csv"),
+            ]:
+                self.assertFalse(res["ok"])
+                self.assertIn("empty", res["message"].lower())
+
+    def test_end_to_end_step_bloom_undo_review_and_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ctrl = SproutlyUIController(session_dir=tmp_path)
+
+            # Tab 1: Load synthetic text dataset.
+            load_res = ctrl.load_dataset(
+                task_name="text_cls",
+                label_mode="single_label",
+                data_source="synthetic",
+                synthetic_count=10,
+            )
+            self.assertTrue(load_res["ok"], load_res["message"])
+            self.assertEqual(load_res["sample_count"], 10)
+            self.assertEqual(load_res["seed_count"], 4)
+
+            # Edge case: undo at round 0 should report nothing to undo.
+            undo0 = ctrl.undo_round()
+            self.assertFalse(undo0["ok"])
+            self.assertIn("round 0", undo0["message"].lower())
+
+            # Tab 2: Add single & bulk seeds, extract embeddings, run adapt without peft.
+            add_res = ctrl.add_seed("syn_004", "alpha")
+            self.assertTrue(add_res["ok"])
+            bad_seed = ctrl.add_seed("missing_id", "alpha")
+            self.assertFalse(bad_seed["ok"])
+
+            bulk_res = ctrl.apply_bulk_seeds('{"syn_005": ["beta"]}')
+            self.assertTrue(bulk_res["ok"])
+            self.assertEqual(bulk_res["seed_count"], 6)
+
+            feat_res = ctrl.extract_features()
+            self.assertTrue(feat_res["ok"])
+            self.assertEqual(feat_res["embedding_shape"][0], 10)
+
+            adapt_res = ctrl.run_adapt(use_lora=False, epochs=1, smoke_test=True)
+            self.assertTrue(adapt_res["ok"], adapt_res["message"])
+            self.assertIn("kNN Stability:", adapt_res["guard_summary"])
+            self.assertIn("Passed:", adapt_res["guard_summary"])
+
+            # Tab 3: Run 1 incremental Bloom round with queue_for_review audit mode.
+            step1 = ctrl.step_bloom_round(
+                tau_sim=0.50,
+                tau_margin=0.0,
+                rho=0.5,
+                eps=0.5,
+                min_cluster_size=2,
+                audit_sample_size=2,
+                audit_mode="queue_for_review",
+            )
+            self.assertTrue(step1["ok"], step1["message"])
+            self.assertEqual(ctrl.state.current_round, 1)
+            self.assertEqual(len(ctrl.state.round_summaries), 1)
+
+            # Submit review for a queued or unknown sample.
+            target_sid = "syn_006"
+            rev_res = ctrl.submit_review(target_sid, "alpha", action="relabel")
+            self.assertTrue(rev_res["ok"], rev_res["message"])
+            self.assertEqual(ctrl.state.assignments[target_sid].status, "reviewed")
+            self.assertEqual(ctrl.state.assignments[target_sid].labels, ["alpha"])
+
+            # Undo Round 1 -> back to Round 0 in SessionStore.
+            undo1 = ctrl.undo_round()
+            self.assertTrue(undo1["ok"], undo1["message"])
+            self.assertEqual(ctrl.state.current_round, 0)
+            assert ctrl.state.session_store is not None
+            summaries = ctrl.state.session_store.get_round_summaries(ctrl.state.session_id)
+            self.assertTrue(summaries[-1].rolled_back)
+
+            # High audit error rate triggers automatic round rollback guard.
+            def _high_err_audit(cands: list[LabelAssignment], r_idx: int) -> tuple[list[LabelAssignment], float]:
+                return list(cands), 0.9
+
+            prev_tau = ctrl.state.tau_sim_current
+            step_rb = ctrl.step_bloom_round(
+                tau_sim=0.50,
+                tau_margin=0.0,
+                rho=0.5,
+                eps=0.1,
+                min_cluster_size=2,
+                audit_callback=_high_err_audit,
+            )
+            self.assertTrue(step_rb["ok"])
+            self.assertIn("rolled back", step_rb["message"].lower())
+            self.assertEqual(ctrl.state.current_round, 0)
+            self.assertGreaterEqual(ctrl.state.tau_sim_current, prev_tau)
+
+            # Run full Auto Bloom via BloomEngine.
+            auto_res = ctrl.run_auto_bloom(
+                tau_sim=0.55,
+                tau_margin=0.0,
+                rho=0.5,
+                min_cluster_size=2,
+                max_rounds=2,
+            )
+            self.assertTrue(auto_res["ok"], auto_res["message"])
+            self.assertGreaterEqual(auto_res["coverage"], 0.5)
+
+            # Tab 4: Generate 2D projection and export CSV.
+            proj_res = ctrl.render_projection(method="pca")
+            self.assertTrue(proj_res["ok"], proj_res["message"])
+            self.assertTrue(Path(proj_res["image_path"]).exists())
+
+            exp_dir = tmp_path / "exported"
+            exp_res = ctrl.export_results(output_dir=str(exp_dir), fmt="csv")
+            self.assertTrue(exp_res["ok"], exp_res["message"])
+            self.assertTrue(Path(exp_res["export_path"]).exists())
+
+    def test_tabular_multilabel_load_and_bloom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            csv_path = tmp_path / "texts.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "text", "label"])
+                writer.writerow(["d0", "sunny warm beach day", "nature;outdoor"])
+                writer.writerow(["d1", "indoor coding python script", "tech"])
+                writer.writerow(["d2", "mountain forest trail hike", ""])
+                writer.writerow(["d3", "gpu server neural network", ""])
+
+            ctrl = SproutlyUIController(session_dir=tmp_path)
+            res = ctrl.load_dataset(
+                task_name="text_cls",
+                label_mode=LabelMode.MULTI_LABEL,
+                data_source="tabular",
+                data_path=str(csv_path),
+                text_col="text",
+                label_col="label",
+                id_col="id",
+                delimiter=";",
+            )
+            self.assertTrue(res["ok"], res["message"])
+            self.assertEqual(res["sample_count"], 4)
+            self.assertEqual(ctrl.state.seed_labels["d0"], ["nature", "outdoor"])
+
+            step_res = ctrl.step_bloom_round(tau_sim=0.45, tau_margin=0.0, min_cluster_size=2)
+            self.assertTrue(step_res["ok"], step_res["message"])
+
+    def test_missing_gradio_raises_helpful_importerror(self) -> None:
+        with patch.object(gradio_mod, "HAS_GRADIO", False), patch.object(gradio_mod, "gr", None):
+            with self.assertRaises(ImportError) as ctx1:
+                build_gradio_app()
+            self.assertIn("pip install sproutly[ui]", str(ctx1.exception))
+
+            with self.assertRaises(ImportError) as ctx2:
+                launch_app()
+            self.assertIn("pip install sproutly[ui]", str(ctx2.exception))
+
+    def test_build_and_launch_with_mocked_gradio(self) -> None:
+        dummy_gr = _DummyGradio()
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(gradio_mod, "HAS_GRADIO", True), patch.object(gradio_mod, "gr", dummy_gr):
+                demo = build_gradio_app(session_dir=tmp)
+                self.assertIsNotNone(demo)
+                # Verify all 12 action buttons were wired without opening a server.
+                self.assertEqual(len(dummy_gr.buttons), 12)
+                for btn in dummy_gr.buttons:
+                    self.assertEqual(len(btn.clicks), 1)
+
+                # Trigger Load button callback directly to verify end-to-end wiring.
+                load_btn = dummy_gr.buttons[1]
+                load_fn = load_btn.clicks[0]["fn"]
+                status, preview, assignments, review_rows, round_rows = load_fn(
+                    "image_cls", "single_label", "synthetic", "", "", "text", "label", "", ";", 8
+                )
+                self.assertIn("Loaded 8 samples", status)
+                self.assertEqual(len(preview), 8)
+                self.assertEqual(len(assignments), 8)
+                self.assertEqual(review_rows, [])
+                self.assertEqual(round_rows, [])
+
+                launch_out = launch_app(session_dir=tmp, server_port=7899, share=False)
+                self.assertEqual(launch_out["server_port"], 7899)
+                self.assertFalse(launch_out["share"])
+
+
+if __name__ == "__main__":
+    unittest.main()

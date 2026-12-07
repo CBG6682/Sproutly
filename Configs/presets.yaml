@@ -1,0 +1,48 @@
+thresholds:
+  small_vram_gb: 4.0
+  base_vram_gb: 10.0
+  large_vram_gb: 20.0
+  small_cpu_ram_gb: 16.0
+  small_cpu_cores: 8
+
+presets:
+  tiny:
+    batch_size: 8
+    num_workers: 0
+    amp_dtype: "fp32"
+    image_size: 224
+    max_length: 128
+    vision_backbone: "resnet18"
+    text_backbone: "sentence-transformers/all-MiniLM-L6-v2"
+    lora_rank: 4
+    adapt_epochs: 2
+  small:
+    batch_size: 16
+    num_workers: 2
+    amp_dtype: "fp16"
+    image_size: 224
+    max_length: 256
+    vision_backbone: "vit_small_patch14_dinov2.lvd142m"
+    text_backbone: "intfloat/multilingual-e5-small"
+    lora_rank: 8
+    adapt_epochs: 3
+  base:
+    batch_size: 32
+    num_workers: 4
+    amp_dtype: "fp16"
+    image_size: 224
+    max_length: 256
+    vision_backbone: "vit_base_patch14_dinov2.lvd142m"
+    text_backbone: "intfloat/multilingual-e5-base"
+    lora_rank: 8
+    adapt_epochs: 3
+  large:
+    batch_size: 64
+    num_workers: 4
+    amp_dtype: "bf16"
+    image_size: 224
+    max_length: 512
+    vision_backbone: "vit_large_patch14_dinov2.lvd142m"
+    text_backbone: "BAAI/bge-m3"
+    lora_rank: 16
+    adapt_epochs: 5
