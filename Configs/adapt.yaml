@@ -3,8 +3,8 @@ enabled: true
 vision:
   objective: "simmim"
   patch_size: 16
-  mask_ratio_start: 0.40
-  mask_ratio_end: 0.75
+  mask_ratio_start: 0.30
+  mask_ratio_end: 0.55
   mae_decoder_dim: 192
   mae_decoder_depth: 2
   mae_decoder_heads: 3
@@ -12,8 +12,9 @@ vision:
 nlp:
   objective: "mlm"
   mlm_probability: 0.15
-  simcse_temperature: 0.05
-  tsdae_delete_prob: 0.30
+  simcse_temperature: 0.10
+  simcse_dropout_prob: 0.20
+  tsdae_delete_prob: 0.60
 
 lora:
   rank: 8
@@ -25,6 +26,7 @@ training:
   epochs: 3
   batch_size: 16
   lr: 1.0e-4
+  backbone_lr_scale: 0.3
   weight_decay: 0.01
   warmup_ratio: 0.1
   grad_accum_steps: 1

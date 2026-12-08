@@ -33,6 +33,7 @@ class LabelMode(str, Enum):
 _VALID_MODALITIES = ("image", "text")
 _VALID_STATUSES = ("seed", "auto", "reviewed", "unknown", "review_queue")
 _VALID_PROTOTYPE_MODES = ("medoid", "ema")
+_VALID_PROBE_MODES = ("blend", "calibrated_blend", "gate")
 
 
 @dataclass
@@ -171,7 +172,13 @@ class BloomConfig:
     ema_momentum: float = 0.7
     use_secondary_probe: bool = True
     probe_weight: float = 0.3
+    probe_min_samples_per_class: int = 1
+    probe_mode: Literal["blend", "calibrated_blend", "gate"] = "blend"
+    center_embeddings: bool = False
+    auto_calibrate_tau: bool = False
+    calibrate_quantile: float = 0.80
     audit_sample_size: int = 16
+    audit_ratio: float = 1.0
     audit_boundary_ratio: float = 0.5
     seed: int = 42
     anchor_seeds: bool = True
@@ -192,6 +199,17 @@ class BloomConfig:
                 f"Invalid prototype_update_mode '{self.prototype_update_mode}'. "
                 f"Expected one of {_VALID_PROTOTYPE_MODES}."
             )
+        if not (0.0 < float(self.calibrate_quantile) < 1.0):
+            raise ValueError("calibrate_quantile must be in (0.0, 1.0).")
+        if int(self.probe_min_samples_per_class) < 1:
+            raise ValueError("probe_min_samples_per_class must be >= 1.")
+        if self.probe_mode not in _VALID_PROBE_MODES:
+            raise ValueError(
+                f"Invalid probe_mode '{self.probe_mode}'. "
+                f"Expected one of {_VALID_PROBE_MODES}."
+            )
+        if not (0.0 < float(self.audit_ratio) <= 1.0):
+            raise ValueError("audit_ratio must be in (0.0, 1.0].")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -228,7 +246,12 @@ class NLPAdaptConfig:
     objective: Literal["mlm", "simcse", "tsdae"] = "mlm"
     mlm_probability: float = 0.15
     simcse_temperature: float = 0.05
+    simcse_dropout_prob: float = 0.20
     tsdae_delete_prob: float = 0.30
+
+    def __post_init__(self) -> None:
+        if not (0.0 <= float(self.simcse_dropout_prob) < 1.0):
+            raise ValueError("simcse_dropout_prob must be in [0.0, 1.0).")
 
 
 @dataclass
@@ -248,12 +271,17 @@ class AdaptTrainingConfig:
     epochs: int = 3
     batch_size: int = 16
     lr: float = 1e-4
+    backbone_lr_scale: float = 1.0
     weight_decay: float = 0.01
     warmup_ratio: float = 0.1
     grad_accum_steps: int = 1
     max_grad_norm: float = 1.0
     amp_dtype: str = "auto"
     seed: int = 42
+
+    def __post_init__(self) -> None:
+        if float(self.backbone_lr_scale) <= 0.0:
+            raise ValueError("backbone_lr_scale must be > 0.0.")
 
 
 @dataclass

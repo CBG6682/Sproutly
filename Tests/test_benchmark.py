@@ -1355,6 +1355,169 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertEqual(rb_kwargs["hf_secret_name"], "CUSTOM_HF_TOKEN")
             self.assertTrue(rb_kwargs["use_filtered_dataset"])
 
+    def test_run_all_excludes_not_applicable_b4_from_auc_domain(self) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+        runner = BaselineRunner(
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=2),
+        )
+
+        # Case 1: Only static methods + not_applicable B4 -> domain_min must stay at len(seed_labels), not 0.
+        res_static = runner.run_all(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            baselines=["B1", "B2", "B4"],
+            task=task,
+            seed=42,
+        )
+        by_method_static = {r["method"]: r for r in res_static}
+        self.assertTrue(by_method_static["B4"]["extra"]["not_applicable"])
+        self.assertEqual(by_method_static["B4"]["cost_curve_auc"], 0.0)
+        self.assertTrue(math.isfinite(by_method_static["B4"]["cost_curve_auc"]))
+        self.assertAlmostEqual(
+            by_method_static["B1"]["cost_curve_auc"],
+            float(by_method_static["B1"]["metrics"]["accuracy"]),
+            places=6,
+        )
+
+        # Case 2: Adding not_applicable B4 must not alter B1/B7 normalized Cost-Curve AUC.
+        res_without_b4 = runner.run_all(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            baselines=["B1", "B7"],
+            task=task,
+            seed=42,
+        )
+        res_with_b4 = runner.run_all(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            baselines=["B1", "B4", "B7"],
+            task=task,
+            seed=42,
+        )
+        map_no_b4 = {r["method"]: r for r in res_without_b4}
+        map_with_b4 = {r["method"]: r for r in res_with_b4}
+        self.assertTrue(map_with_b4["B4"]["extra"]["not_applicable"])
+        self.assertEqual(map_with_b4["B4"]["cost_curve_auc"], 0.0)
+        for m in ("B1", "B7"):
+            self.assertAlmostEqual(
+                map_with_b4[m]["cost_curve_auc"],
+                map_no_b4[m]["cost_curve_auc"],
+                places=6,
+            )
+
+        # Case 3: When all baselines are not_applicable, fallback avoids empty domain error.
+        res_only_b4 = runner.run_all(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            baselines=["B4"],
+            task=task,
+            seed=42,
+        )
+        self.assertEqual(res_only_b4[0]["cost_curve_auc"], 0.0)
+
+    def test_baseline_runner_b7_anisotropic_distribution_with_bloom_yaml(self) -> None:
+        # Simulate DINOv2 / MiniLM anisotropic cone with shared offset across 4 classes.
+        gen = torch.Generator().manual_seed(42)
+        num_classes = 4
+        samples_per_class = 25
+        dim = 128
+
+        shared_offset = torch.zeros(dim, dtype=torch.float32)
+        shared_offset[:8] = 0.55
+        class_dirs = torch.zeros((num_classes, dim), dtype=torch.float32)
+        for c in range(num_classes):
+            class_dirs[c, 8 + c * 8 : 8 + (c + 1) * 8] = 0.55
+
+        vecs: list[torch.Tensor] = []
+        sample_ids: list[str] = []
+        gt: dict[str, list[str]] = {}
+        for c in range(num_classes):
+            cls_name = f"cls_{c}"
+            for j in range(samples_per_class):
+                sid = f"c{c}_{j}"
+                vecs.append(shared_offset + class_dirs[c] + 0.22 * torch.randn(dim, generator=gen))
+                sample_ids.append(sid)
+                gt[sid] = [cls_name]
+        emb = torch.stack(vecs, dim=0)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=3, seed=42)
+
+        old_cfg = BloomConfig(
+            tau_sim=0.78,
+            tau_min=0.55,
+            tau_max=0.92,
+            tau_margin=0.08,
+            rho=0.80,
+            eps=0.15,
+            max_rounds=8,
+            min_cluster_size=5,
+            center_embeddings=False,
+            auto_calibrate_tau=False,
+            probe_mode="blend",
+            probe_min_samples_per_class=1,
+            audit_sample_size=16,
+            audit_ratio=1.0,
+            seed=42,
+        )
+        old_res = BaselineRunner(
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=old_cfg,
+        ).run_baseline(
+            "B7",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            seed=42,
+        )
+
+        yaml_cfg = BloomConfig.from_yaml("Configs/bloom.yaml")
+        yaml_res = BaselineRunner(
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=yaml_cfg,
+        ).run_baseline(
+            "B7",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            seed=42,
+        )
+
+        self.assertGreaterEqual(float(yaml_res["metrics"]["coverage"]), 0.70)
+        self.assertGreaterEqual(float(yaml_res["metrics"]["accuracy"]), 0.80)
+        self.assertGreater(
+            float(yaml_res["metrics"]["coverage"]),
+            float(old_res["metrics"]["coverage"]) + 0.30,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

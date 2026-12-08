@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 import torch
 
+from Sproutly.Core import AdaptConfig, BloomConfig
 from Sproutly.Modules import (
     MAELightDecoder,
     MLMHead,
@@ -18,6 +20,10 @@ from Sproutly.Modules import (
     l2_normalize_fp32,
     select_candidates_multi_label,
     select_candidates_single_label,
+)
+from Sproutly.Modules.bloom_ops import (
+    calibrate_tau_thresholds,
+    center_and_normalize_fp32,
 )
 
 
@@ -448,6 +454,235 @@ class TestBloomOps(unittest.TestCase):
         self.assertEqual(effective_rank_fp32(collapsed, max_samples=512), 0.0)
         with self.assertRaises(ValueError):
             effective_rank_fp32(large_isotropic, max_samples=0)
+
+    def test_center_and_normalize_fp32_anisotropic_and_edges(self) -> None:
+        # Anisotropic cone: large shared offset collapses raw cosine separation.
+        offset = torch.tensor([10.0, 10.0, 10.0, 10.0], dtype=torch.float16)
+        emb = torch.stack(
+            [
+                offset + torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float16),
+                offset + torch.tensor([0.9, 0.1, 0.0, 0.0], dtype=torch.float16),
+                offset + torch.tensor([-1.0, 0.0, 0.0, 0.0], dtype=torch.float16),
+                offset + torch.tensor([-0.9, -0.1, 0.0, 0.0], dtype=torch.float16),
+            ],
+            dim=0,
+        )
+        raw_norm = l2_normalize_fp32(emb)
+        raw_cross = float((raw_norm[0] @ raw_norm[2]).item())
+
+        centered, used_center = center_and_normalize_fp32(emb)
+        self.assertEqual(centered.shape, (4, 4))
+        self.assertEqual(centered.dtype, torch.float32)
+        self.assertEqual(used_center.shape, (1, 4))
+        self.assertEqual(used_center.dtype, torch.float32)
+
+        centered_same = float((centered[0] @ centered[1]).item())
+        centered_cross = float((centered[0] @ centered[2]).item())
+        self.assertGreater(raw_cross, 0.90)
+        self.assertGreater(centered_same, 0.95)
+        self.assertLess(centered_cross, -0.95)
+
+        # Explicit center ([D] and [1, D]), including row equal to center.
+        explicit_center = used_center.squeeze(0)
+        with_exact = torch.cat([emb.float(), used_center], dim=0)
+        centered_exp, returned_center = center_and_normalize_fp32(
+            with_exact, center=explicit_center
+        )
+        self.assertTrue(torch.allclose(returned_center, used_center))
+        self.assertTrue(torch.allclose(centered_exp[:4], centered, atol=1e-6))
+        self.assertTrue(
+            torch.allclose(centered_exp[4], l2_normalize_fp32(used_center)[0], atol=1e-6)
+        )
+
+        # Boundary cases: N=0, N=1, N=2, and constant/degenerate batch (>50% identical).
+        norm_0, center_0 = center_and_normalize_fp32(torch.empty((0, 4), dtype=torch.float16))
+        self.assertEqual(norm_0.shape, (0, 4))
+        self.assertEqual(norm_0.dtype, torch.float32)
+        self.assertEqual(center_0.shape, (1, 4))
+        self.assertTrue(torch.equal(center_0, torch.zeros((1, 4))))
+
+        for n in (1, 2):
+            small = torch.randn(n, 4, dtype=torch.bfloat16)
+            norm_s, center_s = center_and_normalize_fp32(small)
+            self.assertEqual(norm_s.dtype, torch.float32)
+            self.assertTrue(torch.equal(center_s, torch.zeros((1, 4))))
+            self.assertTrue(torch.allclose(norm_s, l2_normalize_fp32(small), atol=1e-5))
+
+        constant = torch.ones((5, 4), dtype=torch.float32) * 3.0
+        norm_const, center_const = center_and_normalize_fp32(constant)
+        self.assertTrue(torch.equal(center_const, torch.zeros((1, 4))))
+        self.assertTrue(torch.allclose(norm_const, l2_normalize_fp32(constant), atol=1e-6))
+
+        with self.assertRaises(ValueError):
+            center_and_normalize_fp32(torch.randn(4))
+        with self.assertRaises(ValueError):
+            center_and_normalize_fp32(emb.float(), center=torch.zeros(3))
+
+    def test_calibrate_tau_thresholds_modes_and_edges(self) -> None:
+        # Single-label with C >= 2.
+        scores = torch.tensor(
+            [
+                [0.40, 0.36, 0.20],
+                [0.45, 0.41, 0.15],
+                [0.50, 0.47, 0.10],
+                [0.55, 0.51, 0.10],
+                [0.62, 0.52, 0.05],
+            ],
+            dtype=torch.float16,
+        )
+        tau_sim, tau_margin = calibrate_tau_thresholds(
+            scores,
+            tau_min=0.25,
+            tau_max=0.92,
+            target_quantile=0.80,
+            tau_margin=0.08,
+            label_mode="single_label",
+        )
+        self.assertGreaterEqual(tau_sim, 0.25)
+        self.assertLessEqual(tau_sim, 0.92)
+        self.assertAlmostEqual(tau_sim, 0.564, places=2)
+        self.assertGreaterEqual(tau_margin, 0.02)
+        self.assertLessEqual(tau_margin, 0.08)
+        self.assertAlmostEqual(tau_margin, 0.04, places=2)
+
+        # Single-label with C == 1.
+        tau_c1, margin_c1 = calibrate_tau_thresholds(
+            scores[:, :1],
+            tau_min=0.25,
+            tau_max=0.92,
+            target_quantile=0.80,
+            tau_margin=0.05,
+            label_mode="single_label",
+        )
+        self.assertAlmostEqual(tau_c1, 0.564, places=2)
+        self.assertEqual(margin_c1, 0.05)
+
+        # Clamping to [tau_min, tau_max].
+        tau_low, _ = calibrate_tau_thresholds(
+            torch.full((4, 2), 0.10),
+            tau_min=0.30,
+            tau_max=0.90,
+            target_quantile=0.50,
+            tau_margin=0.05,
+        )
+        self.assertEqual(tau_low, 0.30)
+
+        tau_high, _ = calibrate_tau_thresholds(
+            torch.full((4, 2), 0.98),
+            tau_min=0.30,
+            tau_max=0.90,
+            target_quantile=0.50,
+            tau_margin=0.05,
+        )
+        self.assertEqual(tau_high, 0.90)
+
+        # Multi-label mode.
+        tau_ml, margin_ml = calibrate_tau_thresholds(
+            scores,
+            tau_min=0.25,
+            tau_max=0.92,
+            target_quantile=0.80,
+            tau_margin=0.06,
+            label_mode="multi_label",
+        )
+        self.assertAlmostEqual(tau_ml, 0.564, places=2)
+        self.assertEqual(margin_ml, 0.06)
+
+        # Boundary cases: N=0, N=1, non-finite.
+        for edge_scores in (
+            torch.empty((0, 3), dtype=torch.float32),
+            torch.tensor([[0.4, 0.2, 0.1]], dtype=torch.float32),
+            torch.full((3, 2), float("nan"), dtype=torch.float32),
+        ):
+            t_edge, m_edge = calibrate_tau_thresholds(
+                edge_scores,
+                tau_min=0.25,
+                tau_max=0.92,
+                target_quantile=0.80,
+                tau_margin=0.05,
+            )
+            self.assertEqual(t_edge, 0.92)
+            self.assertEqual(m_edge, 0.05)
+
+    def test_yaml_configs_load_new_calibrated_fields(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        bloom_cfg = BloomConfig.from_yaml(repo_root / "Configs" / "bloom.yaml")
+        self.assertAlmostEqual(bloom_cfg.tau_sim, 0.55)
+        self.assertAlmostEqual(bloom_cfg.tau_min, 0.25)
+        self.assertEqual(bloom_cfg.probe_mode, "calibrated_blend")
+        self.assertEqual(bloom_cfg.probe_min_samples_per_class, 3)
+        self.assertTrue(bloom_cfg.center_embeddings)
+        self.assertTrue(bloom_cfg.auto_calibrate_tau)
+        self.assertAlmostEqual(bloom_cfg.calibrate_quantile, 0.80)
+        self.assertAlmostEqual(bloom_cfg.audit_ratio, 0.15)
+
+        adapt_cfg = AdaptConfig.from_yaml(repo_root / "Configs" / "adapt.yaml")
+        self.assertAlmostEqual(adapt_cfg.vision.mask_ratio_start, 0.30)
+        self.assertAlmostEqual(adapt_cfg.vision.mask_ratio_end, 0.55)
+        self.assertAlmostEqual(adapt_cfg.nlp.simcse_temperature, 0.10)
+        self.assertAlmostEqual(adapt_cfg.nlp.simcse_dropout_prob, 0.20)
+        self.assertAlmostEqual(adapt_cfg.nlp.tsdae_delete_prob, 0.60)
+        self.assertAlmostEqual(adapt_cfg.training.backbone_lr_scale, 0.3)
+
+        # Backward-compatible dataclass defaults and validation guards.
+        self._assert_schema_defaults_and_validation()
+
+    def test_schemas_calibrated_fields_and_validation(self) -> None:
+        self._assert_schema_defaults_and_validation()
+
+    def _assert_schema_defaults_and_validation(self) -> None:
+        default_bloom = BloomConfig()
+        self.assertFalse(default_bloom.center_embeddings)
+        self.assertFalse(default_bloom.auto_calibrate_tau)
+        self.assertEqual(default_bloom.probe_mode, "blend")
+        self.assertEqual(default_bloom.probe_min_samples_per_class, 1)
+        self.assertEqual(default_bloom.audit_ratio, 1.0)
+
+        calibrated = BloomConfig.from_dict(
+            {
+                "tau_sim": 0.55,
+                "tau_min": 0.25,
+                "probe_mode": "calibrated_blend",
+                "probe_min_samples_per_class": 3,
+                "center_embeddings": True,
+                "auto_calibrate_tau": True,
+                "calibrate_quantile": 0.80,
+                "audit_ratio": 0.15,
+            }
+        )
+        self.assertTrue(calibrated.center_embeddings)
+        self.assertTrue(calibrated.auto_calibrate_tau)
+        self.assertEqual(calibrated.probe_mode, "calibrated_blend")
+        self.assertEqual(calibrated.probe_min_samples_per_class, 3)
+        self.assertAlmostEqual(calibrated.audit_ratio, 0.15)
+
+        adapt_cfg = AdaptConfig.from_dict(
+            {
+                "vision": {"mask_ratio_start": 0.30, "mask_ratio_end": 0.55},
+                "nlp": {
+                    "simcse_temperature": 0.10,
+                    "simcse_dropout_prob": 0.20,
+                    "tsdae_delete_prob": 0.60,
+                },
+                "training": {"backbone_lr_scale": 0.3},
+            }
+        )
+        self.assertAlmostEqual(adapt_cfg.vision.mask_ratio_start, 0.30)
+        self.assertAlmostEqual(adapt_cfg.nlp.simcse_dropout_prob, 0.20)
+        self.assertAlmostEqual(adapt_cfg.training.backbone_lr_scale, 0.3)
+
+        with self.assertRaises(ValueError):
+            BloomConfig(calibrate_quantile=1.0)
+        with self.assertRaises(ValueError):
+            BloomConfig(probe_min_samples_per_class=0)
+        with self.assertRaises(ValueError):
+            BloomConfig(probe_mode="invalid")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            BloomConfig(audit_ratio=0.0)
+        with self.assertRaises(ValueError):
+            AdaptConfig.from_dict({"nlp": {"simcse_dropout_prob": 1.0}})
+        with self.assertRaises(ValueError):
+            AdaptConfig.from_dict({"training": {"backbone_lr_scale": 0.0}})
 
 
 if __name__ == "__main__":

@@ -277,3 +277,154 @@ def effective_rank_fp32(
     probs = singular_vals / total
     entropy = -(probs * torch.log(probs.clamp_min(eps))).sum()
     return float(torch.exp(entropy).item())
+
+
+def center_and_normalize_fp32(
+    embeddings: torch.Tensor,
+    center: torch.Tensor | None = None,
+    eps: float = 1e-8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean-center and L2-normalize 2D embeddings in FP32 with degenerate guards.
+
+    Args:
+        embeddings: Input embeddings of shape [N, D] in any floating dtype.
+        center: Optional centering vector of shape [1, D] or [D]. When None,
+            computes the batch mean if N > 2 and the shifted set is non-degenerate.
+        eps: Minimum vector norm floor for degenerate detection and normalization.
+
+    Returns:
+        Tuple (normalized, used_center):
+            normalized: Unit-norm embeddings of shape [N, D] in torch.float32.
+            used_center: Center vector actually subtracted of shape [1, D] in torch.float32.
+    """
+    if embeddings.ndim != 2 or embeddings.shape[1] == 0:
+        raise ValueError(
+            f"embeddings must be 2D [N, D] with D >= 1, got shape {tuple(embeddings.shape)}."
+        )
+
+    x_f = embeddings.float()
+    num_samples, dim = x_f.shape
+    zero_center = torch.zeros((1, dim), device=x_f.device, dtype=torch.float32)
+
+    if num_samples == 0:
+        return (
+            torch.empty((0, dim), device=x_f.device, dtype=torch.float32),
+            zero_center,
+        )
+
+    if center is None:
+        if num_samples <= 2:
+            return l2_normalize_fp32(x_f, eps=eps), zero_center
+
+        mu = x_f.mean(dim=0, keepdim=True)
+        shifted = x_f - mu
+        shifted_norms = torch.linalg.vector_norm(shifted, ord=2, dim=-1)
+        degenerate_ratio = float((shifted_norms <= eps).float().mean().item())
+        if degenerate_ratio > 0.5:
+            return l2_normalize_fp32(x_f, eps=eps), zero_center
+        return l2_normalize_fp32(shifted, eps=eps), mu
+
+    if center.ndim == 1:
+        if center.shape[0] != dim:
+            raise ValueError(
+                f"center dim mismatch: expected {dim}, got {center.shape[0]}."
+            )
+        used_center = center.to(device=x_f.device, dtype=torch.float32).unsqueeze(0)
+    elif center.ndim == 2 and center.shape == (1, dim):
+        used_center = center.to(device=x_f.device, dtype=torch.float32)
+    else:
+        raise ValueError(
+            f"center must have shape [1, {dim}] or [{dim}], got {tuple(center.shape)}."
+        )
+
+    shifted = x_f - used_center
+    shifted_norms = torch.linalg.vector_norm(shifted, ord=2, dim=-1, keepdim=True)
+    degenerate_mask = shifted_norms <= eps
+    normalized_shifted = l2_normalize_fp32(shifted, eps=eps)
+    normalized_raw = l2_normalize_fp32(x_f, eps=eps)
+    normalized = torch.where(degenerate_mask, normalized_raw, normalized_shifted)
+    return normalized, used_center
+
+
+def calibrate_tau_thresholds(
+    scores: torch.Tensor,
+    *,
+    tau_min: float,
+    tau_max: float,
+    target_quantile: float = 0.80,
+    tau_margin: float = 0.05,
+    label_mode: str = "single_label",
+) -> tuple[float, float]:
+    """Estimate initial (tau_sim, tau_margin) from empirical pool score quantiles in FP32.
+
+    Args:
+        scores: Candidate score matrix of shape [N, C] with C >= 1.
+        tau_min: Lower clamp bound for calibrated tau_sim.
+        tau_max: Upper clamp bound for calibrated tau_sim.
+        target_quantile: Quantile in [0.0, 1.0] used to set initial tau_sim.
+        tau_margin: Upper bound for calibrated margin threshold.
+        label_mode: Either "single_label" or "multi_label".
+
+    Returns:
+        Tuple (calibrated_tau_sim, calibrated_tau_margin) satisfying
+        tau_min <= calibrated_tau_sim <= tau_max and 0.0 <= calibrated_tau_margin <= tau_margin.
+    """
+    if scores.ndim != 2:
+        raise ValueError(f"scores must be 2D [N, C], got shape {tuple(scores.shape)}.")
+    num_samples, num_classes = scores.shape
+    if num_classes <= 0:
+        raise ValueError("scores must have at least one class column (C >= 1).")
+    if float(tau_min) > float(tau_max):
+        raise ValueError(f"tau_min ({tau_min}) must be <= tau_max ({tau_max}).")
+    if not (0.0 <= float(target_quantile) <= 1.0):
+        raise ValueError(
+            f"target_quantile must be in [0.0, 1.0], got {target_quantile}."
+        )
+    if label_mode not in ("single_label", "multi_label"):
+        raise ValueError(
+            f"Invalid label_mode '{label_mode}'. Expected 'single_label' or 'multi_label'."
+        )
+
+    tau_min_f = float(tau_min)
+    tau_max_f = float(tau_max)
+    tau_margin_f = float(max(0.0, tau_margin))
+
+    scores_f = scores.detach().float()
+    if num_samples < 2:
+        return tau_max_f, tau_margin_f
+
+    finite_rows = torch.isfinite(scores_f).all(dim=-1)
+    if int(finite_rows.sum().item()) < 2:
+        return tau_max_f, tau_margin_f
+    if not bool(finite_rows.all().item()):
+        scores_f = scores_f[finite_rows]
+
+    q_val = float(target_quantile)
+    if label_mode == "single_label":
+        if num_classes == 1:
+            top1 = scores_f[:, 0]
+            margins = None
+        else:
+            top2_vals = torch.topk(scores_f, k=2, dim=-1).values
+            top1 = top2_vals[:, 0]
+            margins = top2_vals[:, 0] - top2_vals[:, 1]
+
+        q_tau = float(torch.quantile(top1, q=q_val).item())
+        cal_tau = min(tau_max_f, max(tau_min_f, q_tau))
+
+        if margins is not None and tau_margin_f > 0.0:
+            med_margin = float(torch.quantile(margins.clamp_min(0.0), q=0.50).item())
+            margin_floor = min(tau_margin_f, 0.02)
+            cal_margin = (
+                margin_floor
+                if med_margin <= 0.0
+                else min(tau_margin_f, max(margin_floor, med_margin))
+            )
+        else:
+            cal_margin = tau_margin_f
+        return float(cal_tau), float(cal_margin)
+
+    row_max = scores_f.max(dim=-1).values
+    q_tau = float(torch.quantile(row_max, q=q_val).item())
+    cal_tau = min(tau_max_f, max(tau_min_f, q_tau))
+    return float(cal_tau), float(tau_margin_f)

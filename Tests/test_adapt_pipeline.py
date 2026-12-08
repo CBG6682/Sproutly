@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from Sproutly.Core.schemas import AdaptConfig, LabelAssignment, LabelMode, SampleRecord
-from Sproutly.Data.collators import MLMCollator, VisionCollator
+from Sproutly.Data.collators import MLMCollator, TSDAECollator, VisionCollator
 from Sproutly.Data.datasets import ImageClassificationDataset, TextClassificationDataset
 from Sproutly.Engine.adapt_guard import AdaptGuard, GuardMetrics
 from Sproutly.Engine.adapt_trainer import LoRAAdaptTrainer
@@ -393,6 +394,125 @@ class TestLoRAAdaptTrainer(unittest.TestCase):
             for state in opt.state.values():
                 if "step" in state and isinstance(state["step"], torch.Tensor):
                     self.assertEqual(state["step"].device.type, "cpu")
+
+    def test_differential_backbone_lr_scale_and_resume_exact_match(self) -> None:
+        cfg = AdaptConfig()
+        cfg.training.epochs = 2
+        cfg.training.grad_accum_steps = 1
+        cfg.training.lr = 1e-3
+        cfg.training.backbone_lr_scale = 0.25
+        cfg.training.warmup_ratio = 0.0
+        cfg.training.seed = 77
+
+        trainer = LoRAAdaptTrainer()
+        created_optimizers: list[torch.optim.Optimizer] = []
+        orig_adamw = torch.optim.AdamW
+
+        def _spy_adamw(*args: object, **kwargs: object) -> torch.optim.Optimizer:
+            opt = orig_adamw(*args, **kwargs)
+            created_optimizers.append(opt)
+            return opt
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_dir = Path(tmpdir)
+            wrapper_full, loader_full = self._build_vision_setup(num_samples=8, batch_size=4)
+            initial_state = copy.deepcopy(wrapper_full.state_dict())
+
+            with patch("Sproutly.Engine.adapt_trainer.torch.optim.AdamW", side_effect=_spy_adamw):
+                res_full = trainer.train(
+                    wrapper_full,
+                    loader_full,
+                    cfg,
+                    device="cpu",
+                    checkpoint_dir=ckpt_dir,
+                )
+
+            self.assertEqual(len(created_optimizers), 1)
+            opt_full = created_optimizers[0]
+            self.assertEqual(len(opt_full.param_groups), 2)
+            head_ids = {id(p) for p in wrapper_full.head.parameters() if p.requires_grad}
+            backbone_ids = {id(p) for p in wrapper_full.backbone.parameters() if p.requires_grad}
+            self.assertEqual({id(p) for p in opt_full.param_groups[0]["params"]}, head_ids)
+            self.assertEqual({id(p) for p in opt_full.param_groups[1]["params"]}, backbone_ids)
+            self.assertAlmostEqual(opt_full.param_groups[0]["initial_lr"], 1e-3, places=8)
+            self.assertAlmostEqual(opt_full.param_groups[1]["initial_lr"], 0.25 * 1e-3, places=8)
+
+            self.assertTrue(all(math.isfinite(g) and g > 0.0 for g in res_full["grad_norms"]))
+            self.assertTrue(
+                any(
+                    not torch.equal(wrapper_full.state_dict()[k], initial_state[k])
+                    for k in initial_state
+                    if k.startswith("head.")
+                )
+            )
+            self.assertTrue(
+                any(
+                    not torch.equal(wrapper_full.state_dict()[k], initial_state[k])
+                    for k in initial_state
+                    if k.startswith("backbone.")
+                )
+            )
+
+            epoch0_ckpt = ckpt_dir / "checkpoint_epoch_0.pt"
+            self.assertTrue(epoch0_ckpt.exists())
+            wrapper_resumed, loader_resumed = self._build_vision_setup(num_samples=8, batch_size=4)
+            with patch("Sproutly.Engine.adapt_trainer.torch.optim.AdamW", side_effect=_spy_adamw):
+                res_resumed = trainer.train(
+                    wrapper_resumed,
+                    loader_resumed,
+                    cfg,
+                    device="cpu",
+                    resume_from=epoch0_ckpt,
+                )
+
+            self.assertEqual(len(created_optimizers), 2)
+            self.assertEqual(len(created_optimizers[1].param_groups), 2)
+            self.assertEqual(res_resumed["epochs_completed"], res_full["epochs_completed"])
+            self.assertEqual(res_resumed["steps_completed"], res_full["steps_completed"])
+            for l_full, l_res in zip(res_full["step_losses"], res_resumed["step_losses"]):
+                self.assertAlmostEqual(l_full, l_res, places=6)
+            for lr_full, lr_res in zip(res_full["lrs"], res_resumed["lrs"]):
+                self.assertAlmostEqual(lr_full, lr_res, places=8)
+            for name, p_full in wrapper_full.state_dict().items():
+                p_res = wrapper_resumed.state_dict()[name]
+                self.assertTrue(
+                    torch.allclose(p_full, p_res, atol=1e-6),
+                    f"Parameter mismatch after 2-group resume at {name}",
+                )
+
+        # Verify backbone-only wrapper (e.g., SimCSE) uses 1 param group scaled by backbone_lr_scale.
+        txt_samples = [
+            SampleRecord(id=f"txt_{i}", uri_or_text=f"sample sentence number {i}", modality="text")
+            for i in range(4)
+        ]
+        txt_ds = TextClassificationDataset(txt_samples)
+        txt_loader = DataLoader(
+            txt_ds,
+            batch_size=2,
+            shuffle=False,
+            collate_fn=TSDAECollator(max_length=16, delete_prob=0.20, vocab_size=256, seed=42),
+        )
+        t_backbone = TinySyntheticTextEncoder(
+            vocab_size=256,
+            embed_dim=32,
+            depth=2,
+            num_heads=4,
+            max_length=16,
+        )
+        t_wrapper = TextAdaptWrapper(t_backbone, objective="simcse", vocab_size=256, temperature=0.10)
+        simcse_optimizers: list[torch.optim.Optimizer] = []
+
+        def _spy_simcse_adamw(*args: object, **kwargs: object) -> torch.optim.Optimizer:
+            opt = orig_adamw(*args, **kwargs)
+            simcse_optimizers.append(opt)
+            return opt
+
+        with patch("Sproutly.Engine.adapt_trainer.torch.optim.AdamW", side_effect=_spy_simcse_adamw):
+            t_res = trainer.train(t_wrapper, txt_loader, cfg, device="cpu", smoke_test=True)
+        self.assertEqual(len(simcse_optimizers), 1)
+        self.assertEqual(len(simcse_optimizers[0].param_groups), 1)
+        self.assertAlmostEqual(simcse_optimizers[0].param_groups[0]["initial_lr"], 0.25 * 1e-3, places=8)
+        self.assertTrue(math.isfinite(t_res["final_loss"]))
 
 
 class TestEvaluator(unittest.TestCase):

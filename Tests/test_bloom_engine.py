@@ -773,6 +773,323 @@ class TestBloomEngine(unittest.TestCase):
         self.assertGreaterEqual(res["coverage"], 0.9)
         self.assertGreater(len(res["rounds"]), 0)
 
+    def test_clusterer_hdbscan_high_noise_fallbacks_to_kmeans(self) -> None:
+        # Case 1: HDBSCAN marks > 50% as noise (-1) -> must fall back to K-Means and preserve purity.
+        class _HighNoiseHDBSCAN:
+            def __init__(self, min_cluster_size: int, metric: str) -> None:
+                self.min_cluster_size = min_cluster_size
+                self.metric = metric
+
+            def fit_predict(self, data: np.ndarray) -> np.ndarray:
+                out = np.full((data.shape[0],), -1, dtype=np.int64)
+                out[:3] = 0
+                return out
+
+        gen = torch.Generator().manual_seed(7)
+        c0 = l2_normalize_fp32(torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 5) + 0.02 * torch.randn(5, 4, generator=gen))
+        c1 = l2_normalize_fp32(torch.tensor([[0.0, 1.0, 0.0, 0.0]] * 5) + 0.02 * torch.randn(5, 4, generator=gen))
+        cand_emb = torch.cat([c0, c1], dim=0)
+        cand_preds = torch.tensor([0] * 5 + [1] * 5, dtype=torch.int64)
+        cand_confs = torch.full((10,), 0.70, dtype=torch.float32)
+
+        clusterer = BloomClusterer(min_cluster_size=3, rho=0.80, seed=42)
+        fake_noise_mod = types.SimpleNamespace(HDBSCAN=_HighNoiseHDBSCAN)
+        with (
+            patch("Sproutly.Engine.bloom_loop._has_hdbscan", return_value=True),
+            patch.dict(sys.modules, {"hdbscan": fake_noise_mod}),
+        ):
+            cids = clusterer._cluster_embeddings(cand_emb, num_classes=2)
+            res = clusterer.filter_candidates(
+                cand_emb,
+                cand_preds,
+                cand_confs,
+                num_classes=2,
+                high_conf_threshold=0.95,
+            )
+
+        self.assertFalse(torch.any(cids < 0).item())
+        self.assertGreaterEqual(len(set(cids.tolist())), 2)
+        self.assertEqual(int(res.accepted_mask.sum().item()), 10)
+        self.assertEqual(int(res.review_mask.sum().item()), 0)
+
+        # Case 2: HDBSCAN finds only 1 cluster when >= 2 expected -> fallback to K-Means.
+        class _SingleClusterHDBSCAN:
+            def __init__(self, min_cluster_size: int, metric: str) -> None:
+                pass
+
+            def fit_predict(self, data: np.ndarray) -> np.ndarray:
+                return np.zeros((data.shape[0],), dtype=np.int64)
+
+        fake_single_mod = types.SimpleNamespace(HDBSCAN=_SingleClusterHDBSCAN)
+        with (
+            patch("Sproutly.Engine.bloom_loop._has_hdbscan", return_value=True),
+            patch.dict(sys.modules, {"hdbscan": fake_single_mod}),
+        ):
+            cids_single = clusterer._cluster_embeddings(cand_emb, num_classes=2)
+        self.assertGreaterEqual(len(set(cids_single.tolist())), 2)
+
+    def test_calibrated_probe_and_min_samples_per_class_c10(self) -> None:
+        num_classes = 10
+        dim = 32
+        gen = torch.Generator().manual_seed(123)
+        centers = torch.eye(num_classes, dim, dtype=torch.float32)
+
+        # Part 1: When each class has 2 seeds (< probe_min_samples_per_class=3), probe stays inactive.
+        emb_list: list[torch.Tensor] = []
+        sids: list[str] = []
+        seeds_2: dict[str, list[str]] = {}
+        for c in range(num_classes):
+            for j in range(4):
+                sid = f"c{c}_s{j}"
+                vec = centers[c] + 0.08 * torch.randn(dim, generator=gen)
+                emb_list.append(vec)
+                sids.append(sid)
+                if j < 2:
+                    seeds_2[sid] = [f"cls_{c}"]
+        embs_2 = l2_normalize_fp32(torch.stack(emb_list, dim=0))
+        assign_2 = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds_2[sid]) if sid in seeds_2 else [],
+                "seed" if sid in seeds_2 else "init",
+                0,
+                1.0 if sid in seeds_2 else 0.0,
+                "seed" if sid in seeds_2 else "unknown",
+            )
+            for sid in sids
+        }
+        bank_2 = PrototypeBank()
+        bank_2.init_anchors(embs_2, sids, seeds_2)
+        labeled_2 = [i for i, sid in enumerate(sids) if sid in seeds_2]
+        pool_2 = [i for i, sid in enumerate(sids) if sid not in seeds_2]
+
+        eng_no_probe = BloomEngine(BloomConfig(use_secondary_probe=False))
+        eng_min3 = BloomEngine(
+            BloomConfig(
+                use_secondary_probe=True,
+                probe_weight=0.3,
+                probe_mode="calibrated_blend",
+                probe_min_samples_per_class=3,
+            )
+        )
+        s_no = eng_no_probe._score_pool(bank_2, embs_2, pool_2, labeled_2, sids, assign_2)
+        s_min3 = eng_min3._score_pool(bank_2, embs_2, pool_2, labeled_2, sids, assign_2)
+        self.assertTrue(torch.allclose(s_no, s_min3, atol=1e-6))
+
+        # Part 2: With 4 seeds per class (>= 3) and C=10, calibrated_blend improves top-1 score and margin vs blend.
+        emb_c10: list[torch.Tensor] = []
+        sids_c10: list[str] = []
+        seeds_4: dict[str, list[str]] = {}
+        for c in range(num_classes):
+            for j in range(4):
+                sid = f"tr_{c}_{j}"
+                emb_c10.append(centers[c] + 0.05 * torch.randn(dim, generator=gen))
+                sids_c10.append(sid)
+                seeds_4[sid] = [f"cls_{c}"]
+        # Add test pool items aligned with class 0 + mild class 1 overlap.
+        for j in range(6):
+            sid = f"te_{j}"
+            emb_c10.append(0.8 * centers[0] + 0.35 * centers[1] + 0.05 * torch.randn(dim, generator=gen))
+            sids_c10.append(sid)
+        embs_c10 = l2_normalize_fp32(torch.stack(emb_c10, dim=0))
+        assign_4 = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds_4[sid]) if sid in seeds_4 else [],
+                "seed" if sid in seeds_4 else "init",
+                0,
+                1.0 if sid in seeds_4 else 0.0,
+                "seed" if sid in seeds_4 else "unknown",
+            )
+            for sid in sids_c10
+        }
+        bank_4 = PrototypeBank()
+        bank_4.init_anchors(embs_c10, sids_c10, seeds_4)
+        labeled_4 = [i for i, sid in enumerate(sids_c10) if sid in seeds_4]
+        pool_4 = [i for i, sid in enumerate(sids_c10) if sid not in seeds_4]
+
+        eng_blend = BloomEngine(
+            BloomConfig(
+                use_secondary_probe=True,
+                probe_weight=0.3,
+                probe_mode="blend",
+                probe_min_samples_per_class=3,
+            )
+        )
+        eng_cal = BloomEngine(
+            BloomConfig(
+                use_secondary_probe=True,
+                probe_weight=0.3,
+                probe_mode="calibrated_blend",
+                probe_min_samples_per_class=3,
+            )
+        )
+        eng_gate = BloomEngine(
+            BloomConfig(
+                use_secondary_probe=True,
+                probe_weight=0.3,
+                probe_mode="gate",
+                probe_min_samples_per_class=3,
+            )
+        )
+        sc_raw = eng_no_probe._score_pool(bank_4, embs_c10, pool_4, labeled_4, sids_c10, assign_4)
+        sc_blend = eng_blend._score_pool(bank_4, embs_c10, pool_4, labeled_4, sids_c10, assign_4)
+        sc_cal = eng_cal._score_pool(bank_4, embs_c10, pool_4, labeled_4, sids_c10, assign_4)
+        sc_gate = eng_gate._score_pool(bank_4, embs_c10, pool_4, labeled_4, sids_c10, assign_4)
+
+        top2_blend = torch.topk(sc_blend, k=2, dim=-1).values
+        top2_cal = torch.topk(sc_cal, k=2, dim=-1).values
+        margin_blend = (top2_blend[:, 0] - top2_blend[:, 1]).mean()
+        margin_cal = (top2_cal[:, 0] - top2_cal[:, 1]).mean()
+
+        self.assertGreater(float(sc_cal[:, 0].mean().item()), float(sc_blend[:, 0].mean().item()))
+        self.assertGreater(float(margin_cal.item()), float(margin_blend.item()))
+        # Gate mode preserves cosine magnitude when probe agrees with prototype argmax.
+        self.assertTrue(torch.allclose(sc_gate, sc_raw, atol=1e-6))
+
+    def test_anisotropic_low_cosine_distribution_with_bloom_config(self) -> None:
+        # Simulate DINOv2 / MiniLM anisotropic cone (same-class raw cosine ~0.35-0.60) + high intra-class variance.
+        gen = torch.Generator().manual_seed(42)
+        num_classes = 4
+        samples_per_class = 25
+        dim = 128
+
+        shared_offset = torch.zeros(dim, dtype=torch.float32)
+        shared_offset[:8] = 0.55  # Shared anisotropic offset (norm ~1.56)
+        class_dirs = torch.zeros((num_classes, dim), dtype=torch.float32)
+        for c in range(num_classes):
+            class_dirs[c, 8 + c * 8 : 8 + (c + 1) * 8] = 0.55  # Class signal (norm ~1.56)
+
+        vecs: list[torch.Tensor] = []
+        sids: list[str] = []
+        gt: dict[str, list[str]] = {}
+        seeds: dict[str, list[str]] = {}
+        for c in range(num_classes):
+            cls_name = f"cls_{c}"
+            for j in range(samples_per_class):
+                sid = f"c{c}_{j}"
+                vec = shared_offset + class_dirs[c] + 0.22 * torch.randn(dim, generator=gen)
+                vecs.append(vec)
+                sids.append(sid)
+                gt[sid] = [cls_name]
+                if j < 3:
+                    seeds[sid] = [cls_name]
+        embs = l2_normalize_fp32(torch.stack(vecs, dim=0))
+
+        # Old static configuration fails because raw cosine is ~0.35-0.60 (< tau_min=0.55) and margin is tight.
+        old_cfg = BloomConfig(
+            tau_sim=0.78,
+            tau_min=0.55,
+            tau_max=0.92,
+            tau_margin=0.08,
+            rho=0.80,
+            eps=0.15,
+            max_rounds=8,
+            min_cluster_size=5,
+            use_secondary_probe=True,
+            probe_mode="blend",
+            probe_min_samples_per_class=1,
+            center_embeddings=False,
+            auto_calibrate_tau=False,
+            audit_sample_size=16,
+            audit_ratio=1.0,
+            seed=42,
+        )
+        old_auditor = OracleAuditor(gt, sample_size=old_cfg.audit_sample_size, seed=42)
+        old_res = BloomEngine(old_cfg).run(embs, sids, seeds, auditor=old_auditor)
+        self.assertLess(old_res["coverage"], 0.35)
+
+        # New calibrated configuration recovers high coverage and high accuracy with low human cost.
+        new_cfg = BloomConfig(
+            tau_sim=0.55,
+            tau_min=0.25,
+            tau_max=0.92,
+            tau_step_down=0.05,
+            tau_step_up=0.05,
+            tau_margin=0.04,
+            rho=0.75,
+            eps=0.15,
+            max_rounds=8,
+            min_cluster_size=5,
+            use_secondary_probe=True,
+            probe_weight=0.3,
+            probe_mode="calibrated_blend",
+            probe_min_samples_per_class=3,
+            center_embeddings=True,
+            auto_calibrate_tau=True,
+            calibrate_quantile=0.80,
+            audit_sample_size=16,
+            audit_ratio=0.15,
+            seed=42,
+        )
+        new_auditor = OracleAuditor(gt, sample_size=new_cfg.audit_sample_size, seed=42)
+        new_res = BloomEngine(new_cfg).run(embs, sids, seeds, auditor=new_auditor)
+
+        self.assertIn("calibrated_tau_sim", new_res)
+        self.assertIn("calibrated_tau_margin", new_res)
+        self.assertGreaterEqual(new_res["coverage"], 0.75)
+
+        labeled = [
+            item
+            for item in new_res["assignments"].values()
+            if item.status in ("seed", "auto", "reviewed") and len(item.labels) > 0
+        ]
+        correct = sum(1 for item in labeled if item.labels == gt[item.sample_id])
+        accuracy = correct / max(1, len(labeled))
+        self.assertGreaterEqual(accuracy, 0.85)
+        self.assertLess(new_res["human_cost"], old_res["human_cost"] + 25)
+
+    def test_audit_ratio_limits_queries_and_restores_sample_size(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=16, dim=16, noise=0.03, seed=9
+        )
+        cfg = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.55,
+            tau_margin=0.05,
+            min_cluster_size=4,
+            max_rounds=3,
+            use_secondary_probe=False,
+            audit_sample_size=16,
+            audit_ratio=0.15,
+            seed=9,
+        )
+        auditor = OracleAuditor(gt, sample_size=cfg.audit_sample_size, seed=9)
+        res = BloomEngine(cfg).run(embs, sids, seeds, auditor=auditor)
+
+        # 28 unlabeled samples -> ceil(28 * 0.15) = 5 human queries instead of 16.
+        self.assertEqual(auditor.sample_size, 16)
+        self.assertLessEqual(res["human_cost"], 6)
+        self.assertGreaterEqual(res["coverage"], 0.9)
+
+        # Verify auditor.sample_size is restored even if audit raises an exception.
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank()
+        bank.init_anchors(embs, sids, seeds)
+        assign = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+        with patch.object(auditor, "audit", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                engine.step_round(
+                    round_idx=1,
+                    embeddings=embs,
+                    sample_ids=sids,
+                    bank=bank,
+                    assignments=assign,
+                    current_tau_sim=0.75,
+                    auditor=auditor,
+                )
+        self.assertEqual(auditor.sample_size, 16)
+
 
 if __name__ == "__main__":
     unittest.main()

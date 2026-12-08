@@ -230,9 +230,34 @@ class LoRAAdaptTrainer:
         total_steps = max(1, max_epochs * steps_per_epoch)
         warmup_steps = int(round(total_steps * adapt_cfg.training.warmup_ratio))
 
+        base_lr = float(adapt_cfg.training.lr)
+        lr_scale = float(getattr(adapt_cfg.training, "backbone_lr_scale", 1.0))
+        backbone_mod = getattr(wrapper, "backbone", None)
+
+        if lr_scale != 1.0 and backbone_mod is not None and hasattr(backbone_mod, "parameters"):
+            backbone_param_ids = {
+                id(p) for p in backbone_mod.parameters() if p.requires_grad
+            }
+            backbone_params = [
+                p for p in trainable_params if id(p) in backbone_param_ids
+            ]
+            head_params = [
+                p for p in trainable_params if id(p) not in backbone_param_ids
+            ]
+            param_groups: list[dict[str, Any]] = []
+            if head_params:
+                param_groups.append({"params": head_params, "lr": base_lr})
+            if backbone_params:
+                param_groups.append(
+                    {"params": backbone_params, "lr": base_lr * lr_scale}
+                )
+            optimizer_params: Any = param_groups if param_groups else trainable_params
+        else:
+            optimizer_params = trainable_params
+
         optimizer = torch.optim.AdamW(
-            trainable_params,
-            lr=adapt_cfg.training.lr,
+            optimizer_params,
+            lr=base_lr,
             weight_decay=adapt_cfg.training.weight_decay,
         )
         scheduler = _build_cosine_warmup_scheduler(

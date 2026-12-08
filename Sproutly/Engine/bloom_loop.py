@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping, Sequence
 
@@ -13,6 +14,8 @@ from Sproutly.Core.schemas import BloomConfig, LabelAssignment, LabelMode, Round
 from Sproutly.Core.session import SessionStore
 from Sproutly.Engine.oracle import BaseAuditor
 from Sproutly.Modules.bloom_ops import (
+    calibrate_tau_thresholds,
+    center_and_normalize_fp32,
     compute_medoid,
     cosine_prototype_scores,
     ema_update_prototype,
@@ -496,6 +499,8 @@ class BloomClusterer:
 
     def _cluster_embeddings(self, embeddings: torch.Tensor, num_classes: int) -> torch.Tensor:
         n_cand = embeddings.shape[0]
+        if n_cand == 0:
+            return torch.empty(0, dtype=torch.int64, device=embeddings.device)
         norm_emb = l2_normalize_fp32(embeddings)
 
         if _has_hdbscan():
@@ -505,7 +510,10 @@ class BloomClusterer:
             # Cython HDBSCAN expects float64 input buffers on several Colab/platform builds.
             emb_f64 = norm_emb.detach().cpu().numpy().astype(np.float64, copy=False)
             raw_ids = clusterer.fit_predict(emb_f64)
-            if np.any(raw_ids >= 0):
+            noise_ratio = float(np.mean(raw_ids < 0))
+            n_found_clusters = len({int(c) for c in raw_ids if c >= 0})
+            min_expected = 2 if (num_classes >= 2 and n_cand >= 2 * self.min_cluster_size) else 1
+            if np.any(raw_ids >= 0) and noise_ratio <= 0.50 and n_found_clusters >= min_expected:
                 return torch.tensor(raw_ids, dtype=torch.int64, device=embeddings.device)
 
         min_k = 2 if (num_classes >= 2 and n_cand >= 2) else 1
@@ -667,7 +675,28 @@ class BloomEngine:
         pool_emb = emb_norm[pool_indices]
         proto_scores = bank.compute_class_scores(pool_emb).clamp(0.0, 1.0)
 
-        if self.config.use_secondary_probe and len(labeled_indices) >= 2 and len(bank.classes) >= 2:
+        weight = min(1.0, max(0.0, float(self.config.probe_weight)))
+        if (
+            self.config.use_secondary_probe
+            and weight > 0.0
+            and len(labeled_indices) >= 2
+            and len(bank.classes) >= 2
+        ):
+            min_samples = max(1, int(getattr(self.config, "probe_min_samples_per_class", 1)))
+            cls_counts: dict[str, int] = {c: 0 for c in bank.classes}
+            for idx in labeled_indices:
+                lbls = assignments[sample_ids[idx]].labels
+                if self.label_mode == LabelMode.SINGLE_LABEL:
+                    if lbls and lbls[0] in cls_counts:
+                        cls_counts[lbls[0]] += 1
+                else:
+                    for lb in set(lbls):
+                        if lb in cls_counts:
+                            cls_counts[lb] += 1
+
+            if sum(1 for cnt in cls_counts.values() if cnt >= min_samples) < 2:
+                return proto_scores
+
             probe = SecondaryLinearProbe(label_mode=self.label_mode, seed=self.config.seed)
             train_labels = [assignments[sample_ids[idx]].labels for idx in labeled_indices]
             sample_weights = [
@@ -682,9 +711,26 @@ class BloomEngine:
             ):
                 probe_probs = probe.predict_proba(pool_emb)
                 if probe_probs is not None:
-                    weight = min(1.0, max(0.0, float(self.config.probe_weight)))
-                    if weight > 0.0:
-                        return (1.0 - weight) * proto_scores + weight * probe_probs.clamp(0.0, 1.0)
+                    probe_mode = str(getattr(self.config, "probe_mode", "blend"))
+                    if probe_mode == "calibrated_blend":
+                        num_classes = len(bank.classes)
+                        if self.label_mode == LabelMode.SINGLE_LABEL and num_classes >= 2:
+                            inv_c = 1.0 / float(num_classes)
+                            cal_p = torch.sqrt(
+                                ((probe_probs.float() - inv_c) / max(1.0 - inv_c, 1e-6)).clamp(0.0, 1.0)
+                            )
+                        else:
+                            cal_p = probe_probs.float().clamp(0.0, 1.0)
+                        return (1.0 - weight) * proto_scores + weight * cal_p
+                    if probe_mode == "gate":
+                        if self.label_mode == LabelMode.SINGLE_LABEL:
+                            probe_argmax = torch.argmax(probe_probs, dim=-1, keepdim=True)
+                            proto_argmax = torch.argmax(proto_scores, dim=-1, keepdim=True)
+                            agree = (probe_argmax == proto_argmax).float()
+                            return proto_scores * ((1.0 - weight) + weight * agree)
+                        cal_p = probe_probs.float().clamp(0.0, 1.0)
+                        return proto_scores * ((1.0 - weight) + weight * cal_p)
+                    return (1.0 - weight) * proto_scores + weight * probe_probs.clamp(0.0, 1.0)
         return proto_scores
 
     def _select_round_candidates(
@@ -693,11 +739,13 @@ class BloomEngine:
         pool_emb: torch.Tensor,
         tau_sim: float,
         classes: Sequence[str],
+        tau_margin: float | None = None,
     ) -> tuple[list[int], torch.Tensor, torch.Tensor]:
         """Return (local_pool_indices, preds_for_clusterer, confidences_for_candidates)."""
+        eff_margin = float(self.config.tau_margin if tau_margin is None else tau_margin)
         if self.label_mode == LabelMode.SINGLE_LABEL:
             accepted_mask, pred_class, confidence = select_candidates_single_label(
-                scores, tau_sim=tau_sim, tau_margin=self.config.tau_margin
+                scores, tau_sim=tau_sim, tau_margin=eff_margin
             )
             cand_local = torch.nonzero(accepted_mask, as_tuple=False).squeeze(-1)
             if cand_local.numel() == 0:
@@ -711,7 +759,7 @@ class BloomEngine:
         accepted_mask, pred_matrix, confidence = select_candidates_multi_label(
             scores,
             tau_sim=tau_sim,
-            tau_margin=self.config.tau_margin,
+            tau_margin=eff_margin,
             embeddings=pool_emb,
         )
         pos_mask = accepted_mask & pred_matrix
@@ -739,6 +787,7 @@ class BloomEngine:
         consecutive_rollbacks: int = 0,
         session_store: SessionStore | None = None,
         session_id: str | None = None,
+        effective_tau_margin: float | None = None,
     ) -> dict[str, Any]:
         """Execute one Bloom round (score, cluster/filter, audit, rollback/commit, prototype update)."""
         n_total = len(sample_ids)
@@ -813,6 +862,7 @@ class BloomEngine:
             pool_emb=emb_norm[pool_indices],
             tau_sim=tau_sim,
             classes=classes,
+            tau_margin=effective_tau_margin,
         )
 
         if len(cand_local) == 0:
@@ -899,7 +949,19 @@ class BloomEngine:
         if session_store is not None:
             session_store.save_assignments(round_idx, round_updates, session_id=session_id)
 
-        reviewed_list, raw_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
+        audit_ratio = float(getattr(self.config, "audit_ratio", 1.0))
+        if proposed_assignments and 0.0 < audit_ratio < 1.0 and hasattr(auditor, "sample_size"):
+            orig_sample_size = auditor.sample_size
+            try:
+                auditor.sample_size = min(
+                    int(orig_sample_size),
+                    max(1, math.ceil(len(proposed_assignments) * audit_ratio)),
+                )
+                reviewed_list, raw_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
+            finally:
+                auditor.sample_size = orig_sample_size
+        else:
+            reviewed_list, raw_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
         audit_error_rate = max(0.0, min(1.0, float(raw_error_rate)))
 
         if audit_error_rate > self.config.eps:
@@ -1075,9 +1137,15 @@ class BloomEngine:
                 "rounds": [],
                 "human_cost": int(auditor.total_human_queries),
                 "coverage": 0.0,
+                "calibrated_tau_sim": float(self.config.tau_sim),
+                "calibrated_tau_margin": float(self.config.tau_margin),
             }
 
-        emb_norm = l2_normalize_fp32(embeddings)
+        if getattr(self.config, "center_embeddings", False):
+            emb_norm, _ = center_and_normalize_fp32(embeddings)
+        else:
+            emb_norm = l2_normalize_fp32(embeddings)
+
         bank = PrototypeBank(
             max_prototypes_per_class=self.config.max_prototypes_per_class,
             update_mode=self.config.prototype_update_mode,
@@ -1109,8 +1177,27 @@ class BloomEngine:
 
         self._ensure_session_round0(session, assignments)
 
+        init_tau_sim = float(self.config.tau_sim)
+        eff_tau_margin = float(self.config.tau_margin)
+        if getattr(self.config, "auto_calibrate_tau", False):
+            unlabeled_indices = [
+                i
+                for i, sid in enumerate(sample_ids)
+                if assignments[sid].status in ("unknown", "review_queue")
+            ]
+            if unlabeled_indices:
+                init_scores = bank.compute_class_scores(emb_norm[unlabeled_indices]).clamp(0.0, 1.0)
+                init_tau_sim, eff_tau_margin = calibrate_tau_thresholds(
+                    init_scores,
+                    tau_min=float(self.config.tau_min),
+                    tau_max=float(self.config.tau_max),
+                    target_quantile=float(self.config.calibrate_quantile),
+                    tau_margin=float(self.config.tau_margin),
+                    label_mode=self.label_mode.value,
+                )
+
         rounds: list[RoundSummary] = []
-        tau_sim = float(self.config.tau_sim)
+        tau_sim = float(init_tau_sim)
         consecutive_rollbacks = 0
 
         for round_idx in range(1, self.config.max_rounds + 1):
@@ -1131,6 +1218,7 @@ class BloomEngine:
                 auditor=auditor,
                 consecutive_rollbacks=consecutive_rollbacks,
                 session_store=session,
+                effective_tau_margin=eff_tau_margin,
             )
             assignments = step_res["assignments"]
             rounds.append(step_res["summary"])
@@ -1144,4 +1232,6 @@ class BloomEngine:
             "rounds": rounds,
             "human_cost": int(auditor.total_human_queries),
             "coverage": self._compute_coverage(assignments, n_total),
+            "calibrated_tau_sim": float(init_tau_sim),
+            "calibrated_tau_margin": float(eff_tau_margin),
         }

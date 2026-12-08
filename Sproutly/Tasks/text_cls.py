@@ -352,12 +352,23 @@ class TextClassificationTask(TaskPlugin):
                 seed=cfg.training.seed,
             )
         else:
-            collator = TextCollator(
-                tokenizer=tok,
-                max_length=self.max_length,
-                vocab_size=vocab_size,
-                word_segmenter=word_seg,
-            )
+            simcse_dropout_prob = float(getattr(cfg.nlp, "simcse_dropout_prob", 0.0))
+            if simcse_dropout_prob > 0.0:
+                collator = TSDAECollator(
+                    tokenizer=tok,
+                    max_length=self.max_length,
+                    delete_prob=simcse_dropout_prob,
+                    vocab_size=vocab_size,
+                    word_segmenter=word_seg,
+                    seed=cfg.training.seed,
+                )
+            else:
+                collator = TextCollator(
+                    tokenizer=tok,
+                    max_length=self.max_length,
+                    vocab_size=vocab_size,
+                    word_segmenter=word_seg,
+                )
 
         dl_kwargs = self._resolve_dataloader_kwargs(
             active_hw,

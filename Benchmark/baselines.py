@@ -22,6 +22,8 @@ from Sproutly.Engine.bloom_loop import BloomEngine, PrototypeBank, SecondaryLine
 from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictions
 from Sproutly.Engine.oracle import OracleAuditor
 from Sproutly.Modules.bloom_ops import (
+    calibrate_tau_thresholds,
+    center_and_normalize_fp32,
     cosine_prototype_scores,
     l2_normalize_fp32,
     select_candidates_multi_label,
@@ -523,7 +525,10 @@ def _run_bloom_with_trajectory(
     if n_total == 0:
         return {}, [], [], []
 
-    emb_norm = l2_normalize_fp32(embeddings)
+    if getattr(engine.config, "center_embeddings", False):
+        emb_norm, _ = center_and_normalize_fp32(embeddings)
+    else:
+        emb_norm = l2_normalize_fp32(embeddings)
     bank = PrototypeBank(
         max_prototypes_per_class=engine.config.max_prototypes_per_class,
         update_mode=engine.config.prototype_update_mode,
@@ -557,6 +562,23 @@ def _run_bloom_with_trajectory(
     step_costs: list[int] = []
     step_accs: list[float] = []
     tau_sim = float(engine.config.tau_sim)
+    eff_tau_margin = float(engine.config.tau_margin)
+    if getattr(engine.config, "auto_calibrate_tau", False):
+        unlabeled_indices = [
+            i
+            for i, sid in enumerate(sample_id_list)
+            if assignments[sid].status in ("unknown", "review_queue")
+        ]
+        if unlabeled_indices:
+            init_scores = bank.compute_class_scores(emb_norm[unlabeled_indices]).clamp(0.0, 1.0)
+            tau_sim, eff_tau_margin = calibrate_tau_thresholds(
+                init_scores,
+                tau_min=float(engine.config.tau_min),
+                tau_max=float(engine.config.tau_max),
+                target_quantile=float(engine.config.calibrate_quantile),
+                tau_margin=float(engine.config.tau_margin),
+                label_mode=label_mode.value,
+            )
     consecutive_rollbacks = 0
 
     for round_idx in range(1, engine.config.max_rounds + 1):
@@ -577,6 +599,7 @@ def _run_bloom_with_trajectory(
             auditor=auditor,
             consecutive_rollbacks=consecutive_rollbacks,
             session_store=None,
+            effective_tau_margin=eff_tau_margin,
         )
         assignments = step_res["assignments"]
         rounds.append(step_res["summary"])
@@ -787,15 +810,25 @@ class BaselineRunner:
             )
 
         if results:
+            # Exclude not_applicable baselines (e.g., B4 without text encoder) from AUC domain bounds.
+            applicable_results = [
+                res
+                for res in results
+                if not bool(res.get("extra", {}).get("not_applicable", False))
+            ]
+            domain_source = applicable_results if applicable_results else results
             all_costs = [
                 float(c)
-                for res in results
+                for res in domain_source
                 for c in res.get("extra", {}).get("cost_curve_costs", [res["human_cost"]])
             ]
             domain_min = min(all_costs)
             domain_max = max(all_costs)
             for res in results:
                 extra_info = res.get("extra", {})
+                if bool(extra_info.get("not_applicable", False)):
+                    res["cost_curve_auc"] = 0.0
+                    continue
                 raw_c = extra_info.get("cost_curve_costs", [res["human_cost"]])
                 raw_a = extra_info.get("cost_curve_accs", [float(res["metrics"]["accuracy"])])
                 norm_c, norm_a = _normalize_cost_curve_on_domain(raw_c, raw_a, domain_min, domain_max)

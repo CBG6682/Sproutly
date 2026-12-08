@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import tempfile
 import types
@@ -262,6 +263,73 @@ class TestTaskPlugins(unittest.TestCase):
         self.assertIn("fingerprint", res)
         if res["adapted"]:
             self.assertIsNotNone(res["fingerprint"])
+
+    def test_simcse_adapt_uses_tsdae_collator_and_produces_finite_positive_loss(self) -> None:
+        from Sproutly.Data.collators import TSDAECollator, TextCollator
+
+        samples, _ = _make_synthetic_text_samples(n_per_class=4)
+        task = TextClassificationTask(
+            backbone_name="TinySyntheticTextEncoder",
+            max_length=32,
+            batch_size=4,
+        )
+        cfg = AdaptConfig()
+        cfg.nlp.objective = "simcse"
+        cfg.nlp.simcse_dropout_prob = 0.20
+        cfg.nlp.simcse_temperature = 0.10
+        cfg.training.epochs = 1
+        cfg.training.batch_size = 4
+        cfg.training.seed = 42
+
+        captured_batches: list[dict[str, object]] = []
+
+        def _capture_tsdae(*args: object, **kwargs: object) -> TSDAECollator:
+            real_collator = TSDAECollator(*args, **kwargs)
+
+            def _wrapped_collator(batch: list[dict[str, object]]) -> dict[str, object]:
+                out = real_collator(batch)
+                captured_batches.append(out)
+                return out
+
+            return _wrapped_collator  # type: ignore[return-value]
+
+        with patch("Sproutly.Tasks.text_cls.TSDAECollator", side_effect=_capture_tsdae) as spy_tsdae:
+            res = task.adapt(samples, adapt_cfg=cfg, use_lora=False, smoke_test=True)
+
+        spy_tsdae.assert_called_once()
+        self.assertEqual(spy_tsdae.call_args.kwargs["delete_prob"], 0.20)
+        self.assertGreaterEqual(len(captured_batches), 1)
+        first_batch = captured_batches[0]
+        self.assertIn("noisy_input_ids", first_batch)
+        clean_ids = first_batch["input_ids"]
+        noisy_ids = first_batch["noisy_input_ids"]
+        assert isinstance(clean_ids, torch.Tensor) and isinstance(noisy_ids, torch.Tensor)
+        self.assertTrue(
+            clean_ids.shape != noisy_ids.shape or not torch.equal(clean_ids, noisy_ids),
+            "Expected noisy_input_ids from TSDAECollator to differ from input_ids",
+        )
+
+        train_result = res["train_result"]
+        self.assertTrue(math.isfinite(train_result["final_loss"]))
+        self.assertGreater(train_result["final_loss"], 0.0)
+        self.assertTrue(len(train_result["grad_norms"]) >= 1)
+        self.assertTrue(all(math.isfinite(g) for g in train_result["grad_norms"]))
+        self.assertTrue(any(g > 0.0 for g in train_result["grad_norms"]))
+
+        # When simcse_dropout_prob <= 0.0, fallback to TextCollator.
+        cfg_no_drop = AdaptConfig()
+        cfg_no_drop.nlp.objective = "simcse"
+        cfg_no_drop.nlp.simcse_dropout_prob = 0.0
+        cfg_no_drop.training.epochs = 1
+        cfg_no_drop.training.batch_size = 4
+        with (
+            patch("Sproutly.Tasks.text_cls.TSDAECollator") as mock_tsdae,
+            patch("Sproutly.Tasks.text_cls.TextCollator", wraps=TextCollator) as spy_text,
+        ):
+            task.adapt(samples, adapt_cfg=cfg_no_drop, use_lora=False, smoke_test=True)
+        mock_tsdae.assert_not_called()
+        # 2 calls from featurize (before/after) + 1 call from simcse fallback collator.
+        self.assertEqual(spy_text.call_count, 3)
 
     def test_dataloader_workers_pin_memory_and_imagenet_norm(self) -> None:
         samples, images, _ = _make_synthetic_image_samples(n_per_class=2)
