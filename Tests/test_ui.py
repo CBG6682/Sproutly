@@ -319,6 +319,11 @@ class TestSproutlyUI(unittest.TestCase):
                 launch_out = launch_app(session_dir=tmp, server_port=7899, share=False)
                 self.assertEqual(launch_out["server_port"], 7899)
                 self.assertFalse(launch_out["share"])
+                self.assertIn(str(tmp), launch_out["allowed_paths"])
+
+                launch_with_extra = launch_app(session_dir=tmp, allowed_paths=["/extra"])
+                self.assertIn(str(tmp), launch_with_extra["allowed_paths"])
+                self.assertIn("/extra", launch_with_extra["allowed_paths"])
 
     def test_step_round_delegates_to_bloom_engine_and_resets_prototype_bank(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

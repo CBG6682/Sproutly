@@ -8,6 +8,7 @@ plan.md
 *.pem
 *.key
 *secret*
+!Sproutly/Utils/secrets.py
 *credential*
 .venv/
 venv/

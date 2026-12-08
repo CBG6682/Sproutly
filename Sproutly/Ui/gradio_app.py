@@ -1724,5 +1724,14 @@ def launch_app(
         raise ImportError(
             "gradio is required to launch the Sproutly UI. Install with `pip install sproutly[ui]`."
         )
-    app = build_gradio_app(session_dir=session_dir)
-    return app.launch(server_name=server_name, server_port=server_port, share=share, **launch_kwargs)
+    resolved_session_dir = Path(session_dir) if session_dir is not None else _default_ui_dir()
+    resolved_session_dir.mkdir(parents=True, exist_ok=True)
+    kwargs = dict(launch_kwargs)
+    existing_allowed = list(kwargs.get("allowed_paths") or [])
+    resolved_str = str(resolved_session_dir)
+    if resolved_str not in existing_allowed:
+        existing_allowed.append(resolved_str)
+    kwargs["allowed_paths"] = existing_allowed
+
+    app = build_gradio_app(session_dir=resolved_session_dir)
+    return app.launch(server_name=server_name, server_port=server_port, share=share, **kwargs)
