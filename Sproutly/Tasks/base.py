@@ -126,6 +126,7 @@ class TaskPlugin(ABC):
                 sample_size=cfg.audit_sample_size,
                 boundary_ratio=cfg.audit_boundary_ratio,
                 seed=cfg.seed,
+                rollback_error_mode=cfg.audit_error_mode,
             )
         else:
             active_auditor = auditor

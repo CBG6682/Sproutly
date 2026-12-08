@@ -421,6 +421,63 @@ class TestSproutlyUI(unittest.TestCase):
             )
             ctrl.close()
 
+    def test_bloom_config_auto_calibrate_and_bank_auditor_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = SproutlyUIController(session_dir=tmp)
+            default_cfg = gradio_mod._load_default_bloom_config()
+
+            # Default _build_bloom_config() preserves auto_calibrate_tau from Configs/bloom.yaml.
+            cfg_default = ctrl._build_bloom_config()
+            self.assertEqual(cfg_default.auto_calibrate_tau, default_cfg.auto_calibrate_tau)
+
+            # Explicit tau_sim / tau_margin disables auto_calibrate_tau unless explicitly requested.
+            cfg_explicit = ctrl._build_bloom_config(tau_sim=0.9999, tau_margin=0.9)
+            self.assertFalse(cfg_explicit.auto_calibrate_tau)
+            self.assertAlmostEqual(cfg_explicit.tau_sim, 0.9999, places=6)
+            self.assertAlmostEqual(cfg_explicit.tau_margin, 0.9, places=6)
+            self.assertGreaterEqual(cfg_explicit.tau_max, 0.9999)
+
+            cfg_forced_cal = ctrl._build_bloom_config(tau_sim=0.9999, auto_calibrate_tau=True)
+            self.assertTrue(cfg_forced_cal.auto_calibrate_tau)
+
+            ctrl.load_dataset(task_name="text_cls", data_source="synthetic", synthetic_count=10)
+            ctrl.extract_features()
+
+            # _ensure_prototype_bank propagates anchor_seeds, scoring_mode, and centroid_weight.
+            bank = ctrl._ensure_prototype_bank(cfg_explicit)
+            self.assertEqual(bank.anchor_seeds, cfg_explicit.anchor_seeds)
+            self.assertEqual(bank.scoring_mode, cfg_explicit.scoring_mode)
+            self.assertAlmostEqual(bank.centroid_weight, cfg_explicit.centroid_weight, places=6)
+
+            # _build_auditor propagates rollback_error_mode.
+            auditor = ctrl._build_auditor(
+                audit_mode="auto_approve",
+                sample_size=cfg_explicit.audit_sample_size,
+                boundary_ratio=cfg_explicit.audit_boundary_ratio,
+                seed=cfg_explicit.seed,
+                rollback_error_mode=cfg_explicit.audit_error_mode,
+            )
+            self.assertEqual(auditor.rollback_error_mode, cfg_explicit.audit_error_mode)
+
+            # run_auto_bloom with explicit tau_sim/tau_margin does not call calibrate_tau_thresholds.
+            with patch(
+                "Sproutly.Engine.bloom_loop.calibrate_tau_thresholds",
+                side_effect=AssertionError("calibrate_tau_thresholds should not be called"),
+            ) as spy_cal:
+                auto_res = ctrl.run_auto_bloom(
+                    tau_sim=0.9999,
+                    tau_margin=0.9,
+                    rho=0.5,
+                    min_cluster_size=2,
+                    max_rounds=1,
+                )
+            self.assertTrue(auto_res["ok"], auto_res["message"])
+            self.assertEqual(spy_cal.call_count, 0)
+            self.assertAlmostEqual(ctrl.state.tau_sim_current, 0.9999, places=6)
+            if ctrl.state.round_summaries:
+                self.assertAlmostEqual(ctrl.state.round_summaries[0].tau_sim_used, 0.9999, places=6)
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

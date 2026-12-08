@@ -638,8 +638,14 @@ class SproutlyUIController:
         min_cluster_size: int | None = None,
         audit_sample_size: int | None = None,
         max_rounds: int | None = None,
+        auto_calibrate_tau: bool | None = None,
     ) -> BloomConfig:
         cfg = _load_default_bloom_config()
+        if auto_calibrate_tau is not None:
+            cfg.auto_calibrate_tau = bool(auto_calibrate_tau)
+        elif tau_sim is not None or tau_margin is not None:
+            # Explicit caller thresholds must not be overwritten by quantile calibration.
+            cfg.auto_calibrate_tau = False
         if tau_sim is not None:
             cfg.tau_sim = float(tau_sim)
             cfg.tau_min = min(cfg.tau_min, cfg.tau_sim)
@@ -667,6 +673,7 @@ class SproutlyUIController:
         boundary_ratio: float,
         seed: int,
         audit_callback: Callable[[list[LabelAssignment], int], tuple[list[LabelAssignment], float] | list[LabelAssignment]] | None = None,
+        rollback_error_mode: Literal["all", "random_only"] = "all",
     ) -> InteractiveCallbackAuditor:
         if audit_callback is not None:
             return InteractiveCallbackAuditor(
@@ -674,6 +681,7 @@ class SproutlyUIController:
                 sample_size=sample_size,
                 boundary_ratio=boundary_ratio,
                 seed=seed,
+                rollback_error_mode=rollback_error_mode,
             )
         if audit_mode == "queue_for_review":
             def _queue_callback(candidates: list[LabelAssignment], round_idx: int) -> tuple[list[LabelAssignment], float]:
@@ -695,12 +703,14 @@ class SproutlyUIController:
                 sample_size=sample_size,
                 boundary_ratio=boundary_ratio,
                 seed=seed,
+                rollback_error_mode=rollback_error_mode,
             )
         return InteractiveCallbackAuditor(
             callback=None,
             sample_size=sample_size,
             boundary_ratio=boundary_ratio,
             seed=seed,
+            rollback_error_mode=rollback_error_mode,
         )
 
     def _ensure_ready_for_bloom(self) -> str | None:
@@ -722,6 +732,9 @@ class SproutlyUIController:
                 max_prototypes_per_class=cfg.max_prototypes_per_class,
                 update_mode=cfg.prototype_update_mode,
                 ema_momentum=cfg.ema_momentum,
+                anchor_seeds=cfg.anchor_seeds,
+                scoring_mode=cfg.scoring_mode,
+                centroid_weight=cfg.centroid_weight,
             )
             anchor_labels: dict[str, list[str]] = {
                 sid: list(lbls) for sid, lbls in self.state.seed_labels.items() if lbls
@@ -828,6 +841,7 @@ class SproutlyUIController:
             boundary_ratio=cfg.audit_boundary_ratio,
             seed=cfg.seed + next_round,
             audit_callback=audit_callback,
+            rollback_error_mode=cfg.audit_error_mode,
         )
         engine = BloomEngine(cfg, label_mode=self.state.label_mode)
         prev_log_count = len(self.state.session_store.get_round_summaries(self.state.session_id))
@@ -936,6 +950,7 @@ class SproutlyUIController:
             sample_size=cfg.audit_sample_size,
             boundary_ratio=cfg.audit_boundary_ratio,
             seed=cfg.seed,
+            rollback_error_mode=cfg.audit_error_mode,
         )
         engine = BloomEngine(cfg, label_mode=self.state.label_mode)
         result = engine.run(

@@ -25,7 +25,7 @@ from Sproutly.Core.registry import REGISTRY
 from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelAssignment, LabelMode, SampleRecord
 from Sproutly.Data import export_predictions, import_hf_dataset, import_tabular
 from Sproutly.Data.exporters import export_filtered_dataset
-from Sproutly.Engine import OracleAuditor
+from Sproutly.Engine import InteractiveCallbackAuditor, OracleAuditor
 from Sproutly.Models.vision_backbone import TimmVisionBackbone
 from Sproutly.Tasks import ImageClassificationTask, TaskPlugin, TextClassificationTask
 from Sproutly.Utils import (
@@ -727,7 +727,12 @@ class TestTaskPlugins(unittest.TestCase):
             mock_engine_cls.return_value.run.return_value = {"assignments": {}}
             with self.assertWarns(UserWarning):
                 txt_task.propose(emb, ids, {ids[0]: ["tech"], ids[2]: ["sports"]}, bloom_cfg=bloom_cfg)
-        mock_auditor_cls.assert_called_once_with(sample_size=7, boundary_ratio=0.25, seed=123)
+        mock_auditor_cls.assert_called_once_with(
+            sample_size=7,
+            boundary_ratio=0.25,
+            seed=123,
+            rollback_error_mode="all",
+        )
 
         # Fast HF tokenizer must force num_workers=0 and set TOKENIZERS_PARALLELISM=false.
         class FakeFastTok:
@@ -763,6 +768,32 @@ class TestTaskPlugins(unittest.TestCase):
         with patch("Sproutly.Tasks.text_cls.DataLoader", side_effect=_spy_dl):
             fast_task.featurize(samples, use_cache=False)
         self.assertEqual(captured_workers[0], 0)
+
+    def test_run_bloom_propose_fallback_auditor_syncs_rollback_error_mode(self) -> None:
+        samples, _ = _make_synthetic_text_samples(n_per_class=2)
+        txt_task = TextClassificationTask(max_length=32)
+        emb = torch.nn.functional.normalize(torch.randn(len(samples), 8), dim=-1)
+        ids = [s.id for s in samples]
+        bloom_cfg = BloomConfig(
+            max_rounds=1,
+            min_cluster_size=2,
+            tau_sim=0.5,
+            tau_min=0.3,
+            tau_margin=0.01,
+            audit_error_mode="random_only",
+        )
+        with patch("Sproutly.Tasks.base.BloomEngine") as mock_engine_cls:
+            mock_engine_cls.return_value.run.return_value = {"assignments": {}}
+            with self.assertWarns(UserWarning):
+                txt_task._run_bloom_propose(
+                    embeddings=emb,
+                    sample_ids=ids,
+                    seed_labels={ids[0]: ["tech"], ids[2]: ["sports"]},
+                    bloom_cfg=bloom_cfg,
+                )
+        passed_auditor = mock_engine_cls.return_value.run.call_args.kwargs["auditor"]
+        self.assertIsInstance(passed_auditor, InteractiveCallbackAuditor)
+        self.assertEqual(passed_auditor.rollback_error_mode, "random_only")
 
 
 class TestAdapterHub(unittest.TestCase):

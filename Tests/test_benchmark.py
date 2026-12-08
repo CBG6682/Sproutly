@@ -1640,6 +1640,151 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertEqual(auditor_modes, ["random_only"])
         self.assertEqual(bank_configs, [("centroid_max", 0.35)])
 
+    def test_ablation_tau_sweeps_disable_calibration_propagates_error_mode_and_respects_adapt_disabled(
+        self,
+    ) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=16,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=8,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+
+        bloom_cfg = BloomConfig(
+            tau_sim=0.78,
+            tau_min=0.60,
+            tau_max=0.90,
+            tau_margin=0.08,
+            min_cluster_size=3,
+            audit_sample_size=4,
+            max_rounds=2,
+            auto_calibrate_tau=True,
+            calibrate_quantile=0.70,
+            audit_error_mode="random_only",
+        )
+        adapt_cfg = AdaptConfig(enabled=False)
+        adapt_cfg.vision.patch_size = 8
+
+        from Sproutly.Engine.bloom_loop import BloomEngine as _RealBloomEngine
+        from Sproutly.Engine.oracle import OracleAuditor as _RealOracleAuditor
+
+        seen_engine_cfgs: list[dict[str, Any]] = []
+        seen_round1_params: list[tuple[float, float]] = []
+        seen_auditor_modes: list[str] = []
+
+        class _SpyBloomEngine(_RealBloomEngine):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                seen_engine_cfgs.append(
+                    {
+                        "tau_sim": float(self.config.tau_sim),
+                        "tau_min": float(self.config.tau_min),
+                        "tau_max": float(self.config.tau_max),
+                        "tau_margin": float(self.config.tau_margin),
+                        "auto_calibrate_tau": bool(self.config.auto_calibrate_tau),
+                    }
+                )
+
+            def step_round(self, *args: Any, **kwargs: Any) -> Any:
+                round_idx = kwargs.get("round_idx", args[0] if args else None)
+                if round_idx == 1:
+                    eff_margin = kwargs.get("effective_tau_margin")
+                    seen_round1_params.append(
+                        (
+                            float(kwargs["current_tau_sim"]),
+                            float(self.config.tau_margin if eff_margin is None else eff_margin),
+                        )
+                    )
+                return super().step_round(*args, **kwargs)
+
+        def _spy_auditor(*args: Any, **kwargs: Any) -> _RealOracleAuditor:
+            seen_auditor_modes.append(str(kwargs.get("rollback_error_mode")))
+            return _RealOracleAuditor(*args, **kwargs)
+
+        with (
+            patch("Benchmark.ablation.BloomEngine", _SpyBloomEngine),
+            patch("Benchmark.ablation.OracleAuditor", side_effect=_spy_auditor),
+            patch(
+                "Benchmark.baselines.calibrate_tau_thresholds",
+                return_value=(0.7777, 0.0123),
+            ) as mock_calibrate,
+        ):
+            df = run_ablation(
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                task_name="image_cls",
+                label_mode=LabelMode.SINGLE_LABEL,
+                bloom_cfg=bloom_cfg,
+                adapt_cfg=adapt_cfg,
+                ablation_grid={
+                    "tau_sim": [0.50, 0.96],
+                    "tau_margin": [0.02, 0.15],
+                    "rho": [0.75],
+                    "lora_enabled": [False, True],
+                    "vision_objective": ["simmim", "mae"],
+                    "mask_schedule": ["curriculum", "fixed"],
+                    "lora_rank": [4, 8],
+                },
+                task=task,
+                samples=samples,
+                synthetic_images=synth_imgs,
+                seed=42,
+                k_seeds=2,
+                smoke_test=False,
+            )
+
+        # Verify tau_sim and tau_margin sweeps disabled auto_calibrate_tau and kept exact values.
+        self.assertEqual(len(seen_engine_cfgs), 5)
+        tau_sim_runs = seen_engine_cfgs[:2]
+        self.assertEqual([c["tau_sim"] for c in tau_sim_runs], [0.50, 0.96])
+        self.assertEqual(tau_sim_runs[0]["tau_min"], 0.50)
+        self.assertEqual(tau_sim_runs[1]["tau_max"], 0.96)
+        self.assertTrue(all(c["auto_calibrate_tau"] is False for c in tau_sim_runs))
+
+        tau_margin_runs = seen_engine_cfgs[2:4]
+        self.assertEqual([c["tau_margin"] for c in tau_margin_runs], [0.02, 0.15])
+        self.assertTrue(all(c["auto_calibrate_tau"] is False for c in tau_margin_runs))
+
+        # Only the rho sweep (which kept base_bloom.auto_calibrate_tau=True) called calibrate_tau_thresholds.
+        self.assertEqual(mock_calibrate.call_count, 1)
+        self.assertTrue(seen_engine_cfgs[4]["auto_calibrate_tau"])
+        self.assertEqual(
+            seen_round1_params,
+            [
+                (0.50, 0.08),
+                (0.96, 0.08),
+                (0.78, 0.02),
+                (0.78, 0.15),
+                (0.7777, 0.0123),
+            ],
+        )
+
+        # Verify OracleAuditor received rollback_error_mode=cfg.audit_error_mode.
+        self.assertEqual(seen_auditor_modes, ["random_only"] * 5)
+
+        # Verify adapt_cfg.enabled=False skipped all LoRA ablation rows.
+        factors = set(df["factor"].tolist())
+        self.assertEqual(factors, {"tau_sim", "tau_margin", "rho"})
+        self.assertTrue(
+            factors.isdisjoint({"lora_enabled", "vision_objective", "mask_schedule", "lora_rank"})
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

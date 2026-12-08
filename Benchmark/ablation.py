@@ -102,6 +102,7 @@ def _evaluate_bloom_variant(
         sample_size=cfg.audit_sample_size,
         boundary_ratio=cfg.audit_boundary_ratio,
         seed=seed,
+        rollback_error_mode=cfg.audit_error_mode,
     )
 
     engine = BloomEngine(config=cfg, label_mode=label_mode)
@@ -309,6 +310,9 @@ def run_ablation(
     for val in grid.get("tau_sim", []):
         cfg = copy.deepcopy(base_bloom)
         cfg.tau_sim = float(val)
+        cfg.tau_min = min(cfg.tau_min, cfg.tau_sim)
+        cfg.tau_max = max(cfg.tau_max, cfg.tau_sim)
+        cfg.auto_calibrate_tau = False
         records.append(
             _evaluate_bloom_variant(
                 factor="tau_sim",
@@ -327,6 +331,7 @@ def run_ablation(
     for val in grid.get("tau_margin", []):
         cfg = copy.deepcopy(base_bloom)
         cfg.tau_margin = float(val)
+        cfg.auto_calibrate_tau = False
         records.append(
             _evaluate_bloom_variant(
                 factor="tau_margin",
@@ -414,38 +419,14 @@ def run_ablation(
         )
 
     # 3. LoRA adaptation sweeps (disabled vs enabled, SimMIM vs MAE, mask schedule, rank).
-    for val in grid.get("lora_enabled", []):
-        cfg_a = copy.deepcopy(base_adapt)
-        cfg_a.enabled = bool(val)
-        records.append(
-            _run_adapt_variant(
-                factor="lora_enabled",
-                value=bool(val),
-                task=task,
-                samples=samples,
-                base_embeddings=embeddings,
-                sample_ids=sample_ids,
-                ground_truth=ground_truth,
-                seed_labels=seed_labels,
-                bloom_cfg=base_bloom,
-                adapt_cfg=cfg_a,
-                label_mode=mode,
-                seed=seed,
-                k_seeds=k_seeds,
-                synthetic_images=synthetic_images,
-                smoke_test=smoke_test,
-            )
-        )
-
-    if task_name == "image_cls":
-        for val in grid.get("vision_objective", []):
+    if base_adapt.enabled:
+        for val in grid.get("lora_enabled", []):
             cfg_a = copy.deepcopy(base_adapt)
-            cfg_a.enabled = True
-            cfg_a.vision.objective = str(val)
+            cfg_a.enabled = bool(val)
             records.append(
                 _run_adapt_variant(
-                    factor="vision_objective",
-                    value=str(val),
+                    factor="lora_enabled",
+                    value=bool(val),
                     task=task,
                     samples=samples,
                     base_embeddings=embeddings,
@@ -462,19 +443,69 @@ def run_ablation(
                 )
             )
 
-        for val in grid.get("mask_schedule", []):
+        if task_name == "image_cls":
+            for val in grid.get("vision_objective", []):
+                cfg_a = copy.deepcopy(base_adapt)
+                cfg_a.enabled = True
+                cfg_a.vision.objective = str(val)
+                records.append(
+                    _run_adapt_variant(
+                        factor="vision_objective",
+                        value=str(val),
+                        task=task,
+                        samples=samples,
+                        base_embeddings=embeddings,
+                        sample_ids=sample_ids,
+                        ground_truth=ground_truth,
+                        seed_labels=seed_labels,
+                        bloom_cfg=base_bloom,
+                        adapt_cfg=cfg_a,
+                        label_mode=mode,
+                        seed=seed,
+                        k_seeds=k_seeds,
+                        synthetic_images=synthetic_images,
+                        smoke_test=smoke_test,
+                    )
+                )
+
+            for val in grid.get("mask_schedule", []):
+                cfg_a = copy.deepcopy(base_adapt)
+                cfg_a.enabled = True
+                if str(val) == "fixed":
+                    cfg_a.vision.mask_ratio_start = 0.60
+                    cfg_a.vision.mask_ratio_end = 0.60
+                else:
+                    cfg_a.vision.mask_ratio_start = 0.40
+                    cfg_a.vision.mask_ratio_end = 0.75
+                records.append(
+                    _run_adapt_variant(
+                        factor="mask_schedule",
+                        value=str(val),
+                        task=task,
+                        samples=samples,
+                        base_embeddings=embeddings,
+                        sample_ids=sample_ids,
+                        ground_truth=ground_truth,
+                        seed_labels=seed_labels,
+                        bloom_cfg=base_bloom,
+                        adapt_cfg=cfg_a,
+                        label_mode=mode,
+                        seed=seed,
+                        k_seeds=k_seeds,
+                        synthetic_images=synthetic_images,
+                        smoke_test=smoke_test,
+                    )
+                )
+
+        for val in grid.get("lora_rank", []):
             cfg_a = copy.deepcopy(base_adapt)
             cfg_a.enabled = True
-            if str(val) == "fixed":
-                cfg_a.vision.mask_ratio_start = 0.60
-                cfg_a.vision.mask_ratio_end = 0.60
-            else:
-                cfg_a.vision.mask_ratio_start = 0.40
-                cfg_a.vision.mask_ratio_end = 0.75
+            cfg_a.lora.rank = int(val)
+            cfg_a.lora.alpha = int(val) * 2
             records.append(
                 _run_adapt_variant(
-                    factor="mask_schedule",
-                    value=str(val),
+                    factor="lora_rank",
+                    value=int(val),
                     task=task,
                     samples=samples,
                     base_embeddings=embeddings,
@@ -490,30 +521,5 @@ def run_ablation(
                     smoke_test=smoke_test,
                 )
             )
-
-    for val in grid.get("lora_rank", []):
-        cfg_a = copy.deepcopy(base_adapt)
-        cfg_a.enabled = True
-        cfg_a.lora.rank = int(val)
-        cfg_a.lora.alpha = int(val) * 2
-        records.append(
-            _run_adapt_variant(
-                factor="lora_rank",
-                value=int(val),
-                task=task,
-                samples=samples,
-                base_embeddings=embeddings,
-                sample_ids=sample_ids,
-                ground_truth=ground_truth,
-                seed_labels=seed_labels,
-                bloom_cfg=base_bloom,
-                adapt_cfg=cfg_a,
-                label_mode=mode,
-                seed=seed,
-                k_seeds=k_seeds,
-                synthetic_images=synthetic_images,
-                smoke_test=smoke_test,
-            )
-        )
 
     return pd.DataFrame(records)
