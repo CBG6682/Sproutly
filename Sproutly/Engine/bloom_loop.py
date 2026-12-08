@@ -84,16 +84,24 @@ class PrototypeBank:
         update_mode: Literal["medoid", "ema"] = "medoid",
         ema_momentum: float = 0.7,
         anchor_seeds: bool = True,
+        scoring_mode: Literal["max", "centroid_max"] = "max",
+        centroid_weight: float = 0.5,
     ) -> None:
         if max_prototypes_per_class < 0:
             raise ValueError("max_prototypes_per_class must be non-negative.")
         if update_mode not in ("medoid", "ema"):
             raise ValueError(f"Unsupported prototype update_mode: {update_mode}")
+        if scoring_mode not in ("max", "centroid_max"):
+            raise ValueError(f"Unsupported prototype scoring_mode: {scoring_mode}")
+        if not (0.0 <= float(centroid_weight) <= 1.0):
+            raise ValueError("centroid_weight must be within [0.0, 1.0].")
 
         self.max_prototypes_per_class = max_prototypes_per_class
         self.update_mode = update_mode
         self.ema_momentum = ema_momentum
         self.anchor_seeds = bool(anchor_seeds)
+        self.scoring_mode = scoring_mode
+        self.centroid_weight = float(centroid_weight)
 
         self._classes: list[str] = []
         self._anchor_prototypes: dict[str, torch.Tensor] = {}
@@ -213,17 +221,24 @@ class PrototypeBank:
         return torch.cat([anchors, dynamic], dim=0)
 
     def compute_class_scores(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """Compute max cosine similarity per class [N, C] in FP32."""
+        """Compute per-class prototype similarity scores [N, C] in FP32."""
         if not self._classes:
             raise RuntimeError("PrototypeBank has not been initialized with anchor seeds.")
         if embeddings.shape[0] == 0:
             return torch.empty((0, len(self._classes)), dtype=torch.float32, device=embeddings.device)
 
+        w = min(1.0, max(0.0, float(self.centroid_weight)))
         per_class_scores: list[torch.Tensor] = []
         for cls_name in self._classes:
             protos = self.get_class_prototypes(cls_name).to(embeddings.device)
             sims = cosine_prototype_scores(embeddings, protos)  # [N, P_c]
-            per_class_scores.append(sims.max(dim=1).values)
+            max_sim = sims.max(dim=1).values
+            if self.scoring_mode == "centroid_max" and protos.shape[0] > 1:
+                centroid = l2_normalize_fp32(protos.mean(dim=0, keepdim=True))  # [1, D]
+                cent_sim = cosine_prototype_scores(embeddings, centroid).squeeze(1)  # [N]
+                per_class_scores.append((1.0 - w) * max_sim + w * cent_sim)
+            else:
+                per_class_scores.append(max_sim)
         return torch.stack(per_class_scores, dim=1)  # [N, C]
 
     def build_index(self) -> tuple[VectorIndex, list[str]]:
@@ -486,24 +501,46 @@ class BloomClusterer:
         min_cluster_size: int = 5,
         rho: float = 0.80,
         seed: int = 42,
+        backend: Literal["auto", "hdbscan", "kmeans"] = "auto",
+        hdbscan_max_dim: int = 64,
+        hdbscan_max_samples: int = 1000,
     ) -> None:
         if min_cluster_size < 1:
             raise ValueError("min_cluster_size must be >= 1.")
         if not 0.0 <= rho <= 1.0:
             raise ValueError("rho must be within [0.0, 1.0].")
+        if backend not in ("auto", "hdbscan", "kmeans"):
+            raise ValueError(f"Unsupported cluster backend: {backend}")
+        if int(hdbscan_max_dim) < 1:
+            raise ValueError("hdbscan_max_dim must be >= 1.")
+        if int(hdbscan_max_samples) < 2:
+            raise ValueError("hdbscan_max_samples must be >= 2.")
 
         # HDBSCAN requires min_cluster_size >= 2.
         self.min_cluster_size = max(2, int(min_cluster_size))
         self.rho = rho
         self.seed = seed
+        self.backend = backend
+        self.hdbscan_max_dim = int(hdbscan_max_dim)
+        self.hdbscan_max_samples = int(hdbscan_max_samples)
 
     def _cluster_embeddings(self, embeddings: torch.Tensor, num_classes: int) -> torch.Tensor:
+        """Cluster candidate embeddings [N_cand, D] into cluster IDs [N_cand] (torch.int64)."""
         n_cand = embeddings.shape[0]
         if n_cand == 0:
             return torch.empty(0, dtype=torch.int64, device=embeddings.device)
+        dim = embeddings.shape[1]
         norm_emb = l2_normalize_fp32(embeddings)
 
-        if _has_hdbscan():
+        use_hdbscan = _has_hdbscan() and (
+            self.backend == "hdbscan"
+            or (
+                self.backend == "auto"
+                and dim <= self.hdbscan_max_dim
+                and n_cand <= self.hdbscan_max_samples
+            )
+        )
+        if use_hdbscan:
             import hdbscan
 
             clusterer = hdbscan.HDBSCAN(min_cluster_size=self.min_cluster_size, metric="euclidean")
@@ -522,10 +559,21 @@ class BloomClusterer:
             max(min_k, min(n_cand // self.min_cluster_size, max(2, num_classes * 2))),
         )
         if _has_sklearn():
-            from sklearn.cluster import KMeans
+            emb_np = norm_emb.detach().cpu().numpy()
+            if n_cand > 2000:
+                from sklearn.cluster import MiniBatchKMeans
 
-            km = KMeans(n_clusters=n_clusters, n_init="auto", random_state=self.seed)
-            raw_ids = km.fit_predict(norm_emb.detach().cpu().numpy())
+                km = MiniBatchKMeans(
+                    n_clusters=n_clusters,
+                    n_init=3,
+                    batch_size=1024,
+                    random_state=self.seed,
+                )
+            else:
+                from sklearn.cluster import KMeans
+
+                km = KMeans(n_clusters=n_clusters, n_init="auto", random_state=self.seed)
+            raw_ids = km.fit_predict(emb_np)
             return torch.tensor(raw_ids, dtype=torch.int64, device=embeddings.device)
 
         return _kmeans_torch(norm_emb, n_clusters=n_clusters, seed=self.seed)
@@ -900,6 +948,9 @@ class BloomEngine:
             min_cluster_size=self.config.min_cluster_size,
             rho=self.config.rho,
             seed=self.config.seed + round_idx,
+            backend=self.config.cluster_backend,
+            hdbscan_max_dim=self.config.hdbscan_max_dim,
+            hdbscan_max_samples=self.config.hdbscan_max_samples,
         )
         high_conf_threshold = min(self.config.tau_max, tau_sim + 0.05)
         filter_res = clusterer.filter_candidates(
@@ -991,6 +1042,20 @@ class BloomEngine:
                 work_assignments[item.sample_id] = item
             if session_store is not None and kept_reviewed:
                 session_store.save_assignments(round_idx, kept_reviewed, session_id=session_id)
+            if kept_reviewed:
+                id_to_global = {sid: idx for idx, sid in enumerate(sample_ids)}
+                classes_set = set(classes)
+                reviewed_class_indices: dict[str, list[int]] = {}
+                for item in kept_reviewed:
+                    g_idx = id_to_global.get(item.sample_id)
+                    if g_idx is None:
+                        continue
+                    for lbl in item.labels:
+                        if lbl in classes_set:
+                            reviewed_class_indices.setdefault(lbl, []).append(g_idx)
+                for cls_name, idx_list in sorted(reviewed_class_indices.items()):
+                    if idx_list:
+                        bank.update_dynamic(cls_name, emb_norm[idx_list])
 
             new_rollbacks = consecutive_rollbacks + 1
             next_tau_sim = min(
@@ -1139,10 +1204,13 @@ class BloomEngine:
                 "coverage": 0.0,
                 "calibrated_tau_sim": float(self.config.tau_sim),
                 "calibrated_tau_margin": float(self.config.tau_margin),
+                "embedding_center": None,
+                "final_tau_sim": float(self.config.tau_sim),
             }
 
+        used_center: torch.Tensor | None = None
         if getattr(self.config, "center_embeddings", False):
-            emb_norm, _ = center_and_normalize_fp32(embeddings)
+            emb_norm, used_center = center_and_normalize_fp32(embeddings)
         else:
             emb_norm = l2_normalize_fp32(embeddings)
 
@@ -1151,6 +1219,8 @@ class BloomEngine:
             update_mode=self.config.prototype_update_mode,
             ema_momentum=self.config.ema_momentum,
             anchor_seeds=self.config.anchor_seeds,
+            scoring_mode=self.config.scoring_mode,
+            centroid_weight=self.config.centroid_weight,
         )
         bank.init_anchors(emb_norm, sample_ids, seed_labels)
 
@@ -1234,4 +1304,6 @@ class BloomEngine:
             "coverage": self._compute_coverage(assignments, n_total),
             "calibrated_tau_sim": float(init_tau_sim),
             "calibrated_tau_margin": float(eff_tau_margin),
+            "embedding_center": used_center,
+            "final_tau_sim": float(tau_sim),
         }

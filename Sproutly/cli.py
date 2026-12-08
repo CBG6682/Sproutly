@@ -47,6 +47,7 @@ from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictio
 from Sproutly.Engine.oracle import InteractiveCallbackAuditor, OracleAuditor
 from Sproutly.Models.lora_adapter import LoRAManager
 from Sproutly.Modules.bloom_ops import (
+    center_and_normalize_fp32,
     select_candidates_multi_label,
     select_candidates_single_label,
 )
@@ -517,7 +518,11 @@ _HF_DATASET_DEFAULTS: dict[str, dict[str, Any]] = {
     "stanfordnlp/sst2": {"repo_id": "stanfordnlp/sst2", "split": "train", "text_col": "sentence", "label_col": "label"},
     "sst2": {"repo_id": "stanfordnlp/sst2", "split": "train", "text_col": "sentence", "label_col": "label"},
     "blanchon/EuroSAT_RGB": {"repo_id": "blanchon/EuroSAT_RGB", "split": "train", "image_col": "image", "label_col": "label"},
+    "eurosat": {"repo_id": "blanchon/EuroSAT_RGB", "split": "test", "image_col": "image", "label_col": "label"},
     "tanganke/dtd": {"repo_id": "tanganke/dtd", "split": "train", "image_col": "image", "label_col": "label"},
+    "dtd": {"repo_id": "tanganke/dtd", "split": "train", "image_col": "image", "label_col": "label"},
+    "mteb/banking77": {"repo_id": "mteb/banking77", "split": "test", "text_col": "text", "label_col": "label_text"},
+    "banking77": {"repo_id": "mteb/banking77", "split": "test", "text_col": "text", "label_col": "label_text"},
 }
 
 
@@ -1071,10 +1076,31 @@ def save_inference_state(
     assignments: Mapping[str, LabelAssignment],
     bloom_cfg: BloomConfig,
     backbone: torch.nn.Module | None = None,
+    embedding_center: torch.Tensor | None = None,
+    calibrated_tau_sim: float | None = None,
+    calibrated_tau_margin: float | None = None,
 ) -> tuple[Path, Path]:
-    """Persist prototype tensors, optional backbone weights, and metadata for inference."""
+    """Persist prototype tensors, optional embedding center, backbone weights, and metadata."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+
+    used_center: torch.Tensor | None = None
+    norm_embeddings = embeddings
+    if embedding_center is not None:
+        center_cpu = embedding_center.detach().cpu().to(dtype=torch.float32)
+        if center_cpu.ndim == 1:
+            center_cpu = center_cpu.unsqueeze(0)
+        if center_cpu.ndim != 2 or center_cpu.shape != (1, embeddings.shape[1]):
+            raise ValueError(
+                f"embedding_center must have shape [1, {embeddings.shape[1]}] or [{embeddings.shape[1]}], "
+                f"got {tuple(embedding_center.shape)}."
+            )
+        used_center = center_cpu
+        if embeddings.shape[0] > 0:
+            norm_embeddings, _ = center_and_normalize_fp32(embeddings, center=used_center)
+    elif getattr(bloom_cfg, "center_embeddings", False):
+        norm_embeddings, used_center_dev = center_and_normalize_fp32(embeddings)
+        used_center = used_center_dev.detach().cpu().to(dtype=torch.float32)
 
     labeled_map: dict[str, list[str]] = {}
     for sid, assign in assignments.items():
@@ -1085,13 +1111,18 @@ def save_inference_state(
         max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
         update_mode=bloom_cfg.prototype_update_mode,
         ema_momentum=bloom_cfg.ema_momentum,
+        anchor_seeds=bloom_cfg.anchor_seeds,
+        scoring_mode=bloom_cfg.scoring_mode,
+        centroid_weight=bloom_cfg.centroid_weight,
     )
     if labeled_map:
-        bank.init_anchors(embeddings, sample_ids, labeled_map)
+        bank.init_anchors(norm_embeddings, sample_ids, labeled_map)
 
     proto_tensors: dict[str, torch.Tensor] = {}
     for cls_name in bank.classes:
         proto_tensors[f"proto::{cls_name}"] = bank.get_class_prototypes(cls_name).detach().cpu()
+    if used_center is not None:
+        proto_tensors["meta::embedding_center"] = used_center
 
     adapter_merged = False
     adapter_dir: str | None = None
@@ -1132,13 +1163,20 @@ def save_inference_state(
     state_path = out / "infer_state.pt"
     torch.save(proto_tensors, state_path)
 
+    eff_tau_sim = float(calibrated_tau_sim if calibrated_tau_sim is not None else bloom_cfg.tau_sim)
+    eff_tau_margin = float(
+        calibrated_tau_margin if calibrated_tau_margin is not None else bloom_cfg.tau_margin
+    )
     meta: dict[str, Any] = {
         "task": task_name,
         "backbone_name": backbone_name,
         "label_mode": LabelMode(label_mode).value,
         "classes": list(bank.classes),
-        "tau_sim": float(bloom_cfg.tau_sim),
-        "tau_margin": float(bloom_cfg.tau_margin),
+        "tau_sim": eff_tau_sim,
+        "tau_margin": eff_tau_margin,
+        "center_embeddings": bool(used_center is not None),
+        "scoring_mode": str(bloom_cfg.scoring_mode),
+        "centroid_weight": float(bloom_cfg.centroid_weight),
         "has_backbone_weights": backbone is not None,
         "adapter_merged": adapter_merged,
     }
@@ -1180,7 +1218,9 @@ def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch
     prototypes: dict[str, torch.Tensor] = {}
     backbone_state: dict[str, torch.Tensor] = {}
     for key, tensor in raw_tensors.items():
-        if key.startswith("proto::"):
+        if key == "meta::embedding_center":
+            meta["_embedding_center"] = tensor.detach().cpu().to(dtype=torch.float32)
+        elif key.startswith("proto::"):
             prototypes[key[len("proto::") :]] = tensor
         elif key.startswith("backbone::"):
             backbone_state[key[len("backbone::") :]] = tensor
@@ -1471,12 +1511,14 @@ def run_train_pipeline(
                 sample_size=bloom_cfg.audit_sample_size,
                 boundary_ratio=bloom_cfg.audit_boundary_ratio,
                 seed=seed,
+                rollback_error_mode=bloom_cfg.audit_error_mode,
             )
         else:
             auditor = InteractiveCallbackAuditor(
                 sample_size=bloom_cfg.audit_sample_size,
                 boundary_ratio=bloom_cfg.audit_boundary_ratio,
                 seed=seed,
+                rollback_error_mode=bloom_cfg.audit_error_mode,
             )
 
         propose_result = task.propose(
@@ -1490,6 +1532,9 @@ def run_train_pipeline(
         session.close()
         assignments: dict[str, LabelAssignment] = propose_result["assignments"]
         exported_path = task.export(samples, assignments, out_dir, fmt=export_format)
+        final_tau_sim = propose_result.get("final_tau_sim")
+        if final_tau_sim is None:
+            final_tau_sim = propose_result.get("calibrated_tau_sim")
         state_path, meta_path = save_inference_state(
             out_dir,
             task_name=task_name,
@@ -1500,6 +1545,9 @@ def run_train_pipeline(
             assignments=assignments,
             bloom_cfg=bloom_cfg,
             backbone=task.backbone if isinstance(task.backbone, torch.nn.Module) else None,
+            embedding_center=propose_result.get("embedding_center"),
+            calibrated_tau_sim=final_tau_sim,
+            calibrated_tau_margin=propose_result.get("calibrated_tau_margin"),
         )
         filtered_summary = export_filtered_dataset(
             samples,
@@ -1958,10 +2006,22 @@ def run_infer_pipeline(
     with amp_ctx:
         embeddings, sample_ids = task.featurize(infer_samples, use_cache=False)
 
+    center = meta.get("_embedding_center")
+    if isinstance(center, torch.Tensor):
+        embeddings, _ = center_and_normalize_fp32(embeddings, center=center)
+
+    raw_scoring_mode = meta.get("scoring_mode") or bloom_cfg.scoring_mode
+    raw_centroid_weight = meta.get("centroid_weight")
+    eff_centroid_weight = float(
+        bloom_cfg.centroid_weight if raw_centroid_weight is None else raw_centroid_weight
+    )
     bank = PrototypeBank(
         max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
         update_mode=bloom_cfg.prototype_update_mode,
         ema_momentum=bloom_cfg.ema_momentum,
+        anchor_seeds=bloom_cfg.anchor_seeds,
+        scoring_mode=raw_scoring_mode,
+        centroid_weight=eff_centroid_weight,
     )
     proto_vecs: list[torch.Tensor] = []
     proto_ids: list[str] = []

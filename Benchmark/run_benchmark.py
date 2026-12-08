@@ -75,7 +75,7 @@ REAL_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "fallback_hf_names": ["timm/eurosat-rgb", "tanganke/eurosat"],
         "modality": "image",
         "task_name": "image_cls",
-        "split": "train",
+        "split": "test",
         "image_col": "image",
         "label_col": "label",
     },
@@ -891,6 +891,7 @@ def run_benchmark(
     hf_dataset_split: str = "train",
     hf_secret_name: str = "HF_TOKEN",
     use_filtered_dataset: bool = False,
+    enable_lora: bool = True,
 ) -> dict[str, Any]:
     """Execute full B0-B8 benchmark, timing/VRAM measurement, ablation, and plotting."""
     hw = detect_hardware()
@@ -912,6 +913,8 @@ def run_benchmark(
 
     bloom_cfg = BloomConfig.from_dict(bloom_dict) if bloom_dict else BloomConfig()
     adapt_cfg = AdaptConfig.from_dict(adapt_dict) if adapt_dict else AdaptConfig()
+    if not enable_lora:
+        adapt_cfg.enabled = False
     resolved_amp_override = (
         amp_dtype.strip() if isinstance(amp_dtype, str) and amp_dtype.strip() else None
     )
@@ -966,6 +969,9 @@ def run_benchmark(
             target_datasets = list(task_datasets)
         else:
             target_datasets = [dataset]
+
+    if not enable_lora:
+        baseline_list = [b for b in baseline_list if b.strip().upper() != "B8"]
 
     output_cfg = cfg_dict.get("output") if isinstance(cfg_dict.get("output"), Mapping) else {}
     out_dir = Path(output_dir if output_dir is not None else output_cfg.get("results_dir", "Docs/Results"))
@@ -1283,6 +1289,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hf-secret-name", type=str, default="HF_TOKEN", help="Environment/Colab secret name for Hugging Face token.")
     parser.add_argument("--use-filtered-dataset", action="store_true", help="Load pre-filtered dataset from HF Dataset repo when available.")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast synthetic CPU smoke benchmark.")
+    parser.add_argument("--no-lora", action="store_true", help="Disable LoRA adaptation and skip the B8 baseline.")
     parser.add_argument("--no-ablation", action="store_true", help="Skip ablation sweep.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory for CSV/JSON outputs (defaults to Configs/benchmark.yaml output.results_dir).")
     parser.add_argument("--assets-dir", type=str, default=None, help="Directory for matplotlib plots (defaults to Configs/benchmark.yaml output.assets_dir).")
@@ -1321,6 +1328,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         hf_dataset_split=args.hf_dataset_split,
         hf_secret_name=args.hf_secret_name,
         use_filtered_dataset=bool(args.use_filtered_dataset),
+        enable_lora=not bool(args.no_lora),
     )
     print(
         json.dumps(

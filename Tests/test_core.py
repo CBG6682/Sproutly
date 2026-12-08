@@ -616,6 +616,162 @@ def test_resolve_dataloader_kwargs_disables_workers_for_implicit_cpu() -> None:
         }
 
 
+def test_bloom_config_extended_fields_and_validation() -> None:
+    default_cfg = BloomConfig()
+    assert default_cfg.audit_error_mode == "all"
+    assert default_cfg.scoring_mode == "max"
+    assert default_cfg.centroid_weight == 0.5
+    assert default_cfg.cluster_backend == "auto"
+    assert default_cfg.hdbscan_max_dim == 64
+    assert default_cfg.hdbscan_max_samples == 1000
+
+    # Validation guards on new fields.
+    _assert_raises(ValueError, BloomConfig, audit_error_mode="invalid")
+    _assert_raises(ValueError, BloomConfig, scoring_mode="invalid")
+    _assert_raises(ValueError, BloomConfig, centroid_weight=-0.1)
+    _assert_raises(ValueError, BloomConfig, centroid_weight=1.1)
+    _assert_raises(ValueError, BloomConfig, cluster_backend="dbscan")
+    _assert_raises(ValueError, BloomConfig, hdbscan_max_dim=0)
+    _assert_raises(ValueError, BloomConfig, hdbscan_max_samples=1)
+
+    # Verify updated Configs/bloom.yaml and Configs/adapt.yaml load cleanly when PyYAML is available.
+    repo_root = Path(__file__).resolve().parents[1]
+    if getattr(repro_mod, "yaml", None) is not None:
+        bloom_yaml = BloomConfig.from_yaml(repo_root / "Configs" / "bloom.yaml")
+        assert abs(bloom_yaml.tau_min - 0.15) < 1e-9
+        assert abs(bloom_yaml.tau_step_down - 0.06) < 1e-9
+        assert abs(bloom_yaml.tau_margin - 0.03) < 1e-9
+        assert abs(bloom_yaml.rho - 0.70) < 1e-9
+        assert abs(bloom_yaml.calibrate_quantile - 0.70) < 1e-9
+        assert bloom_yaml.audit_sample_size == 10
+        assert abs(bloom_yaml.audit_ratio - 0.10) < 1e-9
+        assert abs(bloom_yaml.audit_boundary_ratio - 0.30) < 1e-9
+        assert bloom_yaml.audit_error_mode == "random_only"
+        assert bloom_yaml.scoring_mode == "centroid_max"
+        assert abs(bloom_yaml.centroid_weight - 0.5) < 1e-9
+        assert bloom_yaml.cluster_backend == "auto"
+        assert bloom_yaml.hdbscan_max_dim == 64
+        assert bloom_yaml.hdbscan_max_samples == 1000
+
+        adapt_yaml = AdaptConfig.from_yaml(repo_root / "Configs" / "adapt.yaml")
+        assert abs(adapt_yaml.training.lr - 5.0e-5) < 1e-12
+        assert abs(adapt_yaml.training.backbone_lr_scale - 0.2) < 1e-9
+        assert abs(adapt_yaml.guard.min_knn_stability - 0.55) < 1e-9
+        assert abs(adapt_yaml.guard.max_silhouette_drop - 0.02) < 1e-9
+        assert abs(adapt_yaml.guard.max_loso_drop - 0.03) < 1e-9
+
+
+def test_oracle_and_callback_auditor_random_only_rollback_error_mode() -> None:
+    import random
+    from Sproutly.Engine.oracle import (
+        InteractiveCallbackAuditor,
+        OracleAuditor,
+        _select_audit_batch_split,
+    )
+
+    # Lowest-confidence boundary candidates (s0..s2) are wrong; random candidates (s3..s9) are right.
+    gt = {f"s{i}": ["dog"] if i < 3 else ["cat"] for i in range(10)}
+    candidates = [
+        LabelAssignment(
+            sample_id=f"s{i}",
+            labels=["cat"],
+            source="auto",
+            round_idx=1,
+            confidence=0.50 + 0.04 * i,
+            status="auto",
+        )
+        for i in range(10)
+    ]
+
+    boundary_batch, random_batch = _select_audit_batch_split(
+        candidates, sample_size=10, boundary_ratio=0.30, rng=random.Random(42)
+    )
+    assert [c.sample_id for c in boundary_batch] == ["s0", "s1", "s2"]
+    assert len(random_batch) == 7
+    assert set(c.sample_id for c in boundary_batch).isdisjoint(c.sample_id for c in random_batch)
+
+    _assert_raises(ValueError, OracleAuditor, gt, rollback_error_mode="invalid")
+    _assert_raises(ValueError, InteractiveCallbackAuditor, None, rollback_error_mode="invalid")
+
+    all_auditor = OracleAuditor(
+        ground_truth=gt,
+        sample_size=10,
+        boundary_ratio=0.30,
+        seed=42,
+        rollback_error_mode="all",
+    )
+    reviewed_all, err_all = all_auditor.audit(candidates, round_idx=1)
+    assert len(reviewed_all) == 10
+    assert all_auditor.total_human_queries == 10
+    assert abs(err_all - 0.30) < 1e-6
+
+    random_auditor = OracleAuditor(
+        ground_truth=gt,
+        sample_size=10,
+        boundary_ratio=0.30,
+        seed=42,
+        rollback_error_mode="random_only",
+    )
+    reviewed_rand, err_rand = random_auditor.audit(candidates, round_idx=1)
+    assert len(reviewed_rand) == 10
+    assert random_auditor.total_human_queries == 10
+    assert abs(err_rand - 0.0) < 1e-6
+    reviewed_map = {item.sample_id: item for item in reviewed_rand}
+    assert reviewed_map["s0"].labels == ["dog"]
+    assert reviewed_map["s1"].labels == ["dog"]
+    assert reviewed_map["s2"].labels == ["dog"]
+
+    # When boundary_ratio=1.0 (random_batch empty), fall back to all audited candidates.
+    boundary_only_auditor = OracleAuditor(
+        ground_truth=gt,
+        sample_size=3,
+        boundary_ratio=1.0,
+        seed=42,
+        rollback_error_mode="random_only",
+    )
+    _, err_boundary_only = boundary_only_auditor.audit(candidates, round_idx=1)
+    assert abs(err_boundary_only - 1.0) < 1e-6
+    assert boundary_only_auditor.total_human_queries == 3
+
+    # InteractiveCallbackAuditor with list return ignores boundary errors in random_only mode.
+    def _list_cb(batch: list[LabelAssignment], r_idx: int) -> list[LabelAssignment]:
+        return [
+            LabelAssignment(
+                sample_id=item.sample_id,
+                labels=gt[item.sample_id],
+                source="interactive",
+                round_idx=r_idx,
+                confidence=1.0,
+                status="reviewed",
+            )
+            for item in batch
+        ]
+
+    cb_list_auditor = InteractiveCallbackAuditor(
+        callback=_list_cb,
+        sample_size=10,
+        boundary_ratio=0.30,
+        seed=42,
+        rollback_error_mode="random_only",
+    )
+    cb_reviewed, cb_err = cb_list_auditor.audit(candidates, round_idx=1)
+    assert len(cb_reviewed) == 10
+    assert cb_list_auditor.total_human_queries == 10
+    assert abs(cb_err - 0.0) < 1e-6
+
+    # Tuple return from callback preserves explicit error_rate even in random_only mode.
+    cb_tuple_auditor = InteractiveCallbackAuditor(
+        callback=lambda batch, r_idx: (_list_cb(batch, r_idx), 0.42),
+        sample_size=10,
+        boundary_ratio=0.30,
+        seed=42,
+        rollback_error_mode="random_only",
+    )
+    _, cb_tuple_err = cb_tuple_auditor.audit(candidates, round_idx=1)
+    assert abs(cb_tuple_err - 0.42) < 1e-6
+    assert cb_tuple_auditor.total_human_queries == 10
+
+
 def _run_all() -> None:
     tests = [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
     for test_fn in tests:

@@ -534,6 +534,8 @@ def _run_bloom_with_trajectory(
         update_mode=engine.config.prototype_update_mode,
         ema_momentum=engine.config.ema_momentum,
         anchor_seeds=engine.config.anchor_seeds,
+        scoring_mode=engine.config.scoring_mode,
+        centroid_weight=engine.config.centroid_weight,
     )
     bank.init_anchors(emb_norm, sample_id_list, seed_labels)
 
@@ -658,6 +660,7 @@ class BaselineRunner:
             sample_size=cfg.audit_sample_size,
             boundary_ratio=cfg.audit_boundary_ratio,
             seed=seed,
+            rollback_error_mode=cfg.audit_error_mode,
         )
 
         start_time = time.perf_counter()

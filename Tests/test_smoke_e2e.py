@@ -25,6 +25,7 @@ from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.cli import (
     HAS_TYPER,
+    _HF_DATASET_DEFAULTS,
     _create_task_plugin,
     _load_dataset_for_task,
     _load_label_mapping,
@@ -32,6 +33,7 @@ from Sproutly.cli import (
     _resolve_default_backbone,
     app,
     load_assignments_from_file,
+    load_inference_state,
     run_export_pipeline,
     run_hub_push_dataset_pipeline,
     run_hub_push_pipeline,
@@ -1165,6 +1167,117 @@ class TestEndToEndSmoke(unittest.TestCase):
                     self.assertEqual(r_ds_push.exit_code, 0, msg=r_ds_push.output)
                 else:
                     app(cli_args)
+
+    def test_inference_state_center_and_calibrated_tau_round_trip_and_hf_defaults(self) -> None:
+        for key in ("eurosat", "mteb/banking77", "banking77", "dtd"):
+            self.assertIn(key, _HF_DATASET_DEFAULTS)
+        self.assertEqual(_HF_DATASET_DEFAULTS["eurosat"]["repo_id"], "blanchon/EuroSAT_RGB")
+        self.assertEqual(_HF_DATASET_DEFAULTS["eurosat"]["split"], "test")
+        self.assertEqual(_HF_DATASET_DEFAULTS["mteb/banking77"]["label_col"], "label_text")
+        self.assertEqual(_HF_DATASET_DEFAULTS["banking77"]["label_col"], "label_text")
+        self.assertEqual(_HF_DATASET_DEFAULTS["dtd"]["repo_id"], "tanganke/dtd")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            # Construct anisotropic embeddings with a large shared offset so raw cosine fails without centering.
+            offset = torch.tensor([10.0, 10.0, 0.0, 0.0], dtype=torch.float32)
+            raw_train = torch.stack(
+                [
+                    offset + torch.tensor([0.0, 0.0, 1.0, 0.0]),
+                    offset + torch.tensor([0.0, 0.0, 0.9, 0.2]),
+                    offset + torch.tensor([0.0, 0.0, -1.0, 0.0]),
+                    offset + torch.tensor([0.0, 0.0, -0.9, -0.2]),
+                ],
+                dim=0,
+            )
+            train_ids = ["s0", "s1", "s2", "s3"]
+            assigns = {
+                "s0": LabelAssignment("s0", ["pos"], "seed", 0, 1.0, "seed"),
+                "s1": LabelAssignment("s1", ["pos"], "auto", 1, 0.95, "auto"),
+                "s2": LabelAssignment("s2", ["neg"], "seed", 0, 1.0, "seed"),
+                "s3": LabelAssignment("s3", ["neg"], "auto", 1, 0.95, "auto"),
+            }
+            cfg = BloomConfig(
+                tau_sim=0.50,
+                tau_min=0.20,
+                tau_max=0.95,
+                tau_margin=0.05,
+                center_embeddings=True,
+                scoring_mode="centroid_max",
+                centroid_weight=0.5,
+            )
+            state_dir = root / "centered_state"
+            state_file, meta_file = save_inference_state(
+                state_dir,
+                task_name="text_cls",
+                backbone_name="TinySyntheticTextEncoder",
+                label_mode=LabelMode.SINGLE_LABEL,
+                embeddings=raw_train,
+                sample_ids=train_ids,
+                assignments=assigns,
+                bloom_cfg=cfg,
+                calibrated_tau_sim=0.42,
+                calibrated_tau_margin=0.11,
+            )
+
+            raw_pt = torch.load(state_file, map_location="cpu", weights_only=True)
+            self.assertIn("meta::embedding_center", raw_pt)
+            self.assertEqual(tuple(raw_pt["meta::embedding_center"].shape), (1, 4))
+            self.assertEqual(raw_pt["meta::embedding_center"].dtype, torch.float32)
+
+            prototypes, _, loaded_meta = load_inference_state(state_dir)
+            self.assertNotIn("meta::embedding_center", prototypes)
+            self.assertEqual(set(prototypes.keys()), {"neg", "pos"})
+            self.assertIn("_embedding_center", loaded_meta)
+            self.assertEqual(tuple(loaded_meta["_embedding_center"].shape), (1, 4))
+            self.assertAlmostEqual(float(loaded_meta["tau_sim"]), 0.42, places=6)
+            self.assertAlmostEqual(float(loaded_meta["tau_margin"]), 0.11, places=6)
+            self.assertTrue(loaded_meta["center_embeddings"])
+            self.assertEqual(loaded_meta["scoring_mode"], "centroid_max")
+            self.assertAlmostEqual(float(loaded_meta["centroid_weight"]), 0.5, places=6)
+
+            meta_json = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(float(meta_json["tau_sim"]), 0.42, places=6)
+            self.assertAlmostEqual(float(meta_json["tau_margin"]), 0.11, places=6)
+            self.assertTrue(meta_json["center_embeddings"])
+
+            infer_csv = root / "infer_inputs.csv"
+            with infer_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "text"])
+                writer.writerow(["q0", "pos sample"])
+                writer.writerow(["q1", "neg sample"])
+
+            query_embs = torch.stack(
+                [
+                    offset + torch.tensor([0.0, 0.0, 1.0, 0.05]),
+                    offset + torch.tensor([0.0, 0.0, -1.0, -0.05]),
+                ],
+                dim=0,
+            )
+
+            class _FakeCenterTask:
+                def __init__(self) -> None:
+                    self.backbone = None
+                    self.backbone_name = "TinySyntheticTextEncoder"
+                    self.image_size = (224, 224)
+                    self.max_length = 256
+
+                def featurize(self, samples: list[SampleRecord], use_cache: bool = False) -> tuple[torch.Tensor, list[str]]:
+                    return query_embs, [s.id for s in samples]
+
+            infer_out = root / "infer_centered_out"
+            with patch("Sproutly.cli._create_task_plugin", return_value=_FakeCenterTask()):
+                infer_res = run_infer_pipeline(
+                    state_path=state_dir,
+                    data_path=infer_csv,
+                    output_dir=infer_out,
+                    device="cpu",
+                )
+            self.assertEqual(infer_res["accepted_count"], 2)
+            preds = load_assignments_from_file(infer_res["exported_path"])
+            self.assertEqual(preds["q0"].labels, ["pos"])
+            self.assertEqual(preds["q1"].labels, ["neg"])
 
 
 if __name__ == "__main__":

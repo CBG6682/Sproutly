@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import logging
 import random
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 import warnings
 
 from Sproutly.Core.schemas import LabelAssignment
@@ -11,15 +11,15 @@ from Sproutly.Core.schemas import LabelAssignment
 _LOGGER = logging.getLogger(__name__)
 
 
-def _select_audit_batch(
+def _select_audit_batch_split(
     candidates: Sequence[LabelAssignment],
     sample_size: int,
     boundary_ratio: float,
     rng: random.Random,
-) -> list[LabelAssignment]:
-    """Select boundary-closest and random candidates for round auditing."""
+) -> tuple[list[LabelAssignment], list[LabelAssignment]]:
+    """Select boundary-closest and random candidates as disjoint (boundary_batch, random_batch)."""
     if not candidates or sample_size <= 0:
-        return []
+        return [], []
 
     n_total = min(sample_size, len(candidates))
     n_boundary = min(n_total, max(0, round(n_total * boundary_ratio)))
@@ -35,8 +35,26 @@ def _select_audit_batch(
     n_random = n_total - len(boundary_indices)
     random_indices = rng.sample(remaining_indices, k=n_random) if n_random > 0 and remaining_indices else []
 
-    selected_indices = boundary_indices + random_indices
-    return [candidates[idx] for idx in selected_indices]
+    return (
+        [candidates[idx] for idx in boundary_indices],
+        [candidates[idx] for idx in random_indices],
+    )
+
+
+def _select_audit_batch(
+    candidates: Sequence[LabelAssignment],
+    sample_size: int,
+    boundary_ratio: float,
+    rng: random.Random,
+) -> list[LabelAssignment]:
+    """Select boundary-closest and random candidates for round auditing."""
+    boundary_batch, random_batch = _select_audit_batch_split(
+        candidates=candidates,
+        sample_size=sample_size,
+        boundary_ratio=boundary_ratio,
+        rng=rng,
+    )
+    return boundary_batch + random_batch
 
 
 class BaseAuditor(ABC):
@@ -64,12 +82,18 @@ class OracleAuditor(BaseAuditor):
         sample_size: int = 16,
         boundary_ratio: float = 0.5,
         seed: int = 42,
+        rollback_error_mode: Literal["all", "random_only"] = "all",
     ) -> None:
         super().__init__()
         if sample_size < 0:
             raise ValueError("sample_size must be non-negative.")
         if not 0.0 <= boundary_ratio <= 1.0:
             raise ValueError("boundary_ratio must be within [0.0, 1.0].")
+        if rollback_error_mode not in ("all", "random_only"):
+            raise ValueError(
+                f"Invalid rollback_error_mode '{rollback_error_mode}'. "
+                "Expected 'all' or 'random_only'."
+            )
 
         self.ground_truth: dict[str, list[str]] = {
             sid: list(labels) for sid, labels in ground_truth.items()
@@ -77,6 +101,7 @@ class OracleAuditor(BaseAuditor):
         self.sample_size = sample_size
         self.boundary_ratio = boundary_ratio
         self.seed = seed
+        self.rollback_error_mode = rollback_error_mode
         self._rng = random.Random(seed)
 
     def audit(
@@ -85,19 +110,31 @@ class OracleAuditor(BaseAuditor):
         round_idx: int,
     ) -> tuple[list[LabelAssignment], float]:
         """Sample boundary and random candidates, verify against ground truth, and track query cost."""
-        selected = _select_audit_batch(candidates, self.sample_size, self.boundary_ratio, self._rng)
+        boundary_batch, random_batch = _select_audit_batch_split(
+            candidates, self.sample_size, self.boundary_ratio, self._rng
+        )
+        selected = boundary_batch + random_batch
         if not selected:
             return [], 0.0
 
+        boundary_count = len(boundary_batch)
         reviewed: list[LabelAssignment] = []
         errors = 0
         verified_count = 0
-        for cand in selected:
+        random_errors = 0
+        random_verified_count = 0
+        for idx, cand in enumerate(selected):
+            is_random = idx >= boundary_count
             if cand.sample_id in self.ground_truth:
                 verified_count += 1
                 gt_labels = list(self.ground_truth[cand.sample_id])
-                if set(cand.labels) != set(gt_labels):
+                is_error = set(cand.labels) != set(gt_labels)
+                if is_error:
                     errors += 1
+                if is_random:
+                    random_verified_count += 1
+                    if is_error:
+                        random_errors += 1
                 reviewed.append(
                     LabelAssignment(
                         sample_id=cand.sample_id,
@@ -117,7 +154,10 @@ class OracleAuditor(BaseAuditor):
                 )
 
         self.total_human_queries += verified_count
-        error_rate = float(errors / verified_count) if verified_count > 0 else 0.0
+        if self.rollback_error_mode == "random_only" and random_verified_count > 0:
+            error_rate = float(random_errors / random_verified_count)
+        else:
+            error_rate = float(errors / verified_count) if verified_count > 0 else 0.0
         self.audit_history.append(
             {
                 "round_idx": round_idx,
@@ -143,17 +183,24 @@ class InteractiveCallbackAuditor(BaseAuditor):
         sample_size: int = 16,
         boundary_ratio: float = 0.5,
         seed: int = 42,
+        rollback_error_mode: Literal["all", "random_only"] = "all",
     ) -> None:
         super().__init__()
         if sample_size < 0:
             raise ValueError("sample_size must be non-negative.")
         if not 0.0 <= boundary_ratio <= 1.0:
             raise ValueError("boundary_ratio must be within [0.0, 1.0].")
+        if rollback_error_mode not in ("all", "random_only"):
+            raise ValueError(
+                f"Invalid rollback_error_mode '{rollback_error_mode}'. "
+                "Expected 'all' or 'random_only'."
+            )
 
         self.callback = callback
         self.sample_size = sample_size
         self.boundary_ratio = boundary_ratio
         self.seed = seed
+        self.rollback_error_mode = rollback_error_mode
         self._rng = random.Random(seed)
         if self.callback is None:
             warnings.warn(
@@ -169,7 +216,10 @@ class InteractiveCallbackAuditor(BaseAuditor):
         round_idx: int,
     ) -> tuple[list[LabelAssignment], float]:
         """Select an audit batch and pass it to the interactive callback."""
-        selected = _select_audit_batch(candidates, self.sample_size, self.boundary_ratio, self._rng)
+        boundary_batch, random_batch = _select_audit_batch_split(
+            candidates, self.sample_size, self.boundary_ratio, self._rng
+        )
+        selected = boundary_batch + random_batch
         if not selected:
             return [], 0.0
 
@@ -215,7 +265,24 @@ class InteractiveCallbackAuditor(BaseAuditor):
                     for cand, item in audited_items
                     if item.status == "unknown" or set(item.labels) != set(cand.labels)
                 )
-                error_rate = float(mismatches / audited_count) if audited_count > 0 else 0.0
+                if self.rollback_error_mode == "random_only" and random_batch:
+                    random_audited_items = [
+                        (cand, reviewed_map[cand.sample_id])
+                        for cand in random_batch
+                        if cand.sample_id in reviewed_map
+                        and reviewed_map[cand.sample_id].status != "review_queue"
+                    ]
+                    if random_audited_items:
+                        random_mismatches = sum(
+                            1
+                            for cand, item in random_audited_items
+                            if item.status == "unknown" or set(item.labels) != set(cand.labels)
+                        )
+                        error_rate = float(random_mismatches / len(random_audited_items))
+                    else:
+                        error_rate = float(mismatches / audited_count) if audited_count > 0 else 0.0
+                else:
+                    error_rate = float(mismatches / audited_count) if audited_count > 0 else 0.0
 
         self.total_human_queries += audited_count
         self.audit_history.append(

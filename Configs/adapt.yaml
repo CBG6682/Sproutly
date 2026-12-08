@@ -25,8 +25,8 @@ lora:
 training:
   epochs: 3
   batch_size: 16
-  lr: 1.0e-4
-  backbone_lr_scale: 0.3
+  lr: 5.0e-5
+  backbone_lr_scale: 0.2
   weight_decay: 0.01
   warmup_ratio: 0.1
   grad_accum_steps: 1
@@ -37,7 +37,7 @@ training:
 guard:
   max_silhouette_samples: 2048
   knn_k: 10
-  min_knn_stability: 0.45
-  max_silhouette_drop: 0.05
+  min_knn_stability: 0.55
+  max_silhouette_drop: 0.02
   min_effective_rank_ratio: 0.50
-  max_loso_drop: 0.05
+  max_loso_drop: 0.03

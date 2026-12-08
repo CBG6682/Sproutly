@@ -558,6 +558,8 @@ class TestBloomEngine(unittest.TestCase):
             min_cluster_size=4,
             use_secondary_probe=False,
             audit_sample_size=4,
+            scoring_mode="centroid_max",
+            centroid_weight=0.5,
         )
         auditor = OracleAuditor(bad_gt, sample_size=4, boundary_ratio=0.5, seed=42)
         engine = BloomEngine(cfg)
@@ -1089,6 +1091,228 @@ class TestBloomEngine(unittest.TestCase):
                     auditor=auditor,
                 )
         self.assertEqual(auditor.sample_size, 16)
+
+    def test_prototype_bank_centroid_max_scoring(self) -> None:
+        with self.assertRaises(ValueError):
+            PrototypeBank(scoring_mode="invalid")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            PrototypeBank(scoring_mode="centroid_max", centroid_weight=1.5)
+
+        embs = torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        sids = ["s0a", "s0b", "s1"]
+        seeds = {"s0a": ["c0"], "s0b": ["c0"], "s1": ["c1"]}
+
+        bank_max = PrototypeBank(scoring_mode="max")
+        bank_cm = PrototypeBank(scoring_mode="centroid_max", centroid_weight=0.5)
+        bank_max.init_anchors(embs, sids, seeds)
+        bank_cm.init_anchors(embs, sids, seeds)
+
+        query = l2_normalize_fp32(torch.tensor([[0.9, 0.1, 0.0, 0.0]], dtype=torch.float32))
+        scores_max = bank_max.compute_class_scores(query)
+        scores_cm = bank_cm.compute_class_scores(query)
+        self.assertEqual(scores_cm.shape, (1, 2))
+        self.assertEqual(scores_cm.dtype, torch.float32)
+
+        # Single prototype class (c1) has identical score in both modes.
+        self.assertAlmostEqual(float(scores_cm[0, 1].item()), float(scores_max[0, 1].item()), places=6)
+
+        # Multi-prototype class (c0) blends max_sim and centroid_sim: 0.5 * max_sim + 0.5 * cent_sim.
+        c0_protos = bank_cm.get_class_prototypes("c0")
+        c0_centroid = l2_normalize_fp32(c0_protos.mean(dim=0, keepdim=True))
+        expected_cent = float((query @ c0_centroid.T).item())
+        expected_blend = 0.5 * float(scores_max[0, 0].item()) + 0.5 * expected_cent
+        self.assertAlmostEqual(float(scores_cm[0, 0].item()), expected_blend, places=5)
+
+    def test_clusterer_skips_hdbscan_high_dim_and_uses_minibatch_kmeans_large_n(self) -> None:
+        hdbscan_calls = 0
+
+        class _SpyHDBSCAN:
+            def __init__(self, min_cluster_size: int, metric: str) -> None:
+                pass
+
+            def fit_predict(self, data: np.ndarray) -> np.ndarray:
+                nonlocal hdbscan_calls
+                hdbscan_calls += 1
+                return np.zeros((data.shape[0],), dtype=np.int64)
+
+        fake_mod = types.SimpleNamespace(HDBSCAN=_SpyHDBSCAN)
+        high_dim_emb = l2_normalize_fp32(torch.randn(16, 128))
+        auto_clusterer = BloomClusterer(
+            min_cluster_size=3,
+            backend="auto",
+            hdbscan_max_dim=64,
+            hdbscan_max_samples=1000,
+        )
+        with (
+            patch("Sproutly.Engine.bloom_loop._has_hdbscan", return_value=True),
+            patch.dict(sys.modules, {"hdbscan": fake_mod}),
+        ):
+            cids_auto = auto_clusterer._cluster_embeddings(high_dim_emb, num_classes=2)
+            self.assertEqual(hdbscan_calls, 0)
+            self.assertEqual(cids_auto.shape, (16,))
+            self.assertEqual(cids_auto.dtype, torch.int64)
+
+            # Sample-count threshold also skips HDBSCAN in auto mode.
+            many_low_dim = l2_normalize_fp32(torch.randn(12, 4))
+            small_cap_clusterer = BloomClusterer(
+                min_cluster_size=3,
+                backend="auto",
+                hdbscan_max_dim=64,
+                hdbscan_max_samples=10,
+            )
+            small_cap_clusterer._cluster_embeddings(many_low_dim, num_classes=2)
+            self.assertEqual(hdbscan_calls, 0)
+
+            # Explicit backend="hdbscan" forces HDBSCAN even when D > hdbscan_max_dim.
+            forced_clusterer = BloomClusterer(min_cluster_size=3, backend="hdbscan")
+            forced_clusterer._cluster_embeddings(high_dim_emb, num_classes=2)
+            self.assertEqual(hdbscan_calls, 1)
+
+        # MiniBatchKMeans is used when N_cand > 2000 and sklearn is available.
+        from sklearn.cluster import MiniBatchKMeans as RealMiniBatchKMeans
+
+        mb_kwargs_seen: list[dict[str, object]] = []
+
+        def _spy_minibatch(*args: object, **kwargs: object) -> RealMiniBatchKMeans:
+            mb_kwargs_seen.append(dict(kwargs))
+            return RealMiniBatchKMeans(*args, **kwargs)  # type: ignore[arg-type]
+
+        large_emb = l2_normalize_fp32(torch.randn(2005, 8))
+        kmeans_clusterer = BloomClusterer(min_cluster_size=5, backend="kmeans", seed=17)
+        with patch("sklearn.cluster.MiniBatchKMeans", side_effect=_spy_minibatch):
+            large_cids = kmeans_clusterer._cluster_embeddings(large_emb, num_classes=3)
+
+        self.assertEqual(len(mb_kwargs_seen), 1)
+        self.assertEqual(mb_kwargs_seen[0]["n_init"], 3)
+        self.assertEqual(mb_kwargs_seen[0]["batch_size"], 1024)
+        self.assertEqual(mb_kwargs_seen[0]["random_state"], 17)
+        self.assertEqual(large_cids.shape, (2005,))
+        self.assertEqual(large_cids.dtype, torch.int64)
+
+    def test_step_round_rollback_updates_dynamic_prototypes_from_kept_reviewed(self) -> None:
+        embs = l2_normalize_fp32(
+            torch.tensor(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.98, 0.2, 0.0, 0.0],
+                    [0.2, 0.98, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                ],
+                dtype=torch.float32,
+            )
+        )
+        sids = ["s0", "s1", "u0", "u1", "u_sub"]
+        seeds = {"s0": ["c0"], "s1": ["c1"]}
+        bank = PrototypeBank(max_prototypes_per_class=3, update_mode="medoid", anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+        initial_anchor_c0 = bank.anchor_prototypes["c0"].clone()
+
+        assignments = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+
+        def _cb(batch: list[LabelAssignment], r_idx: int) -> tuple[list[LabelAssignment], float]:
+            reviewed = [
+                LabelAssignment("u_sub", ["c0"], "interactive", r_idx, 1.0, "reviewed"),
+                LabelAssignment("u1", ["nonexistent_cls"], "interactive", r_idx, 1.0, "reviewed"),
+            ]
+            return reviewed, 0.90  # Force rollback (> eps)
+
+        auditor = InteractiveCallbackAuditor(callback=_cb, sample_size=2)
+        cfg = BloomConfig(
+            tau_sim=0.70,
+            tau_min=0.50,
+            tau_margin=0.05,
+            eps=0.15,
+            min_cluster_size=2,
+            use_secondary_probe=False,
+        )
+        engine = BloomEngine(cfg)
+        step_res = engine.step_round(
+            round_idx=1,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assignments,
+            current_tau_sim=0.70,
+            auditor=auditor,
+        )
+
+        self.assertTrue(step_res["rolled_back"])
+        self.assertTrue(torch.allclose(bank.anchor_prototypes["c0"], initial_anchor_c0))
+        self.assertEqual(bank.dynamic_prototypes["c0"].shape, (1, 4))
+        self.assertTrue(torch.allclose(bank.dynamic_prototypes["c0"][0], embs[4], atol=1e-5))
+        self.assertEqual(bank.dynamic_prototypes["c1"].shape[0], 0)
+
+    def test_bloom_engine_run_returns_embedding_center_and_final_tau_sim(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=8, dim=16, noise=0.04, seed=21
+        )
+        # Shift embeddings so mean-centering produces a non-zero center.
+        shifted_embs = embs + 0.5
+        auditor = OracleAuditor(gt, sample_size=4, seed=21)
+
+        cfg_centered = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.45,
+            tau_step_down=0.05,
+            tau_margin=0.05,
+            min_cluster_size=3,
+            max_rounds=4,
+            center_embeddings=True,
+            auto_calibrate_tau=True,
+            scoring_mode="centroid_max",
+            centroid_weight=0.5,
+            use_secondary_probe=False,
+            audit_sample_size=4,
+        )
+        res_centered = BloomEngine(cfg_centered).run(shifted_embs, sids, seeds, auditor=auditor)
+        self.assertIn("embedding_center", res_centered)
+        self.assertIn("final_tau_sim", res_centered)
+        center = res_centered["embedding_center"]
+        self.assertIsNotNone(center)
+        assert center is not None
+        self.assertEqual(center.shape, (1, 16))
+        self.assertEqual(center.dtype, torch.float32)
+        self.assertIsInstance(res_centered["final_tau_sim"], float)
+        self.assertGreaterEqual(res_centered["final_tau_sim"], cfg_centered.tau_min)
+        self.assertLessEqual(res_centered["final_tau_sim"], cfg_centered.tau_max)
+
+        cfg_uncentered = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.45,
+            tau_margin=0.05,
+            min_cluster_size=3,
+            max_rounds=2,
+            center_embeddings=False,
+            use_secondary_probe=False,
+            audit_sample_size=4,
+        )
+        res_uncentered = BloomEngine(cfg_uncentered).run(embs, sids, seeds, auditor=auditor)
+        self.assertIsNone(res_uncentered["embedding_center"])
+        self.assertIsInstance(res_uncentered["final_tau_sim"], float)
+
+        res_empty = BloomEngine(cfg_centered).run(
+            torch.empty((0, 16), dtype=torch.float32), [], {}, auditor=auditor
+        )
+        self.assertIsNone(res_empty["embedding_center"])
+        self.assertAlmostEqual(res_empty["final_tau_sim"], cfg_centered.tau_sim, places=6)
 
 
 if __name__ == "__main__":

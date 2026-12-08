@@ -27,6 +27,7 @@ from Benchmark.baselines import (
     sample_k_seeds,
 )
 from Benchmark.run_benchmark import (
+    REAL_DATASET_SPECS,
     _infer_vision_image_size,
     _load_benchmark_dataset,
     _load_optional_yaml,
@@ -1517,6 +1518,127 @@ class BenchmarkSuiteTests(unittest.TestCase):
             float(yaml_res["metrics"]["coverage"]),
             float(old_res["metrics"]["coverage"]) + 0.30,
         )
+
+    def test_no_lora_flag_eurosat_split_and_config_propagation(self) -> None:
+        self.assertEqual(REAL_DATASET_SPECS["eurosat"]["split"], "test")
+        self.assertEqual(REAL_DATASET_SPECS["banking77"]["hf_name"], "PolyAI/banking77")
+        self.assertIn("mteb/banking77", REAL_DATASET_SPECS["banking77"]["fallback_hf_names"])
+
+        parsed_default = build_parser().parse_args([])
+        self.assertFalse(parsed_default.no_lora)
+        parsed_no_lora = build_parser().parse_args(["--no-lora"])
+        self.assertTrue(parsed_no_lora.no_lora)
+
+        with patch("Benchmark.run_benchmark.run_benchmark") as mock_rb:
+            mock_rb.return_value = {
+                "hardware": "cpu",
+                "mode": "synthetic_smoke",
+                "is_synthetic_smoke": True,
+                "dataset": "synthetic",
+                "backbone": "TinySyntheticViT",
+                "raw_df": [],
+                "ablation_df": [],
+                "timing_vram": {},
+                "artifacts": {},
+            }
+            benchmark_main(["--smoke-test", "--no-ablation", "--no-lora"])
+            self.assertFalse(mock_rb.call_args.kwargs["enable_lora"])
+
+            benchmark_main(["--smoke-test", "--no-ablation"])
+            self.assertTrue(mock_rb.call_args.kwargs["enable_lora"])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            seen_adapt_enabled: list[bool] = []
+            orig_runner = BaselineRunner
+
+            def _spy_runner(*args: Any, **kwargs: Any) -> BaselineRunner:
+                adapt_cfg = kwargs.get("adapt_cfg")
+                if adapt_cfg is not None:
+                    seen_adapt_enabled.append(bool(adapt_cfg.enabled))
+                return orig_runner(*args, **kwargs)
+
+            with patch("Benchmark.run_benchmark.BaselineRunner", side_effect=_spy_runner):
+                res = run_benchmark(
+                    task_name="image_cls",
+                    baselines=["B0", "B7", "B8"],
+                    run_ablation_study=False,
+                    output_dir=tmp_path / "results",
+                    assets_dir=tmp_path / "assets",
+                    smoke_test=True,
+                    num_samples=12,
+                    k_seeds_list=[2],
+                    random_seeds=[42],
+                    enable_lora=False,
+                )
+
+            raw_df = res["raw_df"]
+            methods = set(raw_df["method"].tolist())
+            self.assertEqual(methods, {"B0", "B7"})
+            self.assertNotIn("B8", methods)
+            self.assertEqual(seen_adapt_enabled, [False])
+
+        # Verify BaselineRunner propagates audit_error_mode, scoring_mode, and centroid_weight.
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+        cfg = BloomConfig(
+            min_cluster_size=3,
+            audit_sample_size=4,
+            max_rounds=2,
+            audit_error_mode="random_only",
+            scoring_mode="centroid_max",
+            centroid_weight=0.35,
+        )
+
+        from Sproutly.Engine.bloom_loop import PrototypeBank as _RealBank
+        from Sproutly.Engine.oracle import OracleAuditor as _RealAuditor
+
+        auditor_modes: list[str] = []
+        bank_configs: list[tuple[str, float]] = []
+
+        def _spy_auditor(*args: Any, **kwargs: Any) -> _RealAuditor:
+            auditor_modes.append(str(kwargs.get("rollback_error_mode")))
+            return _RealAuditor(*args, **kwargs)
+
+        def _spy_bank(*args: Any, **kwargs: Any) -> _RealBank:
+            bank_configs.append(
+                (str(kwargs.get("scoring_mode")), float(kwargs.get("centroid_weight")))
+            )
+            return _RealBank(*args, **kwargs)
+
+        with (
+            patch("Benchmark.baselines.OracleAuditor", side_effect=_spy_auditor),
+            patch("Benchmark.baselines.PrototypeBank", side_effect=_spy_bank),
+        ):
+            BaselineRunner(label_mode=LabelMode.SINGLE_LABEL, bloom_cfg=cfg).run_baseline(
+                "B7",
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                seed=42,
+            )
+
+        self.assertEqual(auditor_modes, ["random_only"])
+        self.assertEqual(bank_configs, [("centroid_max", 0.35)])
 
 
 if __name__ == "__main__":

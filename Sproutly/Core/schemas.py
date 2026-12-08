@@ -34,6 +34,9 @@ _VALID_MODALITIES = ("image", "text")
 _VALID_STATUSES = ("seed", "auto", "reviewed", "unknown", "review_queue")
 _VALID_PROTOTYPE_MODES = ("medoid", "ema")
 _VALID_PROBE_MODES = ("blend", "calibrated_blend", "gate")
+_VALID_AUDIT_ERROR_MODES = ("all", "random_only")
+_VALID_SCORING_MODES = ("max", "centroid_max")
+_VALID_CLUSTER_BACKENDS = ("auto", "hdbscan", "kmeans")
 
 
 @dataclass
@@ -182,6 +185,12 @@ class BloomConfig:
     audit_boundary_ratio: float = 0.5
     seed: int = 42
     anchor_seeds: bool = True
+    audit_error_mode: Literal["all", "random_only"] = "all"
+    scoring_mode: Literal["max", "centroid_max"] = "max"
+    centroid_weight: float = 0.5
+    cluster_backend: Literal["auto", "hdbscan", "kmeans"] = "auto"
+    hdbscan_max_dim: int = 64
+    hdbscan_max_samples: int = 1000
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.tau_min <= self.tau_sim <= self.tau_max <= 1.0):
@@ -210,6 +219,27 @@ class BloomConfig:
             )
         if not (0.0 < float(self.audit_ratio) <= 1.0):
             raise ValueError("audit_ratio must be in (0.0, 1.0].")
+        if self.audit_error_mode not in _VALID_AUDIT_ERROR_MODES:
+            raise ValueError(
+                f"Invalid audit_error_mode '{self.audit_error_mode}'. "
+                f"Expected one of {_VALID_AUDIT_ERROR_MODES}."
+            )
+        if self.scoring_mode not in _VALID_SCORING_MODES:
+            raise ValueError(
+                f"Invalid scoring_mode '{self.scoring_mode}'. "
+                f"Expected one of {_VALID_SCORING_MODES}."
+            )
+        if not (0.0 <= float(self.centroid_weight) <= 1.0):
+            raise ValueError("centroid_weight must be in [0.0, 1.0].")
+        if self.cluster_backend not in _VALID_CLUSTER_BACKENDS:
+            raise ValueError(
+                f"Invalid cluster_backend '{self.cluster_backend}'. "
+                f"Expected one of {_VALID_CLUSTER_BACKENDS}."
+            )
+        if int(self.hdbscan_max_dim) < 1:
+            raise ValueError("hdbscan_max_dim must be >= 1.")
+        if int(self.hdbscan_max_samples) < 2:
+            raise ValueError("hdbscan_max_samples must be >= 2.")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
