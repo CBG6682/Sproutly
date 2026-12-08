@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import inspect
 import os
+import sys
 import tempfile
+import threading
+import types
 from pathlib import Path
 from unittest.mock import patch
 
+import Sproutly.Core.cache as cache_mod
+import Sproutly.Core.hardware as hardware_mod
+import Sproutly.Utils.repro as repro_mod
 from Sproutly.Core import (
     AdaptConfig,
     BloomConfig,
@@ -23,7 +29,9 @@ from Sproutly.Core import (
     VectorIndex,
     compute_adapter_fingerprint,
     compute_dataset_hash,
+    detect_hardware,
 )
+from Sproutly.Utils.adapter_hub import AdapterHub
 
 
 def _assert_raises(exc_type: type[BaseException], fn, *args, **kwargs) -> None:
@@ -175,10 +183,55 @@ def test_session_store_save_log_and_atomic_rollback(tmp_path: Path) -> None:
 
         # Re-run round 1 cleanly after tightening threshold, then round 2 and rollback to 1.
         store.save_assignments(1, [LabelAssignment("s3", ["cat"], "bloom_auto", 1, 0.91, "auto")])
+        store.log_round(
+            RoundSummary(
+                round_idx=1,
+                accepted_count=1,
+                unknown_count=1,
+                review_count=0,
+                audit_error_rate=0.05,
+                rolled_back=False,
+                tau_sim_used=0.85,
+                coverage=0.75,
+            )
+        )
         store.save_assignments(2, [LabelAssignment("s4", ["dog"], "bloom_auto", 2, 0.88, "auto")])
         _assert_raises(ValueError, store.rollback_to_round, 5)
         after_r1 = store.rollback_to_round(1)
         assert set(after_r1.keys()) == {"s1", "s2", "s3"}
+
+        # Upsert on (session_id, round_idx) must keep a single updated row for round 1.
+        summaries = store.get_round_summaries(session_id=sid)
+        assert len(summaries) == 1
+        assert summaries[0].round_idx == 1
+        assert summaries[0].rolled_back is False
+        assert abs(summaries[0].tau_sim_used - 0.85) < 1e-6
+
+        # Verify WAL mode, busy_timeout, and multi-thread safety.
+        journal_mode = store._conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        busy_timeout = store._conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert str(journal_mode).lower() == "wal"
+        assert int(busy_timeout) == 5000
+
+        errors: list[BaseException] = []
+
+        def _worker(worker_idx: int) -> None:
+            try:
+                store.save_assignments(
+                    1,
+                    [LabelAssignment(f"mt_{worker_idx}", ["cat"], "bloom_auto", 1, 0.9, "auto")],
+                    session_id=sid,
+                )
+            except BaseException as exc:  # pragma: no cover - failure capture
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        assert all(f"mt_{i}" in store.get_current_assignments(session_id=sid) for i in range(4))
 
 
 def test_hashing_and_embedding_cache(tmp_path: Path) -> None:
@@ -217,15 +270,33 @@ def test_hashing_and_embedding_cache(tmp_path: Path) -> None:
         cache.save("test/key", vecs, sample_ids=["s1", "s2"], metadata={"backbone": "tiny_vit"})
         assert cache.has("test/key")
 
-        loaded, meta = cache.load("test/key")
-        loaded_rows = loaded.tolist() if hasattr(loaded, "tolist") else loaded
-        assert len(loaded_rows) == 2
-        assert abs(loaded_rows[0][0] - 1.0) < 1e-5
-        assert abs(loaded_rows[1][1] - 2.0) < 1e-5
-        assert meta["sample_ids"] == ["s1", "s2"]
-        assert meta["metadata"]["backbone"] == "tiny_vit"
+        # Keys that sanitize identically without a hash prefix must not collide.
+        alt_vecs = [[0.0, 0.0, 3.0], [4.0, 0.0, 0.0]]
+        cache.save("test:key", alt_vecs, sample_ids=["s3", "s4"], metadata={"backbone": "alt"})
+        loaded_a, meta_a = cache.load("test/key")
+        loaded_b, meta_b = cache.load("test:key")
+        rows_a = loaded_a.tolist() if hasattr(loaded_a, "tolist") else loaded_a
+        rows_b = loaded_b.tolist() if hasattr(loaded_b, "tolist") else loaded_b
+        assert abs(rows_a[0][0] - 1.0) < 1e-5
+        assert abs(rows_b[0][2] - 3.0) < 1e-5
+        assert meta_a["sample_ids"] == ["s1", "s2"]
+        assert meta_b["sample_ids"] == ["s3", "s4"]
 
+        # Mismatched sample_ids must fail before writing any entry or temp file.
         _assert_raises(ValueError, cache.save, "bad_ids", vecs, sample_ids=["only_one"])
+        assert not cache.has("bad_ids")
+        leftover_tmps = [p for p in cache.embeddings_dir.iterdir() if p.name.endswith(".tmp")]
+        assert leftover_tmps == []
+
+        # Simulated failure during os.replace must preserve existing entry and clean temp files.
+        with patch.object(os, "replace", side_effect=OSError("disk full")):
+            _assert_raises(OSError, cache.save, "test/key", alt_vecs, sample_ids=["x1", "x2"])
+        still_a, still_meta = cache.load("test/key")
+        still_rows = still_a.tolist() if hasattr(still_a, "tolist") else still_a
+        assert abs(still_rows[0][0] - 1.0) < 1e-5
+        assert still_meta["sample_ids"] == ["s1", "s2"]
+        leftover_tmps = [p for p in cache.embeddings_dir.iterdir() if p.name.endswith(".tmp")]
+        assert leftover_tmps == []
 
 
 def test_vector_index_cosine_and_edge_cases() -> None:
@@ -250,8 +321,216 @@ def test_vector_index_cosine_and_edge_cases() -> None:
     s0 = scores_1d[0][0].item() if hasattr(scores_1d[0][0], "item") else scores_1d[0][0]
     assert s0 > 0.99
 
+    # Chunked query search must return exact same order across multiple queries.
+    queries = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.2, 0.0], [0.2, 1.0, 0.0]]
+    chunked_scores, chunked_indices = index.search(queries, k=2, query_chunk_size=2)
+    c_idx_rows = chunked_indices.tolist() if hasattr(chunked_indices, "tolist") else chunked_indices
+    assert [row[0] for row in c_idx_rows] == [0, 1, 0, 1]
+    _, chunked_ids = index.search_ids(queries, k=2)
+    assert [row[0] for row in chunked_ids] == ["x_axis", "y_axis", "x_axis", "y_axis"]
+
     # Dimension mismatch must raise ValueError.
     _assert_raises(ValueError, index.search, [[1.0, 0.0]], k=1)
+
+
+def test_vector_index_numpy_backend_with_torch_query() -> None:
+    if cache_mod.np is None or cache_mod.torch is None:
+        return
+
+    with patch.object(cache_mod, "torch", None):
+        np_index = VectorIndex(use_faiss=False)
+        assert np_index.backend == "numpy"
+        np_index.add([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ids=["x", "y"])
+        np_index.add([[0.0, 0.0, 1.0]], ids=["z"])
+
+    q_tensor = cache_mod.torch.tensor([[0.0, 0.95, 0.05], [0.9, 0.1, 0.0]], dtype=cache_mod.torch.float32)
+    scores, idx = np_index.search(q_tensor, k=2, query_chunk_size=1)
+    assert isinstance(scores, cache_mod.torch.Tensor)
+    assert isinstance(idx, cache_mod.torch.Tensor)
+    assert idx.tolist()[0][0] == 1
+    assert idx.tolist()[1][0] == 0
+
+
+def test_hardware_presets_autoload_and_repro_cudnn(tmp_path: Path) -> None:
+    if hardware_mod.yaml is not None:
+        cfg_dir = tmp_path / "Configs"
+        cfg_dir.mkdir()
+        (cfg_dir / "presets.yaml").write_text(
+            "presets:\n  tiny:\n    batch_size: 12\n    num_workers: 0\n    amp_dtype: fp32\n",
+            encoding="utf-8",
+        )
+        old_cwd = Path.cwd()
+        try:
+            os.chdir(tmp_path)
+            with patch.object(hardware_mod, "torch", None):
+                hw = detect_hardware()
+            assert hw.batch_size == 12
+        finally:
+            os.chdir(old_cwd)
+
+    fake_cudnn = types.SimpleNamespace(
+        is_available=lambda: True,
+        deterministic=False,
+        benchmark=True,
+    )
+    fake_torch = types.SimpleNamespace(
+        manual_seed=lambda s: None,
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        backends=types.SimpleNamespace(cudnn=fake_cudnn),
+    )
+    with patch.object(repro_mod, "torch", fake_torch):
+        repro_mod.seed_everything(42)
+    assert fake_cudnn.deterministic is True
+    assert fake_cudnn.benchmark is False
+
+
+def test_adapter_hub_traversal_guard_and_tmp_cleanup(tmp_path: Path) -> None:
+    hub = AdapterHub(repo_id="org/repo", cache_dir=tmp_path, offline=False)
+
+    for bad_fp in ("../escape", "a/b", "a\\b", "..", ".", "", "foo/../bar"):
+        _assert_raises(ValueError, hub.local_adapter_dir, bad_fp)
+        _assert_raises(ValueError, hub.exists_locally, bad_fp)
+        _assert_raises(ValueError, hub.pull, bad_fp)
+
+    def _fake_snapshot_download(repo_id: str, token: str | None, allow_patterns: list[str], local_dir: str) -> str:
+        root = Path(local_dir)
+        adapter_sub = root / "adapters" / "valid_fp_123"
+        adapter_sub.mkdir(parents=True, exist_ok=True)
+        (adapter_sub / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
+        return str(root)
+
+    fake_hf_hub = types.ModuleType("huggingface_hub")
+    fake_hf_hub.snapshot_download = _fake_snapshot_download  # type: ignore[attr-defined]
+    with patch.dict(sys.modules, {"huggingface_hub": fake_hf_hub}):
+        pulled_dir = hub.pull("valid_fp_123")
+
+    assert (pulled_dir / "adapter_config.json").is_file()
+    assert not (tmp_path / "hub_tmp").exists()
+
+    # Pulling with target_dir equal to local_dir must not fail with SameFileError.
+    same_dir = hub.pull("valid_fp_123", target_dir=pulled_dir)
+    assert same_dir.resolve() == pulled_dir.resolve()
+    assert (same_dir / "adapter_config.json").is_file()
+
+
+def test_vector_index_add_id_mismatch_does_not_corrupt_index() -> None:
+    index = VectorIndex(use_faiss=False)
+    _assert_raises(ValueError, index.add, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], ids=["only_one"])
+    assert len(index) == 0
+    assert index.dim is None
+
+    index.add([[1.0, 0.0, 0.0]], ids=["first"])
+    _assert_raises(ValueError, index.add, [[0.0, 1.0, 0.0]], ids=["a", "b"])
+    assert len(index) == 1
+    _, found_ids = index.search_ids([0.0, 1.0, 0.0], k=5)
+    assert found_ids == [["first"]]
+
+
+def test_session_store_log_round_updates_current_round_and_rollback_in_tx(tmp_path: Path) -> None:
+    db_path = tmp_path / "sessions_sync.sqlite"
+    cfg = BloomConfig()
+    assert cfg.anchor_seeds is True
+    assert BloomConfig.from_dict({"anchor_seeds": False}).anchor_seeds is False
+
+    with SessionStore(db_path) as store:
+        store.create_session(
+            task_type=TaskType.IMAGE_CLS,
+            label_mode=LabelMode.SINGLE_LABEL,
+            config=cfg,
+        )
+        # Round 1 with 0 accepted candidates only calls log_round without save_assignments.
+        store.log_round(
+            RoundSummary(
+                round_idx=1,
+                accepted_count=0,
+                unknown_count=3,
+                review_count=0,
+                audit_error_rate=0.0,
+                rolled_back=False,
+                tau_sim_used=0.78,
+                coverage=0.0,
+            )
+        )
+        history = store.export_history()
+        assert history["session"]["current_round"] == 1
+
+        # Rollback to 0 must succeed both normally and when already inside a transaction.
+        store.rollback_to_round(0)
+        assert store.export_history()["session"]["current_round"] == 0
+
+        store.log_round(
+            RoundSummary(
+                round_idx=1,
+                accepted_count=0,
+                unknown_count=3,
+                review_count=0,
+                audit_error_rate=0.0,
+                rolled_back=False,
+                tau_sim_used=0.78,
+                coverage=0.0,
+            )
+        )
+        store._conn.execute("BEGIN;")
+        assert store._conn.in_transaction
+        store.rollback_to_round(0)
+        assert not store._conn.in_transaction
+        assert store.export_history()["session"]["current_round"] == 0
+
+
+def test_resolve_amp_dtype_bf16_fallback_and_visualize_edge_cases(tmp_path: Path) -> None:
+    import warnings
+    from Sproutly.Core.hardware import resolve_amp_dtype
+
+    bf16_sentinel = hardware_mod.torch.bfloat16 if hardware_mod.torch is not None else "bf16_sentinel"
+    fp16_sentinel = hardware_mod.torch.float16 if hardware_mod.torch is not None else "fp16_sentinel"
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_bf16_supported=lambda: False,
+    )
+    fake_torch = types.SimpleNamespace(
+        cuda=fake_cuda,
+        bfloat16=bf16_sentinel,
+        float16=fp16_sentinel,
+    )
+    with patch.object(hardware_mod, "torch", fake_torch):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            dtype = resolve_amp_dtype("bf16", "cuda")
+        assert dtype == fp16_sentinel
+        assert any("bf16" in str(w.message).lower() for w in caught)
+
+    try:
+        import torch
+        from Sproutly.Utils.visualize import plot_prediction_cases
+    except ImportError:
+        return
+
+    long_text = "word_" * 80  # > 300 chars without slashes, must not trigger OSError
+    bf16_img = torch.rand((3, 16, 16), dtype=torch.bfloat16)
+    out_path = tmp_path / "cases.png"
+    saved = plot_prediction_cases(
+        records=[
+            {
+                "sample_id": "txt_long",
+                "ground_truth": "pos",
+                "prediction": "pos",
+                "confidence": 0.95,
+                "content": long_text,
+                "is_correct": True,
+            },
+            {
+                "sample_id": "img_bf16",
+                "ground_truth": "cat",
+                "prediction": "dog",
+                "confidence": 0.61,
+                "content": bf16_img,
+                "is_correct": False,
+            },
+        ],
+        save_path=out_path,
+        top_k=1,
+    )
+    assert saved.is_file()
 
 
 def _run_all() -> None:

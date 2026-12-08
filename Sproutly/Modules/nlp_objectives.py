@@ -28,25 +28,54 @@ def _sinusoidal_position_encoding(
 class MLMHead(nn.Module):
     """Masked Language Modeling prediction head with FP32 cross-entropy loss."""
 
-    def __init__(self, hidden_dim: int, vocab_size: int) -> None:
+    def __init__(
+        self,
+        hidden_dim: int,
+        vocab_size: int,
+        tied_weight: torch.Tensor | None = None,
+    ) -> None:
         super().__init__()
         if hidden_dim <= 0 or vocab_size <= 0:
             raise ValueError("hidden_dim and vocab_size must be positive.")
+        if tied_weight is not None and (
+            tied_weight.ndim != 2 or tuple(tied_weight.shape) != (vocab_size, hidden_dim)
+        ):
+            raise ValueError(
+                f"tied_weight must have shape ({vocab_size}, {hidden_dim}), got {tuple(tied_weight.shape)}."
+            )
+
         self.hidden_dim = hidden_dim
         self.vocab_size = vocab_size
 
         self.dense = nn.Linear(hidden_dim, hidden_dim)
         self.act = nn.GELU()
         self.norm = nn.LayerNorm(hidden_dim)
-        self.decoder = nn.Linear(hidden_dim, vocab_size)
+
+        if tied_weight is None:
+            self.decoder: nn.Linear | None = nn.Linear(hidden_dim, vocab_size)
+            self.bias: nn.Parameter | None = None
+            self.register_buffer("tied_weight", None, persistent=False)
+        else:
+            self.decoder = None
+            self.bias = nn.Parameter(torch.zeros(vocab_size))
+            if isinstance(tied_weight, nn.Parameter):
+                self.tied_weight = tied_weight
+            else:
+                self.register_buffer("tied_weight", tied_weight, persistent=False)
+
         self._init_weights()
 
     def _init_weights(self) -> None:
         """Initialize projection and decoder weights."""
-        for module in (self.dense, self.decoder):
-            nn.init.xavier_uniform_(module.weight)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
+        nn.init.xavier_uniform_(self.dense.weight)
+        if self.dense.bias is not None:
+            nn.init.zeros_(self.dense.bias)
+        if self.decoder is not None:
+            nn.init.xavier_uniform_(self.decoder.weight)
+            if self.decoder.bias is not None:
+                nn.init.zeros_(self.decoder.bias)
+        if self.bias is not None:
+            nn.init.zeros_(self.bias)
         nn.init.ones_(self.norm.weight)
         nn.init.zeros_(self.norm.bias)
 
@@ -82,7 +111,18 @@ class MLMHead(nn.Module):
                 f"Expected hidden_dim={self.hidden_dim}, got {hidden_states.shape[2]}."
             )
 
-        logits = self.decoder(self.norm(self.act(self.dense(hidden_states))))
+        projected = self.norm(self.act(self.dense(hidden_states)))
+        if self.decoder is not None:
+            logits = self.decoder(projected)
+        else:
+            assert self.tied_weight is not None
+            weight = self.tied_weight.to(device=projected.device, dtype=projected.dtype)
+            bias = (
+                self.bias.to(device=projected.device, dtype=projected.dtype)
+                if self.bias is not None
+                else None
+            )
+            logits = F.linear(projected, weight, bias)
         flat_labels = labels.reshape(-1).to(dtype=torch.long)
         valid_mask = flat_labels != -100
         safe_labels = torch.where(valid_mask, flat_labels, torch.zeros_like(flat_labels))
@@ -145,15 +185,17 @@ class SimCSELoss(nn.Module):
 class TSDAELoss(nn.Module):
     """TSDAE bottleneck denoising autoencoder reconstruction loss in FP32."""
 
-    def __init__(self, hidden_dim: int, vocab_size: int) -> None:
+    def __init__(self, hidden_dim: int, vocab_size: int, memory_tokens: int = 4) -> None:
         super().__init__()
-        if hidden_dim <= 0 or vocab_size <= 0:
-            raise ValueError("hidden_dim and vocab_size must be positive.")
+        if hidden_dim <= 0 or vocab_size <= 0 or memory_tokens <= 0:
+            raise ValueError("hidden_dim, vocab_size, and memory_tokens must be positive.")
         self.hidden_dim = hidden_dim
         self.vocab_size = vocab_size
+        self.memory_tokens = memory_tokens
 
         num_heads = max(1, math.gcd(hidden_dim, 4))
-        self.ctx_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.ctx_proj = nn.Linear(hidden_dim, hidden_dim * memory_tokens)
+        self.memory_pos = nn.Parameter(torch.zeros(1, memory_tokens, hidden_dim))
         self.pos_proj = nn.Linear(hidden_dim, hidden_dim)
         self.decoder_layer = nn.TransformerDecoderLayer(
             d_model=hidden_dim,
@@ -170,6 +212,7 @@ class TSDAELoss(nn.Module):
 
     def _init_weights(self) -> None:
         """Initialize decoder and language modeling head weights."""
+        nn.init.trunc_normal_(self.memory_pos, std=0.02)
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.xavier_uniform_(module.weight)
@@ -217,7 +260,9 @@ class TSDAELoss(nn.Module):
             )
 
         batch_size, seq_len = target_ids.shape
-        memory = self.ctx_proj(pooled_noisy).unsqueeze(1)
+        # Project pooled embedding into K memory tokens [B, K, D] so cross-attention is non-degenerate.
+        memory = self.ctx_proj(pooled_noisy).view(batch_size, self.memory_tokens, self.hidden_dim)
+        memory = memory + self.memory_pos.to(dtype=memory.dtype)
         pos = _sinusoidal_position_encoding(
             seq_len=seq_len,
             hidden_dim=self.hidden_dim,

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from torch.utils.data import Dataset
 
 from Sproutly.Core import LabelMode, SampleRecord
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
 def _normalize_label_mode(label_mode: LabelMode | str) -> LabelMode:
@@ -98,7 +102,19 @@ def _synthetic_tensor_for_id(sample_id: str, height: int, width: int) -> torch.T
     return torch.from_numpy(arr)
 
 
-def _pil_to_rgb_tensor(img: Image.Image, height: int, width: int) -> torch.Tensor:
+def _apply_imagenet_norm(tensor: torch.Tensor) -> torch.Tensor:
+    """Apply channel-wise ImageNet mean/std normalization to a `[3, H, W]` float32 tensor."""
+    mean = torch.tensor(_IMAGENET_MEAN, dtype=tensor.dtype, device=tensor.device).view(3, 1, 1)
+    std = torch.tensor(_IMAGENET_STD, dtype=tensor.dtype, device=tensor.device).view(3, 1, 1)
+    return (tensor - mean) / std
+
+
+def _pil_to_rgb_tensor(
+    img: Image.Image,
+    height: int,
+    width: int,
+    imagenet_norm: bool = False,
+) -> torch.Tensor:
     """Convert any PIL image (including 1-channel grayscale) to RGB `[3, H, W]` float32."""
     rgb_img = img.convert("RGB")
     if rgb_img.size != (width, height):
@@ -106,7 +122,10 @@ def _pil_to_rgb_tensor(img: Image.Image, height: int, width: int) -> torch.Tenso
     arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
-    return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+    tensor = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+    if imagenet_norm:
+        tensor = _apply_imagenet_norm(tensor)
+    return tensor
 
 
 class ImageClassificationDataset(Dataset[dict[str, Any]]):
@@ -126,6 +145,7 @@ class ImageClassificationDataset(Dataset[dict[str, Any]]):
         transform: Callable[[Image.Image], torch.Tensor] | None = None,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         allow_synthetic_fallback: bool = False,
+        imagenet_norm: bool = False,
     ) -> None:
         self.samples = list(samples)
         self.labels = dict(labels) if labels is not None else {}
@@ -136,9 +156,18 @@ class ImageClassificationDataset(Dataset[dict[str, Any]]):
         self.transform = transform
         self.synthetic_images = dict(synthetic_images) if synthetic_images is not None else {}
         self.allow_synthetic_fallback = allow_synthetic_fallback
+        self.imagenet_norm = bool(imagenet_norm)
 
     def __len__(self) -> int:
         return len(self.samples)
+
+    def _fallback_placeholder_tensor(self) -> torch.Tensor:
+        """Create a fallback placeholder tensor matching `transform` or `(3, H, W)` shape."""
+        height, width = self.image_size
+        if self.transform is not None:
+            with Image.new("RGB", (width, height), color=(0, 0, 0)) as placeholder:
+                return self.transform(placeholder)
+        return torch.zeros((3, height, width), dtype=torch.float32)
 
     def _load_pixel_values(self, sample: SampleRecord) -> torch.Tensor:
         height, width = self.image_size
@@ -160,23 +189,46 @@ class ImageClassificationDataset(Dataset[dict[str, Any]]):
             return tensor.contiguous()
 
         if "pil_image" in sample.metadata and isinstance(sample.metadata["pil_image"], Image.Image):
-            pil_img = sample.metadata["pil_image"].convert("RGB")
-            return (
-                self.transform(pil_img)
-                if self.transform is not None
-                else _pil_to_rgb_tensor(pil_img, height, width)
-            )
+            try:
+                pil_img = sample.metadata["pil_image"].convert("RGB")
+                if self.transform is not None:
+                    return self.transform(pil_img)
+                return _pil_to_rgb_tensor(
+                    pil_img, height, width, imagenet_norm=self.imagenet_norm
+                )
+            except (UnidentifiedImageError, OSError) as exc:
+                warnings.warn(
+                    f"Failed to decode in-memory PIL image for sample '{sample.id}': {exc}. "
+                    "Returning fallback placeholder tensor.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return self._fallback_placeholder_tensor()
 
         img_path = Path(sample.uri_or_text)
         if img_path.is_file():
-            with Image.open(img_path) as img:
-                rgb_img = img.convert("RGB")
-                if self.transform is not None:
-                    return self.transform(rgb_img)
-                return _pil_to_rgb_tensor(rgb_img, height, width)
+            try:
+                with Image.open(img_path) as img:
+                    rgb_img = img.convert("RGB")
+                    if self.transform is not None:
+                        return self.transform(rgb_img)
+                    return _pil_to_rgb_tensor(
+                        rgb_img, height, width, imagenet_norm=self.imagenet_norm
+                    )
+            except (UnidentifiedImageError, OSError) as exc:
+                warnings.warn(
+                    f"Failed to load image for sample '{sample.id}' at '{img_path}': {exc}. "
+                    "Returning fallback placeholder tensor.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                return self._fallback_placeholder_tensor()
 
         if self.allow_synthetic_fallback or sample.uri_or_text.startswith("synthetic://"):
-            return _synthetic_tensor_for_id(sample.id, height, width)
+            tensor = _synthetic_tensor_for_id(sample.id, height, width)
+            if self.imagenet_norm:
+                tensor = _apply_imagenet_norm(tensor)
+            return tensor
 
         raise FileNotFoundError(
             f"Image file not found for sample '{sample.id}': {sample.uri_or_text}"

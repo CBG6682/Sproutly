@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -133,14 +134,22 @@ def export_predictions(
                     class_dir.mkdir(parents=True, exist_ok=True)
 
                     src_path = Path(sample.uri_or_text)
-                    if sample.modality == "image" and src_path.is_file():
-                        dest_path = class_dir / f"{safe_id}_{src_path.name}"
-                        if copy_files:
-                            shutil.copy2(src_path, dest_path)
+                    if sample.modality == "image":
+                        if src_path.is_file():
+                            dest_path = class_dir / f"{safe_id}_{src_path.name}"
+                            if copy_files:
+                                shutil.copy2(src_path, dest_path)
+                            else:
+                                if dest_path.exists() or dest_path.is_symlink():
+                                    dest_path.unlink()
+                                os.symlink(src_path.resolve(), dest_path)
                         else:
-                            if dest_path.exists() or dest_path.is_symlink():
-                                dest_path.unlink()
-                            os.symlink(src_path.resolve(), dest_path)
+                            warnings.warn(
+                                f"Image source file does not exist for sample '{sample.id}': "
+                                f"{sample.uri_or_text}; skipping folder file export.",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                     else:
                         text_path = class_dir / f"{safe_id}.txt"
                         text_path.write_text(sample.uri_or_text, encoding="utf-8")

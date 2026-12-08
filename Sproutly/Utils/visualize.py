@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import textwrap
 from pathlib import Path
 from typing import Any, Sequence
 
 import matplotlib
 
-matplotlib.use("Agg")
+if "ipykernel" not in sys.modules and not os.environ.get("MPLBACKEND"):
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -340,7 +343,10 @@ def _render_case_cell(
 
     rendered_image = False
     if isinstance(content, torch.Tensor):
-        img = content.detach().cpu().numpy()
+        img_tensor = content.detach().cpu()
+        if img_tensor.is_floating_point():
+            img_tensor = img_tensor.float()
+        img = img_tensor.numpy()
         if img.ndim == 3 and img.shape[0] in (1, 3, 4):
             img = np.transpose(img, (1, 2, 0))
         if img.ndim == 3 and img.shape[2] == 1:
@@ -352,15 +358,23 @@ def _render_case_cell(
         ax.imshow(content)
         rendered_image = True
     elif isinstance(content, (str, Path)):
-        candidate_path = Path(content)
-        if candidate_path.is_file() and candidate_path.suffix.lower() in {
-            ".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff",
-        }:
-            from PIL import Image
+        raw_str = str(content)
+        has_bad_chars = "\n" in raw_str or "\r" in raw_str or "\x00" in raw_str
+        if isinstance(content, Path) or (0 < len(raw_str) <= 4096 and not has_bad_chars):
+            try:
+                candidate_path = Path(content)
+                if (
+                    candidate_path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tiff"}
+                    and all(len(part.encode("utf-8", errors="ignore")) <= 255 for part in candidate_path.parts)
+                    and candidate_path.is_file()
+                ):
+                    from PIL import Image
 
-            with Image.open(candidate_path) as im:
-                ax.imshow(im.convert("RGB"))
-            rendered_image = True
+                    with Image.open(candidate_path) as im:
+                        ax.imshow(im.convert("RGB"))
+                    rendered_image = True
+            except (OSError, ValueError):
+                rendered_image = False
 
     if not rendered_image:
         wrapped = textwrap.fill(str(content)[:180], width=26) or "<empty>"

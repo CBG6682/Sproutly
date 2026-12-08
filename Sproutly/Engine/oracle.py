@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import logging
 import random
 from typing import Any, Callable, Mapping, Sequence
+import warnings
 
 from Sproutly.Core.schemas import LabelAssignment
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _select_audit_batch(
@@ -87,8 +91,10 @@ class OracleAuditor(BaseAuditor):
 
         reviewed: list[LabelAssignment] = []
         errors = 0
+        verified_count = 0
         for cand in selected:
             if cand.sample_id in self.ground_truth:
+                verified_count += 1
                 gt_labels = list(self.ground_truth[cand.sample_id])
                 if set(cand.labels) != set(gt_labels):
                     errors += 1
@@ -103,23 +109,19 @@ class OracleAuditor(BaseAuditor):
                     )
                 )
             else:
-                reviewed.append(
-                    LabelAssignment(
-                        sample_id=cand.sample_id,
-                        labels=list(cand.labels),
-                        source="oracle",
-                        round_idx=round_idx,
-                        confidence=float(cand.confidence),
-                        status="reviewed" if cand.labels else "unknown",
-                    )
+                warnings.warn(
+                    f"Sample '{cand.sample_id}' is missing from OracleAuditor ground_truth; "
+                    "skipping verification.",
+                    UserWarning,
+                    stacklevel=2,
                 )
 
-        self.total_human_queries += len(selected)
-        error_rate = float(errors / len(selected))
+        self.total_human_queries += verified_count
+        error_rate = float(errors / verified_count) if verified_count > 0 else 0.0
         self.audit_history.append(
             {
                 "round_idx": round_idx,
-                "audited_count": len(selected),
+                "audited_count": verified_count,
                 "errors": errors,
                 "error_rate": error_rate,
                 "total_human_queries": self.total_human_queries,
@@ -153,6 +155,13 @@ class InteractiveCallbackAuditor(BaseAuditor):
         self.boundary_ratio = boundary_ratio
         self.seed = seed
         self._rng = random.Random(seed)
+        if self.callback is None:
+            warnings.warn(
+                "InteractiveCallbackAuditor initialized with callback=None; "
+                "audit() will auto-approve candidates with error_rate=0.0.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     def audit(
         self,
@@ -165,6 +174,12 @@ class InteractiveCallbackAuditor(BaseAuditor):
             return [], 0.0
 
         if self.callback is None:
+            _LOGGER.warning(
+                "InteractiveCallbackAuditor.audit called with callback=None at round %d; "
+                "auto-approving %d candidates with error_rate=0.0.",
+                round_idx,
+                len(selected),
+            )
             reviewed = [
                 LabelAssignment(
                     sample_id=cand.sample_id,
@@ -176,27 +191,37 @@ class InteractiveCallbackAuditor(BaseAuditor):
                 )
                 for cand in selected
             ]
+            audited_count = len(selected)
             error_rate = 0.0
         else:
             result = self.callback(selected, round_idx)
             if isinstance(result, tuple):
-                reviewed, raw_err = result
+                reviewed_seq, raw_err = result
+                reviewed = list(reviewed_seq)
+                audited_count = len(selected)
                 error_rate = float(raw_err)
             else:
                 reviewed = list(result)
-                reviewed_map = {item.sample_id: set(item.labels) for item in reviewed}
+                reviewed_map = {item.sample_id: item for item in reviewed}
+                audited_items = [
+                    (cand, reviewed_map[cand.sample_id])
+                    for cand in selected
+                    if cand.sample_id in reviewed_map
+                    and reviewed_map[cand.sample_id].status != "review_queue"
+                ]
+                audited_count = len(audited_items)
                 mismatches = sum(
                     1
-                    for cand in selected
-                    if cand.sample_id in reviewed_map and reviewed_map[cand.sample_id] != set(cand.labels)
+                    for cand, item in audited_items
+                    if item.status == "unknown" or set(item.labels) != set(cand.labels)
                 )
-                error_rate = float(mismatches / len(selected))
+                error_rate = float(mismatches / audited_count) if audited_count > 0 else 0.0
 
-        self.total_human_queries += len(selected)
+        self.total_human_queries += audited_count
         self.audit_history.append(
             {
                 "round_idx": round_idx,
-                "audited_count": len(selected),
+                "audited_count": audited_count,
                 "error_rate": error_rate,
                 "total_human_queries": self.total_human_queries,
             }

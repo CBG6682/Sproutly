@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 import Sproutly.Ui.gradio_app as gradio_mod
 from Sproutly.Core.schemas import LabelAssignment, LabelMode
+from Sproutly.Engine.bloom_loop import BloomEngine
 from Sproutly.Ui import SproutlyUIController, build_gradio_app, launch_app
+from Sproutly.cli import run_export_pipeline
 
 
 class _DummyComponent:
@@ -86,6 +88,9 @@ class _DummyGradio:
         return _DummyComponent(*args, **kwargs)
 
     def Image(self, *args: Any, **kwargs: Any) -> _DummyComponent:
+        return _DummyComponent(*args, **kwargs)
+
+    def Gallery(self, *args: Any, **kwargs: Any) -> _DummyComponent:
         return _DummyComponent(*args, **kwargs)
 
     def State(self, *args: Any, **kwargs: Any) -> _DummyComponent:
@@ -275,21 +280,141 @@ class TestSproutlyUI(unittest.TestCase):
                 for btn in dummy_gr.buttons:
                     self.assertEqual(len(btn.clicks), 1)
 
-                # Trigger Load button callback directly to verify end-to-end wiring.
+                # Trigger Load button callback directly with per-session gr.State=None.
                 load_btn = dummy_gr.buttons[1]
                 load_fn = load_btn.clicks[0]["fn"]
-                status, preview, assignments, review_rows, round_rows = load_fn(
-                    "image_cls", "single_label", "synthetic", "", "", "text", "label", "", ";", 8
+                ctrl_a, status, gallery, preview, assignments, review_rows, round_rows, tau_val = load_fn(
+                    None, "image_cls", "single_label", "synthetic", "", "", "text", "label", "", ";", 8
                 )
+                self.assertIsInstance(ctrl_a, SproutlyUIController)
                 self.assertIn("Loaded 8 samples", status)
+                self.assertEqual(len(gallery), 8)
                 self.assertEqual(len(preview), 8)
                 self.assertEqual(len(assignments), 8)
                 self.assertEqual(review_rows, [])
                 self.assertEqual(round_rows, [])
+                self.assertGreater(tau_val, 0.0)
+
+                # A second session with gr.State=None receives an isolated controller instance.
+                ctrl_b, *_ = load_fn(
+                    None, "text_cls", "single_label", "synthetic", "", "", "text", "label", "", ";", 6
+                )
+                self.assertIsInstance(ctrl_b, SproutlyUIController)
+                self.assertIsNot(ctrl_a, ctrl_b)
+                self.assertEqual(ctrl_a.state.task_name, "image_cls")
+                self.assertEqual(ctrl_b.state.task_name, "text_cls")
+                ctrl_a.close()
+                ctrl_b.close()
+
+                # Verify session.db naming aligns with CLI export/eval pipelines.
+                self.assertTrue((Path(tmp) / "session.db").exists())
+                self.assertFalse((Path(tmp) / "session.sqlite").exists())
+                exported = run_export_pipeline(
+                    session_db=Path(tmp) / "session.db",
+                    output_dir=Path(tmp) / "cli_export",
+                    fmt="csv",
+                )
+                self.assertTrue(exported.exists())
 
                 launch_out = launch_app(session_dir=tmp, server_port=7899, share=False)
                 self.assertEqual(launch_out["server_port"], 7899)
                 self.assertFalse(launch_out["share"])
+
+    def test_step_round_delegates_to_bloom_engine_and_resets_prototype_bank(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = SproutlyUIController(session_dir=tmp)
+            ctrl.load_dataset(task_name="text_cls", data_source="synthetic", synthetic_count=10)
+            first_store = ctrl.state.session_store
+            assert first_store is not None
+
+            # Re-loading dataset closes the old SessionStore before opening a new one.
+            ctrl.load_dataset(task_name="text_cls", data_source="synthetic", synthetic_count=10)
+            self.assertIsNot(ctrl.state.session_store, first_store)
+
+            ctrl.extract_features()
+            with patch.object(
+                BloomEngine,
+                "step_round",
+                autospec=True,
+                side_effect=BloomEngine.step_round,
+            ) as spy_step:
+                step1 = ctrl.step_bloom_round(tau_sim=0.55, tau_margin=0.0, min_cluster_size=2)
+                self.assertTrue(step1["ok"], step1["message"])
+                self.assertEqual(spy_step.call_count, 1)
+            self.assertIsNotNone(ctrl.state.prototype_bank)
+
+            # Adding a seed or submitting a review invalidates cached prototype_bank.
+            ctrl.add_seed("syn_004", "alpha")
+            self.assertIsNone(ctrl.state.prototype_bank)
+
+            ctrl.step_bloom_round(tau_sim=0.55, tau_margin=0.0, min_cluster_size=2)
+            self.assertIsNotNone(ctrl.state.prototype_bank)
+            ctrl.submit_review("syn_006", "beta", action="relabel")
+            self.assertIsNone(ctrl.state.prototype_bank)
+
+            # Running domain adaptation resets both prototype_bank and undo_stack.
+            ctrl.step_bloom_round(tau_sim=0.52, tau_margin=0.0, min_cluster_size=2)
+            self.assertGreater(len(ctrl.state.undo_stack), 0)
+            adapt_res = ctrl.run_adapt(use_lora=False, epochs=1, smoke_test=True)
+            self.assertTrue(adapt_res["ok"], adapt_res["message"])
+            self.assertIsNone(ctrl.state.prototype_bank)
+            self.assertEqual(ctrl.state.undo_stack, [])
+            ctrl.close()
+
+    def test_ui_real_backbone_defaults_zero_candidate_undo_and_auto_bloom_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = SproutlyUIController(session_dir=tmp)
+            img_task = ctrl._build_task("image_cls", LabelMode.SINGLE_LABEL, "vit_small_patch14_dinov2.lvd142m", None)
+            txt_task = ctrl._build_task("text_cls", LabelMode.SINGLE_LABEL, "xlm-roberta-base", None)
+            self.assertEqual(img_task.image_size, (224, 224))
+            self.assertEqual(txt_task.max_length, 256)
+
+            ctrl.load_dataset(task_name="text_cls", data_source="synthetic", synthetic_count=10)
+            ctrl.extract_features()
+            assert ctrl.state.session_store is not None
+
+            # Zero-candidate round followed by undo_round must not crash with ValueError.
+            zero_step = ctrl.step_bloom_round(tau_sim=0.9999, tau_margin=0.9, min_cluster_size=2)
+            self.assertTrue(zero_step["ok"], zero_step["message"])
+            undo_zero = ctrl.undo_round()
+            self.assertTrue(undo_zero["ok"], undo_zero["message"])
+            self.assertEqual(ctrl.state.current_round, 0)
+
+            # Even if controller current_round drifts ahead of SQLite current_round, undo_round syncs safely.
+            ctrl.state.current_round = 1
+            undo_desync = ctrl.undo_round()
+            self.assertFalse(undo_desync["ok"])
+            self.assertEqual(ctrl.state.current_round, 0)
+
+            # First Auto Bloom run populates multiple rounds; second Auto Bloom clears stale higher rounds.
+            first_auto = ctrl.run_auto_bloom(
+                tau_sim=0.45,
+                tau_margin=0.0,
+                rho=0.5,
+                min_cluster_size=2,
+                max_rounds=3,
+            )
+            self.assertTrue(first_auto["ok"], first_auto["message"])
+            first_assignments = ctrl.state.session_store.get_current_assignments(ctrl.state.session_id)
+            self.assertGreater(
+                sum(1 for a in first_assignments.values() if a.round_idx > 0 and a.status in ("auto", "reviewed")),
+                0,
+            )
+
+            second_auto = ctrl.run_auto_bloom(
+                tau_sim=0.9999,
+                tau_margin=0.9,
+                rho=0.5,
+                min_cluster_size=2,
+                max_rounds=1,
+            )
+            self.assertTrue(second_auto["ok"], second_auto["message"])
+            second_assignments = ctrl.state.session_store.get_current_assignments(ctrl.state.session_id)
+            self.assertEqual(
+                sum(1 for a in second_assignments.values() if a.round_idx > 0 and a.status in ("auto", "reviewed")),
+                0,
+            )
+            ctrl.close()
 
 
 if __name__ == "__main__":

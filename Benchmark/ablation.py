@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import copy
+import gc
+import warnings
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
 import torch
 
 from Benchmark.baselines import (
-    BaselineRunner,
     _build_seed_assignments,
+    _clone_task_for_adapt,
+    _collapse_cost_curve,
     _collect_classes,
     _compute_class_centroids,
+    _run_bloom_with_trajectory,
+    select_multilabel_from_scores,
 )
 from Sproutly.Core.schemas import (
     AdaptConfig,
@@ -50,13 +55,11 @@ def _force_assign_unknowns(
             continue
         row = scores[i]
         best_idx = int(row.argmax().item())
-        conf = float(row[best_idx].item())
         if label_mode == LabelMode.SINGLE_LABEL:
             lbls = [classes[best_idx]]
+            conf = max(0.0, min(1.0, float(row[best_idx].item())))
         else:
-            lbls = [classes[c] for c in range(len(classes)) if float(row[c].item()) >= 0.0]
-            if not lbls:
-                lbls = [classes[best_idx]]
+            lbls, conf = select_multilabel_from_scores(row, classes)
         updated[sid] = LabelAssignment(
             sample_id=sid,
             labels=lbls,
@@ -84,6 +87,7 @@ def _evaluate_bloom_variant(
     allow_unknown: bool = True,
     adapted: bool = False,
     guard_passed: bool = True,
+    adapt_error: str | None = None,
 ) -> dict[str, Any]:
     """Run one Bloom configuration variant and summarize its metrics."""
     sample_id_list = list(sample_ids)
@@ -92,6 +96,7 @@ def _evaluate_bloom_variant(
 
     cfg = copy.deepcopy(bloom_cfg)
     cfg.seed = int(seed)
+    cfg.anchor_seeds = bool(anchor_seeds)
     auditor = OracleAuditor(
         ground_truth=ground_truth,
         sample_size=cfg.audit_sample_size,
@@ -99,27 +104,16 @@ def _evaluate_bloom_variant(
         seed=seed,
     )
 
-    if anchor_seeds:
-        engine = BloomEngine(config=cfg, label_mode=label_mode)
-        out = engine.run(
-            embeddings=emb_fp32,
-            sample_ids=sample_id_list,
-            seed_labels={k: list(v) for k, v in seed_labels.items()},
-            auditor=auditor,
-        )
-        assignments = out["assignments"]
-    else:
-        # Unanchored prototype expansion (no immutable seed anchor separation or rollback).
-        runner = BaselineRunner(label_mode=label_mode, bloom_cfg=cfg)
-        b6_out = runner.run_baseline(
-            "B6",
-            embeddings=emb_fp32,
-            sample_ids=sample_id_list,
-            ground_truth=ground_truth,
-            seed_labels=seed_labels,
-            seed=seed,
-        )
-        assignments = b6_out["assignments"]
+    engine = BloomEngine(config=cfg, label_mode=label_mode)
+    assignments, _rounds, step_costs, step_accs = _run_bloom_with_trajectory(
+        engine,
+        embeddings=emb_fp32,
+        sample_ids=sample_id_list,
+        seed_labels=seed_labels,
+        ground_truth=ground_truth,
+        auditor=auditor,
+        label_mode=label_mode,
+    )
 
     if not allow_unknown:
         assignments = _force_assign_unknowns(
@@ -135,7 +129,10 @@ def _evaluate_bloom_variant(
         )["accuracy"]
     )
     human_cost = len(seed_labels) + int(auditor.total_human_queries)
-    auc = compute_cost_curve_auc([len(seed_labels), human_cost], [seed_acc, float(metrics["accuracy"])])
+    curve_costs = [len(seed_labels)] + list(step_costs) + [human_cost]
+    curve_accs = [seed_acc] + list(step_accs) + [float(metrics["accuracy"])]
+    collapsed_costs, collapsed_accs = _collapse_cost_curve(curve_costs, curve_accs)
+    auc = compute_cost_curve_auc(collapsed_costs, collapsed_accs)
 
     return {
         "factor": factor,
@@ -151,6 +148,7 @@ def _evaluate_bloom_variant(
         "cost_curve_auc": float(auc),
         "adapted": bool(adapted),
         "guard_passed": bool(guard_passed),
+        "error": adapt_error,
     }
 
 
@@ -175,7 +173,8 @@ def _run_adapt_variant(
     """Run one LoRA adaptation variant and evaluate the resulting Bloom loop."""
     eval_emb = l2_normalize_fp32(base_embeddings.detach().cpu())
     adapted = False
-    guard_passed = True
+    guard_passed = not bool(adapt_cfg.enabled)
+    adapt_error: str | None = None
 
     if (
         adapt_cfg.enabled
@@ -184,6 +183,7 @@ def _run_adapt_variant(
         and hasattr(task, "adapt")
         and hasattr(task, "featurize")
     ):
+        variant_task = _clone_task_for_adapt(task)
         cfg_copy = copy.deepcopy(adapt_cfg)
         cfg_copy.training.seed = int(seed)
         if smoke_test:
@@ -191,24 +191,18 @@ def _run_adapt_variant(
             cfg_copy.training.batch_size = min(cfg_copy.training.batch_size, max(2, len(samples)))
 
         id_to_idx = {sid: i for i, sid in enumerate(sample_ids)}
-        classes = _collect_classes(seed_labels, ground_truth)
-        class_to_idx = {c: i for i, c in enumerate(classes)}
-        seed_indices = [
-            id_to_idx[sid]
-            for sid, lbls in seed_labels.items()
-            if sid in id_to_idx and lbls and lbls[0] in class_to_idx
-        ]
-        seed_targets = [
-            class_to_idx[lbls[0]]
-            for sid, lbls in seed_labels.items()
-            if sid in id_to_idx and lbls and lbls[0] in class_to_idx
-        ]
+        seed_indices: list[int] = []
+        filtered_seed_labels: dict[str, list[str]] = {}
+        for sid, lbls in seed_labels.items():
+            if sid in id_to_idx and lbls:
+                seed_indices.append(id_to_idx[sid])
+                filtered_seed_labels[sid] = [str(x) for x in lbls if str(x)]
 
         adapt_kwargs: dict[str, Any] = {
             "samples": samples,
             "adapt_cfg": cfg_copy,
             "seed_indices": seed_indices if len(seed_indices) >= 2 else None,
-            "seed_labels": seed_targets if len(seed_targets) >= 2 else None,
+            "seed_labels": filtered_seed_labels if len(seed_indices) >= 2 else None,
             "use_lora": True,
             "smoke_test": smoke_test,
         }
@@ -216,19 +210,37 @@ def _run_adapt_variant(
             adapt_kwargs["synthetic_images"] = synthetic_images
 
         try:
-            out = task.adapt(**adapt_kwargs)
+            out = variant_task.adapt(**adapt_kwargs)
             adapted = bool(out.get("adapted", False))
-            guard_metrics = out.get("guard_metrics")
+            guard_metrics = out.get("guard")
             if guard_metrics is not None:
-                guard_passed = bool(getattr(guard_metrics, "passed", True))
+                guard_passed = bool(getattr(guard_metrics, "passed", False))
+            else:
+                guard_passed = bool(adapted)
             if adapted and not bool(out.get("rolled_back", False)):
                 feat_kwargs: dict[str, Any] = {}
                 if synthetic_images is not None:
                     feat_kwargs["synthetic_images"] = synthetic_images
-                new_emb, _ = task.featurize(samples, **feat_kwargs)
+                new_emb, _ = variant_task.featurize(samples, **feat_kwargs)
                 eval_emb = l2_normalize_fp32(new_emb.detach().cpu())
-        except Exception:
+        except (ImportError, FloatingPointError, RuntimeError) as exc:
             adapted = False
+            guard_passed = False
+            adapt_error = f"{type(exc).__name__}: {exc}"
+            warnings.warn(
+                f"Ablation variant '{factor}={value}' skipped LoRA due to error ({adapt_error}).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        finally:
+            del variant_task
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    elif adapt_cfg.enabled:
+        guard_passed = False
+        adapt_error = "Ablation adaptation skipped: task with adapt/featurize and samples are required."
+        warnings.warn(adapt_error, RuntimeWarning, stacklevel=2)
 
     return _evaluate_bloom_variant(
         factor=factor,
@@ -245,6 +257,7 @@ def _run_adapt_variant(
         allow_unknown=True,
         adapted=adapted,
         guard_passed=guard_passed,
+        adapt_error=adapt_error,
     )
 
 

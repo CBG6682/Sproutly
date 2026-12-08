@@ -46,8 +46,11 @@ def _kmeans_torch(embeddings: torch.Tensor, n_clusters: int, seed: int = 42, max
         return torch.zeros(n_samples, dtype=torch.int64, device=embeddings.device)
 
     x = l2_normalize_fp32(embeddings)
-    # Deterministic farthest-first initialization prevents duplicate centroids on tight clusters.
-    chosen = [0]
+    # Seeded initial centroid followed by farthest-first prevents duplicate centroids on tight clusters.
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed)
+    first_idx = int(torch.randint(0, n_samples, (1,), generator=gen).item())
+    chosen = [first_idx]
     for _ in range(1, k):
         chosen_tensor = x[chosen]  # [m, D]
         max_sim_to_chosen = (x @ chosen_tensor.T).max(dim=1).values
@@ -77,6 +80,7 @@ class PrototypeBank:
         max_prototypes_per_class: int = 5,
         update_mode: Literal["medoid", "ema"] = "medoid",
         ema_momentum: float = 0.7,
+        anchor_seeds: bool = True,
     ) -> None:
         if max_prototypes_per_class < 0:
             raise ValueError("max_prototypes_per_class must be non-negative.")
@@ -86,6 +90,7 @@ class PrototypeBank:
         self.max_prototypes_per_class = max_prototypes_per_class
         self.update_mode = update_mode
         self.ema_momentum = ema_momentum
+        self.anchor_seeds = bool(anchor_seeds)
 
         self._classes: list[str] = []
         self._anchor_prototypes: dict[str, torch.Tensor] = {}
@@ -131,19 +136,28 @@ class PrototypeBank:
 
         self._classes = sorted(grouped.keys())
         dim = norm_emb.shape[1]
-        self._anchor_prototypes = {
-            cls_name: torch.stack(vecs, dim=0).clone() for cls_name, vecs in grouped.items()
-        }
-        self._dynamic_prototypes = {
-            cls_name: torch.empty((0, dim), dtype=torch.float32, device=norm_emb.device)
-            for cls_name in self._classes
-        }
+        if self.anchor_seeds:
+            self._anchor_prototypes = {
+                cls_name: torch.stack(vecs, dim=0).clone() for cls_name, vecs in grouped.items()
+            }
+            self._dynamic_prototypes = {
+                cls_name: torch.empty((0, dim), dtype=torch.float32, device=norm_emb.device)
+                for cls_name in self._classes
+            }
+        else:
+            self._anchor_prototypes = {
+                cls_name: torch.empty((0, dim), dtype=torch.float32, device=norm_emb.device)
+                for cls_name in self._classes
+            }
+            self._dynamic_prototypes = {
+                cls_name: torch.stack(vecs, dim=0).clone() for cls_name, vecs in grouped.items()
+            }
 
     def update_dynamic(self, class_name: str, cluster_embeddings: torch.Tensor) -> None:
         """Update bounded dynamic prototypes for a class using medoid or EMA."""
         if (
             self.max_prototypes_per_class <= 0
-            or class_name not in self._anchor_prototypes
+            or class_name not in self._dynamic_prototypes
             or cluster_embeddings.numel() == 0
         ):
             return
@@ -173,7 +187,9 @@ class PrototypeBank:
                 )
                 self._dynamic_prototypes[class_name] = updated
         else:
-            if existing.shape[0] < self.max_prototypes_per_class:
+            if existing.shape[0] < self.max_prototypes_per_class and (
+                self.anchor_seeds or float(sims[best_idx].item()) < 0.95
+            ):
                 self._dynamic_prototypes[class_name] = torch.cat([existing, candidate.unsqueeze(0)], dim=0)
             else:
                 # Replace the closest existing dynamic prototype to preserve intra-class diversity.
@@ -187,6 +203,8 @@ class PrototypeBank:
             raise KeyError(f"Unknown class '{class_name}' in PrototypeBank.")
         anchors = self._anchor_prototypes[class_name]
         dynamic = self._dynamic_prototypes[class_name]
+        if anchors.shape[0] == 0:
+            return dynamic
         if dynamic.shape[0] == 0:
             return anchors
         return torch.cat([anchors, dynamic], dim=0)
@@ -243,7 +261,7 @@ class SecondaryLinearProbe:
         label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
         seed: int = 42,
         max_iter: int = 200,
-        l2_reg: float = 1e-2,
+        l2_reg: float = 0.5,
     ) -> None:
         self.label_mode = LabelMode(label_mode)
         self.seed = seed
@@ -262,6 +280,7 @@ class SecondaryLinearProbe:
         embeddings: torch.Tensor,
         sample_labels: Sequence[Sequence[str]],
         classes: Sequence[str],
+        sample_weights: Sequence[float] | torch.Tensor | None = None,
     ) -> bool:
         """Fit linear probe on labeled embeddings; returns False if data is insufficient (< 2 classes)."""
         self._classes = list(classes)
@@ -273,6 +292,14 @@ class SecondaryLinearProbe:
         n_classes = len(self._classes)
         if n_classes < 2 or embeddings.shape[0] < 2:
             return False
+
+        weights_tensor: torch.Tensor | None = None
+        if sample_weights is not None:
+            weights_tensor = torch.as_tensor(sample_weights, dtype=torch.float32, device=embeddings.device)
+            if weights_tensor.ndim != 1 or weights_tensor.shape[0] != embeddings.shape[0]:
+                raise ValueError(
+                    f"sample_weights must have shape [{embeddings.shape[0]}], got {tuple(weights_tensor.shape)}."
+                )
 
         cls_to_idx = {c: i for i, c in enumerate(self._classes)}
         norm_emb = l2_normalize_fp32(embeddings)
@@ -290,7 +317,8 @@ class SecondaryLinearProbe:
 
             x_train = norm_emb[valid_indices]
             y_train = torch.tensor(targets, dtype=torch.int64, device=norm_emb.device)
-            return self._fit_single_label(x_train, y_train, n_classes)
+            w_train = weights_tensor[valid_indices] if weights_tensor is not None else None
+            return self._fit_single_label(x_train, y_train, n_classes, sample_weights=w_train)
 
         # Multi-label mode: build [N_valid, C] binary target matrix.
         valid_indices = [idx for idx, labels in enumerate(sample_labels) if any(lb in cls_to_idx for lb in labels)]
@@ -309,14 +337,23 @@ class SecondaryLinearProbe:
         )
         if not has_variation:
             return False
-        return self._fit_multi_label(x_train, y_mat, n_classes)
+        w_train = weights_tensor[valid_indices] if weights_tensor is not None else None
+        return self._fit_multi_label(x_train, y_mat, n_classes, sample_weights=w_train)
 
-    def _fit_single_label(self, x_train: torch.Tensor, y_train: torch.Tensor, n_classes: int) -> bool:
+    def _fit_single_label(
+        self,
+        x_train: torch.Tensor,
+        y_train: torch.Tensor,
+        n_classes: int,
+        sample_weights: torch.Tensor | None = None,
+    ) -> bool:
         if _has_sklearn():
             from sklearn.linear_model import LogisticRegression
 
-            clf = LogisticRegression(max_iter=self.max_iter, random_state=self.seed)
-            clf.fit(x_train.detach().cpu().numpy(), y_train.detach().cpu().numpy())
+            c_val = 1.0 / max(float(self.l2_reg), 1e-6)
+            clf = LogisticRegression(C=c_val, max_iter=self.max_iter, random_state=self.seed)
+            w_np = sample_weights.detach().cpu().numpy() if sample_weights is not None else None
+            clf.fit(x_train.detach().cpu().numpy(), y_train.detach().cpu().numpy(), sample_weight=w_np)
             self._sklearn_models = clf
             self._backend = "sklearn_single"
             self._is_fitted = True
@@ -329,7 +366,11 @@ class SecondaryLinearProbe:
         for _ in range(min(self.max_iter, 100)):
             opt.zero_grad()
             logits = linear(x_train)
-            loss = F.cross_entropy(logits, y_train)
+            if sample_weights is not None:
+                losses = F.cross_entropy(logits, y_train, reduction="none")
+                loss = (losses * sample_weights).sum() / sample_weights.sum().clamp_min(1e-8)
+            else:
+                loss = F.cross_entropy(logits, y_train)
             loss.backward()
             opt.step()
         linear.eval()
@@ -338,12 +379,20 @@ class SecondaryLinearProbe:
         self._is_fitted = True
         return True
 
-    def _fit_multi_label(self, x_train: torch.Tensor, y_mat: torch.Tensor, n_classes: int) -> bool:
+    def _fit_multi_label(
+        self,
+        x_train: torch.Tensor,
+        y_mat: torch.Tensor,
+        n_classes: int,
+        sample_weights: torch.Tensor | None = None,
+    ) -> bool:
         if _has_sklearn():
             from sklearn.linear_model import LogisticRegression
 
+            c_val = 1.0 / max(float(self.l2_reg), 1e-6)
             x_np = x_train.detach().cpu().numpy()
             y_np = y_mat.detach().cpu().numpy()
+            w_np = sample_weights.detach().cpu().numpy() if sample_weights is not None else None
             models: dict[int, Any] = {}
             for c in range(n_classes):
                 col = y_np[:, c]
@@ -351,8 +400,8 @@ class SecondaryLinearProbe:
                 if len(uniq) < 2:
                     self._constant_probs[c] = float(uniq[0])
                 else:
-                    clf = LogisticRegression(max_iter=self.max_iter, random_state=self.seed)
-                    clf.fit(x_np, col)
+                    clf = LogisticRegression(C=c_val, max_iter=self.max_iter, random_state=self.seed)
+                    clf.fit(x_np, col, sample_weight=w_np)
                     models[c] = clf
             self._sklearn_models = models
             self._backend = "sklearn_multi"
@@ -366,7 +415,11 @@ class SecondaryLinearProbe:
         for _ in range(min(self.max_iter, 100)):
             opt.zero_grad()
             logits = linear(x_train)
-            loss = F.binary_cross_entropy_with_logits(logits, y_mat)
+            if sample_weights is not None:
+                losses = F.binary_cross_entropy_with_logits(logits, y_mat, reduction="none").mean(dim=1)
+                loss = (losses * sample_weights).sum() / sample_weights.sum().clamp_min(1e-8)
+            else:
+                loss = F.binary_cross_entropy_with_logits(logits, y_mat)
             loss.backward()
             opt.step()
         linear.eval()
@@ -436,7 +489,8 @@ class BloomClusterer:
         if not 0.0 <= rho <= 1.0:
             raise ValueError("rho must be within [0.0, 1.0].")
 
-        self.min_cluster_size = min_cluster_size
+        # HDBSCAN requires min_cluster_size >= 2.
+        self.min_cluster_size = max(2, int(min_cluster_size))
         self.rho = rho
         self.seed = seed
 
@@ -448,11 +502,17 @@ class BloomClusterer:
             import hdbscan
 
             clusterer = hdbscan.HDBSCAN(min_cluster_size=self.min_cluster_size, metric="euclidean")
-            raw_ids = clusterer.fit_predict(norm_emb.detach().cpu().numpy())
+            # Cython HDBSCAN expects float64 input buffers on several Colab/platform builds.
+            emb_f64 = norm_emb.detach().cpu().numpy().astype(np.float64, copy=False)
+            raw_ids = clusterer.fit_predict(emb_f64)
             if np.any(raw_ids >= 0):
                 return torch.tensor(raw_ids, dtype=torch.int64, device=embeddings.device)
 
-        n_clusters = max(1, min(n_cand // self.min_cluster_size, max(2, num_classes * 2)))
+        min_k = 2 if (num_classes >= 2 and n_cand >= 2) else 1
+        n_clusters = min(
+            n_cand,
+            max(min_k, min(n_cand // self.min_cluster_size, max(2, num_classes * 2))),
+        )
         if _has_sklearn():
             from sklearn.cluster import KMeans
 
@@ -532,14 +592,21 @@ class BloomClusterer:
                     review |= in_cluster
                     continue
 
-                exact_match = (preds_mat == mode_vec.unsqueeze(0)).all(dim=1)
-                purity = float(exact_match.float().mean().item())
+                inter = (preds_mat & mode_vec.unsqueeze(0)).sum(dim=1).float()
+                union = (preds_mat | mode_vec.unsqueeze(0)).sum(dim=1).float()
+                jaccard = torch.where(
+                    union > 0.0,
+                    inter / union.clamp_min(1.0),
+                    torch.zeros_like(union),
+                )
+                purity = float(jaccard.mean().item())
                 purities[cid] = purity
 
                 if purity >= self.rho:
+                    agree_mask = jaccard >= self.rho
                     local_indices = torch.nonzero(in_cluster, as_tuple=False).squeeze(-1)
-                    accepted[local_indices[exact_match]] = True
-                    review[local_indices[~exact_match]] = True
+                    accepted[local_indices[agree_mask]] = True
+                    review[local_indices[~agree_mask]] = True
                 else:
                     review |= in_cluster
 
@@ -598,16 +665,26 @@ class BloomEngine:
         assignments: Mapping[str, LabelAssignment],
     ) -> torch.Tensor:
         pool_emb = emb_norm[pool_indices]
-        proto_scores = bank.compute_class_scores(pool_emb)
+        proto_scores = bank.compute_class_scores(pool_emb).clamp(0.0, 1.0)
 
         if self.config.use_secondary_probe and len(labeled_indices) >= 2 and len(bank.classes) >= 2:
             probe = SecondaryLinearProbe(label_mode=self.label_mode, seed=self.config.seed)
             train_labels = [assignments[sample_ids[idx]].labels for idx in labeled_indices]
-            if probe.fit(emb_norm[labeled_indices], train_labels, bank.classes):
+            sample_weights = [
+                1.0 if assignments[sample_ids[idx]].status in ("seed", "reviewed") else 0.5
+                for idx in labeled_indices
+            ]
+            if probe.fit(
+                emb_norm[labeled_indices],
+                train_labels,
+                bank.classes,
+                sample_weights=sample_weights,
+            ):
                 probe_probs = probe.predict_proba(pool_emb)
                 if probe_probs is not None:
                     weight = min(1.0, max(0.0, float(self.config.probe_weight)))
-                    return (1.0 - weight) * proto_scores + weight * probe_probs
+                    if weight > 0.0:
+                        return (1.0 - weight) * proto_scores + weight * probe_probs.clamp(0.0, 1.0)
         return proto_scores
 
     def _select_round_candidates(
@@ -650,6 +727,338 @@ class BloomEngine:
         )
         return cand_local.tolist(), cand_pos, cand_confs
 
+    def step_round(
+        self,
+        round_idx: int,
+        embeddings: torch.Tensor,
+        sample_ids: Sequence[str],
+        bank: PrototypeBank,
+        assignments: dict[str, LabelAssignment],
+        current_tau_sim: float,
+        auditor: BaseAuditor,
+        consecutive_rollbacks: int = 0,
+        session_store: SessionStore | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute one Bloom round (score, cluster/filter, audit, rollback/commit, prototype update)."""
+        n_total = len(sample_ids)
+        if embeddings.ndim != 2 or embeddings.shape[0] != n_total:
+            raise ValueError(
+                f"embeddings must have shape [{n_total}, D], got {tuple(embeddings.shape)}."
+            )
+
+        emb_norm = l2_normalize_fp32(embeddings)
+        work_assignments = dict(assignments)
+        classes = bank.classes
+        tau_sim = float(current_tau_sim)
+
+        pool_indices = [
+            i
+            for i, sid in enumerate(sample_ids)
+            if work_assignments[sid].status in ("unknown", "review_queue")
+        ]
+        if not pool_indices:
+            summary = RoundSummary(
+                round_idx=round_idx,
+                accepted_count=0,
+                unknown_count=self._count_status(work_assignments, "unknown"),
+                review_count=self._count_status(work_assignments, "review_queue"),
+                audit_error_rate=0.0,
+                rolled_back=False,
+                tau_sim_used=tau_sim,
+                coverage=self._compute_coverage(work_assignments, n_total),
+            )
+            return {
+                "summary": summary,
+                "assignments": work_assignments,
+                "next_tau_sim": tau_sim,
+                "consecutive_rollbacks": consecutive_rollbacks,
+                "rolled_back": False,
+                "new_accepted": 0,
+                "audit_reviewed": 0,
+                "should_stop": True,
+                "stop_reason": "pool_exhausted",
+            }
+
+        labeled_indices = [
+            i
+            for i, sid in enumerate(sample_ids)
+            if work_assignments[sid].status in ("seed", "auto", "reviewed")
+            and len(work_assignments[sid].labels) > 0
+        ]
+
+        bank_snapshot = bank.snapshot()
+        assignments_snapshot = {
+            sid: LabelAssignment(
+                sample_id=item.sample_id,
+                labels=list(item.labels),
+                source=item.source,
+                round_idx=item.round_idx,
+                confidence=max(0.0, min(1.0, float(item.confidence))),
+                status=item.status,
+            )
+            for sid, item in work_assignments.items()
+        }
+
+        scores = self._score_pool(
+            bank=bank,
+            emb_norm=emb_norm,
+            pool_indices=pool_indices,
+            labeled_indices=labeled_indices,
+            sample_ids=sample_ids,
+            assignments=work_assignments,
+        )
+        cand_local, cand_preds, cand_confs = self._select_round_candidates(
+            scores=scores,
+            pool_emb=emb_norm[pool_indices],
+            tau_sim=tau_sim,
+            classes=classes,
+        )
+
+        if len(cand_local) == 0:
+            next_tau_sim = max(
+                float(self.config.tau_min),
+                tau_sim - float(self.config.tau_step_down),
+            )
+            can_lower = tau_sim > float(self.config.tau_min) and next_tau_sim < tau_sim
+            summary = RoundSummary(
+                round_idx=round_idx,
+                accepted_count=0,
+                unknown_count=self._count_status(work_assignments, "unknown"),
+                review_count=self._count_status(work_assignments, "review_queue"),
+                audit_error_rate=0.0,
+                rolled_back=False,
+                tau_sim_used=tau_sim,
+                coverage=self._compute_coverage(work_assignments, n_total),
+            )
+            if session_store is not None:
+                session_store.log_round(summary, session_id=session_id)
+            return {
+                "summary": summary,
+                "assignments": work_assignments,
+                "next_tau_sim": next_tau_sim,
+                "consecutive_rollbacks": consecutive_rollbacks,
+                "rolled_back": False,
+                "new_accepted": 0,
+                "audit_reviewed": 0,
+                "should_stop": not can_lower,
+                "stop_reason": None if can_lower else "no_candidates_at_tau_min",
+            }
+
+        cand_global_indices = [pool_indices[loc] for loc in cand_local]
+        clusterer = BloomClusterer(
+            min_cluster_size=self.config.min_cluster_size,
+            rho=self.config.rho,
+            seed=self.config.seed + round_idx,
+        )
+        high_conf_threshold = min(self.config.tau_max, tau_sim + 0.05)
+        filter_res = clusterer.filter_candidates(
+            candidate_embeddings=emb_norm[cand_global_indices],
+            candidate_preds=cand_preds,
+            candidate_confidences=cand_confs,
+            num_classes=len(classes),
+            high_conf_threshold=high_conf_threshold,
+            label_mode=self.label_mode,
+        )
+
+        proposed_assignments: list[LabelAssignment] = []
+        review_assignments: list[LabelAssignment] = []
+
+        for k, global_idx in enumerate(cand_global_indices):
+            sid = sample_ids[global_idx]
+            conf = max(0.0, min(1.0, float(cand_confs[k].item())))
+            if self.label_mode == LabelMode.SINGLE_LABEL:
+                pred_lbls = [classes[int(cand_preds[k].item())]]
+            else:
+                pred_lbls = [classes[c_i] for c_i, flag in enumerate(cand_preds[k].tolist()) if flag]
+
+            if bool(filter_res.accepted_mask[k].item()) and pred_lbls:
+                proposed_assignments.append(
+                    LabelAssignment(
+                        sample_id=sid,
+                        labels=pred_lbls,
+                        source="auto",
+                        round_idx=round_idx,
+                        confidence=conf,
+                        status="auto",
+                    )
+                )
+            elif bool(filter_res.review_mask[k].item()):
+                review_assignments.append(
+                    LabelAssignment(
+                        sample_id=sid,
+                        labels=pred_lbls,
+                        source="bloom_review",
+                        round_idx=round_idx,
+                        confidence=conf,
+                        status="review_queue",
+                    )
+                )
+
+        round_updates = proposed_assignments + review_assignments
+        if session_store is not None:
+            session_store.save_assignments(round_idx, round_updates, session_id=session_id)
+
+        reviewed_list, raw_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
+        audit_error_rate = max(0.0, min(1.0, float(raw_error_rate)))
+
+        if audit_error_rate > self.config.eps:
+            bank.restore(bank_snapshot)
+            if session_store is not None:
+                work_assignments = session_store.rollback_to_round(
+                    round_idx - 1,
+                    session_id=session_id,
+                )
+            else:
+                work_assignments = assignments_snapshot
+
+            # Preserve human/oracle-reviewed labels even when auto-proposals are rolled back.
+            kept_reviewed = [
+                LabelAssignment(
+                    sample_id=item.sample_id,
+                    labels=list(item.labels),
+                    source=item.source,
+                    round_idx=round_idx,
+                    confidence=max(0.0, min(1.0, float(item.confidence))),
+                    status=item.status,
+                )
+                for item in reviewed_list
+                if item.status == "reviewed" and len(item.labels) > 0
+            ]
+            for item in kept_reviewed:
+                work_assignments[item.sample_id] = item
+            if session_store is not None and kept_reviewed:
+                session_store.save_assignments(round_idx, kept_reviewed, session_id=session_id)
+
+            new_rollbacks = consecutive_rollbacks + 1
+            next_tau_sim = min(
+                float(self.config.tau_max),
+                tau_sim + float(self.config.tau_step_up),
+            )
+            should_stop = new_rollbacks >= self.config.max_consecutive_rollbacks
+            summary = RoundSummary(
+                round_idx=round_idx,
+                accepted_count=0,
+                unknown_count=self._count_status(work_assignments, "unknown"),
+                review_count=self._count_status(work_assignments, "review_queue"),
+                audit_error_rate=audit_error_rate,
+                rolled_back=True,
+                tau_sim_used=tau_sim,
+                coverage=self._compute_coverage(work_assignments, n_total),
+            )
+            if session_store is not None:
+                session_store.log_round(summary, session_id=session_id)
+            return {
+                "summary": summary,
+                "assignments": work_assignments,
+                "next_tau_sim": next_tau_sim,
+                "consecutive_rollbacks": new_rollbacks,
+                "rolled_back": True,
+                "new_accepted": 0,
+                "audit_reviewed": len(kept_reviewed),
+                "should_stop": should_stop,
+                "stop_reason": "max_consecutive_rollbacks" if should_stop else None,
+            }
+
+        # Commit accepted, review_queue, and audited assignments.
+        for item in round_updates:
+            work_assignments[item.sample_id] = item
+        sanitized_reviewed = [
+            LabelAssignment(
+                sample_id=item.sample_id,
+                labels=list(item.labels),
+                source=item.source,
+                round_idx=item.round_idx,
+                confidence=max(0.0, min(1.0, float(item.confidence))),
+                status=item.status,
+            )
+            for item in reviewed_list
+        ]
+        for item in sanitized_reviewed:
+            work_assignments[item.sample_id] = item
+
+        if session_store is not None and sanitized_reviewed:
+            session_store.save_assignments(round_idx, sanitized_reviewed, session_id=session_id)
+
+        # Update dynamic prototypes per (class, cluster_id) to preserve intra-class sub-clusters.
+        id_to_global = {sid: idx for idx, sid in enumerate(sample_ids)}
+        sid_to_cid = {
+            sample_ids[cand_global_indices[k]]: int(filter_res.cluster_ids[k].item())
+            for k in range(len(cand_global_indices))
+        }
+        committed_map = {item.sample_id: item for item in proposed_assignments}
+        for item in sanitized_reviewed:
+            committed_map[item.sample_id] = item
+
+        classes_set = set(classes)
+        cluster_class_indices: dict[tuple[str, int], list[int]] = {}
+        for sid, item in committed_map.items():
+            if item.status in ("auto", "reviewed") and item.labels:
+                g_idx = id_to_global[sid]
+                cid = sid_to_cid.get(sid, -1)
+                for lbl in item.labels:
+                    if lbl in classes_set:
+                        cluster_class_indices.setdefault((lbl, cid), []).append(g_idx)
+
+        for (cls_name, _cid), idx_list in sorted(cluster_class_indices.items()):
+            if idx_list:
+                bank.update_dynamic(cls_name, emb_norm[idx_list])
+
+        accepted_count = sum(
+            1
+            for item in committed_map.values()
+            if item.status in ("auto", "reviewed") and len(item.labels) > 0
+        )
+        audit_reviewed_count = sum(
+            1
+            for item in sanitized_reviewed
+            if item.status == "reviewed" and len(item.labels) > 0
+        )
+        summary = RoundSummary(
+            round_idx=round_idx,
+            accepted_count=accepted_count,
+            unknown_count=self._count_status(work_assignments, "unknown"),
+            review_count=self._count_status(work_assignments, "review_queue"),
+            audit_error_rate=audit_error_rate,
+            rolled_back=False,
+            tau_sim_used=tau_sim,
+            coverage=self._compute_coverage(work_assignments, n_total),
+        )
+        if session_store is not None:
+            session_store.log_round(summary, session_id=session_id)
+
+        next_tau_sim = max(
+            float(self.config.tau_min),
+            tau_sim - float(self.config.tau_step_down),
+        )
+        remaining_pool = any(
+            work_assignments[sid].status in ("unknown", "review_queue")
+            for sid in sample_ids
+        )
+        new_ratio = accepted_count / max(1, n_total)
+        can_lower_more = tau_sim > float(self.config.tau_min) and next_tau_sim < tau_sim
+        if not remaining_pool:
+            should_stop = True
+            stop_reason: str | None = "pool_exhausted"
+        elif new_ratio < self.config.delta and not can_lower_more:
+            should_stop = True
+            stop_reason = "delta_convergence"
+        else:
+            should_stop = False
+            stop_reason = None
+
+        return {
+            "summary": summary,
+            "assignments": work_assignments,
+            "next_tau_sim": next_tau_sim,
+            "consecutive_rollbacks": 0,
+            "rolled_back": False,
+            "new_accepted": accepted_count,
+            "audit_reviewed": audit_reviewed_count,
+            "should_stop": should_stop,
+            "stop_reason": stop_reason,
+        }
+
     def run(
         self,
         embeddings: torch.Tensor,
@@ -673,6 +1082,7 @@ class BloomEngine:
             max_prototypes_per_class=self.config.max_prototypes_per_class,
             update_mode=self.config.prototype_update_mode,
             ema_momentum=self.config.ema_momentum,
+            anchor_seeds=self.config.anchor_seeds,
         )
         bank.init_anchors(emb_norm, sample_ids, seed_labels)
 
@@ -702,194 +1112,31 @@ class BloomEngine:
         rounds: list[RoundSummary] = []
         tau_sim = float(self.config.tau_sim)
         consecutive_rollbacks = 0
-        classes = bank.classes
 
         for round_idx in range(1, self.config.max_rounds + 1):
-            pool_indices = [i for i, sid in enumerate(sample_ids) if assignments[sid].status == "unknown"]
-            if not pool_indices:
+            has_pool = any(
+                assignments[sid].status in ("unknown", "review_queue")
+                for sid in sample_ids
+            )
+            if not has_pool:
                 break
 
-            labeled_indices = [
-                i
-                for i, sid in enumerate(sample_ids)
-                if assignments[sid].status in ("seed", "auto", "reviewed") and len(assignments[sid].labels) > 0
-            ]
-
-            bank_snapshot = bank.snapshot()
-            assignments_snapshot = {
-                sid: LabelAssignment(
-                    sample_id=item.sample_id,
-                    labels=list(item.labels),
-                    source=item.source,
-                    round_idx=item.round_idx,
-                    confidence=item.confidence,
-                    status=item.status,
-                )
-                for sid, item in assignments.items()
-            }
-
-            scores = self._score_pool(
-                bank=bank,
-                emb_norm=emb_norm,
-                pool_indices=pool_indices,
-                labeled_indices=labeled_indices,
-                sample_ids=sample_ids,
-                assignments=assignments,
-            )
-            cand_local, cand_preds, cand_confs = self._select_round_candidates(
-                scores=scores,
-                pool_emb=emb_norm[pool_indices],
-                tau_sim=tau_sim,
-                classes=classes,
-            )
-
-            if len(cand_local) == 0:
-                summary = RoundSummary(
-                    round_idx=round_idx,
-                    accepted_count=0,
-                    unknown_count=self._count_status(assignments, "unknown"),
-                    review_count=self._count_status(assignments, "review_queue"),
-                    audit_error_rate=0.0,
-                    rolled_back=False,
-                    tau_sim_used=tau_sim,
-                    coverage=self._compute_coverage(assignments, n_total),
-                )
-                rounds.append(summary)
-                if session is not None:
-                    session.log_round(summary)
-                break
-
-            cand_global_indices = [pool_indices[loc] for loc in cand_local]
-            clusterer = BloomClusterer(
-                min_cluster_size=self.config.min_cluster_size,
-                rho=self.config.rho,
-                seed=self.config.seed + round_idx,
-            )
-            high_conf_threshold = min(self.config.tau_max, tau_sim + 0.05)
-            filter_res = clusterer.filter_candidates(
-                candidate_embeddings=emb_norm[cand_global_indices],
-                candidate_preds=cand_preds,
-                candidate_confidences=cand_confs,
-                num_classes=len(classes),
-                high_conf_threshold=high_conf_threshold,
-                label_mode=self.label_mode,
-            )
-
-            proposed_assignments: list[LabelAssignment] = []
-            review_assignments: list[LabelAssignment] = []
-
-            for k, global_idx in enumerate(cand_global_indices):
-                sid = sample_ids[global_idx]
-                conf = float(cand_confs[k].item())
-                if self.label_mode == LabelMode.SINGLE_LABEL:
-                    pred_lbls = [classes[int(cand_preds[k].item())]]
-                else:
-                    pred_lbls = [classes[c_i] for c_i, flag in enumerate(cand_preds[k].tolist()) if flag]
-
-                if bool(filter_res.accepted_mask[k].item()) and pred_lbls:
-                    proposed_assignments.append(
-                        LabelAssignment(
-                            sample_id=sid,
-                            labels=pred_lbls,
-                            source="auto",
-                            round_idx=round_idx,
-                            confidence=conf,
-                            status="auto",
-                        )
-                    )
-                elif bool(filter_res.review_mask[k].item()):
-                    review_assignments.append(
-                        LabelAssignment(
-                            sample_id=sid,
-                            labels=pred_lbls,
-                            source="bloom_review",
-                            round_idx=round_idx,
-                            confidence=conf,
-                            status="review_queue",
-                        )
-                    )
-
-            round_updates = proposed_assignments + review_assignments
-            if session is not None and round_updates:
-                session.save_assignments(round_idx, round_updates)
-
-            reviewed_list, audit_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
-
-            if audit_error_rate > self.config.eps:
-                bank.restore(bank_snapshot)
-                if session is not None:
-                    assignments = session.rollback_to_round(round_idx - 1)
-                else:
-                    assignments = assignments_snapshot
-
-                consecutive_rollbacks += 1
-                summary = RoundSummary(
-                    round_idx=round_idx,
-                    accepted_count=0,
-                    unknown_count=self._count_status(assignments, "unknown"),
-                    review_count=self._count_status(assignments, "review_queue"),
-                    audit_error_rate=float(audit_error_rate),
-                    rolled_back=True,
-                    tau_sim_used=tau_sim,
-                    coverage=self._compute_coverage(assignments, n_total),
-                )
-                rounds.append(summary)
-                if session is not None:
-                    session.log_round(summary)
-
-                tau_sim = min(float(self.config.tau_max), tau_sim + float(self.config.tau_step_up))
-                if consecutive_rollbacks >= self.config.max_consecutive_rollbacks:
-                    break
-                continue
-
-            # Commit accepted, review_queue, and audited assignments.
-            consecutive_rollbacks = 0
-            for item in round_updates:
-                assignments[item.sample_id] = item
-            for item in reviewed_list:
-                assignments[item.sample_id] = item
-
-            if session is not None and reviewed_list:
-                session.save_assignments(round_idx, reviewed_list)
-
-            # Update dynamic prototypes per class from newly committed auto/reviewed samples.
-            id_to_global = {sid: idx for idx, sid in enumerate(sample_ids)}
-            class_new_indices: dict[str, list[int]] = {c: [] for c in classes}
-            committed_map = {item.sample_id: item for item in proposed_assignments}
-            for item in reviewed_list:
-                committed_map[item.sample_id] = item
-
-            for sid, item in committed_map.items():
-                if item.status in ("auto", "reviewed") and item.labels:
-                    g_idx = id_to_global[sid]
-                    for lbl in item.labels:
-                        if lbl in class_new_indices:
-                            class_new_indices[lbl].append(g_idx)
-
-            for cls_name, idx_list in class_new_indices.items():
-                if idx_list:
-                    bank.update_dynamic(cls_name, emb_norm[idx_list])
-
-            accepted_count = sum(
-                1 for item in committed_map.values() if item.status in ("auto", "reviewed") and len(item.labels) > 0
-            )
-            summary = RoundSummary(
+            step_res = self.step_round(
                 round_idx=round_idx,
-                accepted_count=accepted_count,
-                unknown_count=self._count_status(assignments, "unknown"),
-                review_count=self._count_status(assignments, "review_queue"),
-                audit_error_rate=float(audit_error_rate),
-                rolled_back=False,
-                tau_sim_used=tau_sim,
-                coverage=self._compute_coverage(assignments, n_total),
+                embeddings=emb_norm,
+                sample_ids=sample_ids,
+                bank=bank,
+                assignments=assignments,
+                current_tau_sim=tau_sim,
+                auditor=auditor,
+                consecutive_rollbacks=consecutive_rollbacks,
+                session_store=session,
             )
-            rounds.append(summary)
-            if session is not None:
-                session.log_round(summary)
-
-            tau_sim = max(float(self.config.tau_min), tau_sim - float(self.config.tau_step_down))
-            new_ratio = accepted_count / max(1, n_total)
-            if new_ratio < self.config.delta:
+            assignments = step_res["assignments"]
+            rounds.append(step_res["summary"])
+            tau_sim = float(step_res["next_tau_sim"])
+            consecutive_rollbacks = int(step_res["consecutive_rollbacks"])
+            if step_res["should_stop"]:
                 break
 
         return {

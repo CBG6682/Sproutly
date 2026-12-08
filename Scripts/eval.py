@@ -11,15 +11,21 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from Sproutly.cli import run_eval_pipeline
+from Sproutly.cli import DEFAULT_DB_NAME, run_eval_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for evaluation and chart generation."""
     parser = argparse.ArgumentParser(description="Evaluate Sproutly predictions and generate plots.")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML or JSON config file.")
-    parser.add_argument("--session-db", type=str, default=None, help="Path to SQLite SessionStore database.")
+    parser.add_argument("--session-db", type=str, default=None, help="Path to SQLite SessionStore file or directory.")
     parser.add_argument("--session-id", type=str, default=None, help="Session ID inside SessionStore.")
+    parser.add_argument(
+        "--db-name",
+        type=str,
+        default=DEFAULT_DB_NAME,
+        help="SQLite session database filename when --session-db is a directory.",
+    )
     parser.add_argument("--predictions", type=str, default=None, help="Exported predictions CSV or JSONL path.")
     parser.add_argument("--ground-truth", type=str, default=None, help="Ground-truth JSON/CSV/JSONL path.")
     parser.add_argument(
@@ -46,6 +52,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         config_path=args.config,
         session_db=args.session_db,
         session_id=args.session_id,
+        db_name=args.db_name,
         predictions_path=args.predictions,
         ground_truth_path=args.ground_truth,
         label_mode=args.label_mode,

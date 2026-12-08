@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+import warnings
 
+import numpy as np
 import torch
 
 from Sproutly.Core.schemas import BloomConfig, LabelAssignment, LabelMode, TaskType
@@ -107,6 +112,68 @@ class TestOracleAndInteractiveAuditors(unittest.TestCase):
         self.assertAlmostEqual(err_rate, 0.5, places=5)
         self.assertEqual(auditor.total_human_queries, 2)
 
+    def test_interactive_callback_none_emits_warning(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            auditor = InteractiveCallbackAuditor(callback=None, sample_size=2)
+            self.assertTrue(
+                any("callback=None" in str(w.message) for w in caught),
+                "Expected UserWarning when InteractiveCallbackAuditor(callback=None) is initialized.",
+            )
+        candidates = [LabelAssignment("a", ["cat"], "auto", 1, 0.9, "auto")]
+        reviewed, err_rate = auditor.audit(candidates, round_idx=1)
+        self.assertEqual(len(reviewed), 1)
+        self.assertEqual(err_rate, 0.0)
+
+    def test_oracle_skips_missing_ground_truth_from_reviewed_and_denominator(self) -> None:
+        gt = {"s0": ["cat"], "s1": ["dog"]}
+        candidates = [
+            LabelAssignment("s0", ["cat"], "auto", 1, 0.9, "auto"),
+            LabelAssignment("s1", ["cat"], "auto", 1, 0.8, "auto"),  # 1 verified error
+            LabelAssignment("s_missing", ["cat"], "auto", 1, 0.7, "auto"),
+        ]
+        auditor = OracleAuditor(ground_truth=gt, sample_size=3, boundary_ratio=0.5, seed=42)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            reviewed, err_rate = auditor.audit(candidates, round_idx=1)
+            self.assertTrue(any("missing from OracleAuditor ground_truth" in str(w.message) for w in caught))
+
+        self.assertEqual(len(reviewed), 2)
+        self.assertNotIn("s_missing", [r.sample_id for r in reviewed])
+        self.assertEqual(auditor.total_human_queries, 2)
+        self.assertAlmostEqual(err_rate, 0.5, places=5)
+
+        # When every selected candidate lacks GT, error_rate is 0.0 and reviewed is empty.
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            empty_rev, empty_err = auditor.audit(
+                [LabelAssignment("only_missing", ["cat"], "auto", 2, 0.7, "auto")],
+                round_idx=2,
+            )
+        self.assertEqual(empty_rev, [])
+        self.assertEqual(empty_err, 0.0)
+        self.assertEqual(auditor.total_human_queries, 2)
+
+    def test_interactive_callback_counts_unknown_rejection_and_partial_review(self) -> None:
+        candidates = [
+            LabelAssignment("a", ["cat"], "auto", 1, 0.9, "auto"),
+            LabelAssignment("b", ["cat"], "auto", 1, 0.6, "auto"),
+            LabelAssignment("c", ["dog"], "auto", 1, 0.7, "auto"),
+        ]
+
+        def cb(batch: list[LabelAssignment], r_idx: int) -> list[LabelAssignment]:
+            return [
+                LabelAssignment("a", ["cat"], "interactive", r_idx, 1.0, "reviewed"),
+                LabelAssignment("b", ["cat"], "interactive", r_idx, 0.0, "unknown"),
+                LabelAssignment("c", ["dog"], "interactive_queue", r_idx, 0.7, "review_queue"),
+            ]
+
+        auditor = InteractiveCallbackAuditor(callback=cb, sample_size=3, boundary_ratio=0.5, seed=42)
+        reviewed, err_rate = auditor.audit(candidates, round_idx=1)
+        self.assertEqual(len(reviewed), 3)
+        self.assertEqual(auditor.total_human_queries, 2)
+        self.assertAlmostEqual(err_rate, 0.5, places=5)
+
 
 class TestPrototypeBankAndClusterer(unittest.TestCase):
     def test_prototype_bank_immutability_bound_and_rollback(self) -> None:
@@ -196,6 +263,91 @@ class TestPrototypeBankAndClusterer(unittest.TestCase):
         )
         self.assertEqual(int(res.accepted_mask.sum().item()), 6)
         self.assertEqual(int(res.review_mask.sum().item()), 6)
+
+    def test_clusterer_min_size_clamp_kmeans_and_multilabel_jaccard(self) -> None:
+        # min_cluster_size=1 must clamp to >= 2 for HDBSCAN compatibility.
+        c_min = BloomClusterer(min_cluster_size=1, rho=0.8, seed=42)
+        self.assertEqual(c_min.min_cluster_size, 2)
+
+        # K-Means fallback must avoid n_clusters == 1 when num_classes >= 2 and n_cand >= 2.
+        clusterer = BloomClusterer(min_cluster_size=5, rho=0.8, seed=7)
+        emb_two = l2_normalize_fp32(
+            torch.tensor([[1.0, 0.0, 0.0]] * 4 + [[0.0, 1.0, 0.0]] * 3)
+        )
+        with patch("Sproutly.Engine.bloom_loop._has_hdbscan", return_value=False):
+            cids = clusterer._cluster_embeddings(emb_two, num_classes=2)
+        self.assertGreaterEqual(len(set(cids.tolist())), 2)
+
+        # Multi-label Jaccard purity: 5 samples with {0,1} and 1 sample with {0,1,2} (Jaccard=2/3=0.667)
+        # Cluster mean Jaccard = (5 + 2/3) / 6 = 0.944 >= 0.80 -> 5 accepted, 1 review.
+        ml_emb = l2_normalize_fp32(torch.tensor([[1.0, 1.0, 0.0, 0.0]] * 6))
+        ml_preds = torch.tensor(
+            [[True, True, False]] * 5 + [[True, True, True]],
+            dtype=torch.bool,
+        )
+        ml_confs = torch.full((6,), 0.85, dtype=torch.float32)
+        ml_res = clusterer.filter_candidates(
+            ml_emb,
+            ml_preds,
+            ml_confs,
+            num_classes=3,
+            high_conf_threshold=0.90,
+            label_mode=LabelMode.MULTI_LABEL,
+        )
+        self.assertEqual(int(ml_res.accepted_mask.sum().item()), 5)
+        self.assertEqual(int(ml_res.review_mask.sum().item()), 1)
+
+    def test_secondary_probe_l2_reg_and_sample_weights(self) -> None:
+        embs, _, gt, _ = _make_clustered_embeddings(num_classes=2, samples_per_class=6, dim=8)
+        labels = [gt[f"c{c}_s{j}"] for c in range(2) for j in range(6)]
+        weights = [1.0 if j < 2 else 0.25 for _ in range(2) for j in range(6)]
+        probe = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, l2_reg=0.5, seed=42)
+        self.assertTrue(probe.fit(embs, labels, ["class_0", "class_1"], sample_weights=weights))
+        if probe._backend == "sklearn_single":
+            self.assertAlmostEqual(probe._sklearn_models.C, 2.0, places=5)
+
+    def test_prototype_bank_anchor_seeds_false_allows_drift(self) -> None:
+        embs, sids, _, seeds = _make_clustered_embeddings(num_classes=2, samples_per_class=6, dim=8)
+        bank = PrototypeBank(max_prototypes_per_class=2, update_mode="medoid", anchor_seeds=False)
+        bank.init_anchors(embs, sids, seeds)
+
+        self.assertEqual(bank.anchor_prototypes["class_0"].shape[0], 0)
+        initial_dyn = bank.dynamic_prototypes["class_0"].clone()
+        self.assertEqual(initial_dyn.shape[0], 2)
+        self.assertEqual(bank.get_class_prototypes("class_0").shape[0], 2)
+
+        snap0 = bank.snapshot()
+        drifted_batch = l2_normalize_fp32(torch.tensor([[0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]] * 3))
+        bank.update_dynamic("class_0", drifted_batch)
+        self.assertEqual(bank.dynamic_prototypes["class_0"].shape[0], 2)
+        self.assertFalse(torch.allclose(bank.dynamic_prototypes["class_0"], initial_dyn))
+
+        bank.restore(snap0)
+        self.assertTrue(torch.allclose(bank.dynamic_prototypes["class_0"], initial_dyn))
+
+    def test_clusterer_hdbscan_receives_float64(self) -> None:
+        recorded_dtypes: list[np.dtype] = []
+
+        class _FakeHDBSCAN:
+            def __init__(self, min_cluster_size: int, metric: str) -> None:
+                self.min_cluster_size = min_cluster_size
+                self.metric = metric
+
+            def fit_predict(self, data: np.ndarray) -> np.ndarray:
+                recorded_dtypes.append(data.dtype)
+                return np.array([0, 0, 0, 1, 1, 1], dtype=np.int64)
+
+        fake_mod = types.SimpleNamespace(HDBSCAN=_FakeHDBSCAN)
+        clusterer = BloomClusterer(min_cluster_size=3, rho=0.8, seed=42)
+        emb = l2_normalize_fp32(torch.randn(6, 4))
+        with (
+            patch("Sproutly.Engine.bloom_loop._has_hdbscan", return_value=True),
+            patch.dict(sys.modules, {"hdbscan": fake_mod}),
+        ):
+            cids = clusterer._cluster_embeddings(emb, num_classes=2)
+
+        self.assertEqual(recorded_dtypes, [np.float64])
+        self.assertEqual(cids.tolist(), [0, 0, 0, 1, 1, 1])
 
 
 class TestBloomEngine(unittest.TestCase):
@@ -317,19 +469,74 @@ class TestBloomEngine(unittest.TestCase):
 
     def test_n_cand_zero_stops_cleanly(self) -> None:
         embs, sids, gt, seeds = _make_clustered_embeddings(num_classes=2, samples_per_class=6, dim=8)
-        # Set orthogonal unlabeled vectors so no candidate reaches tau_sim=0.90.
+        # Set orthogonal unlabeled vectors so no candidate reaches tau_sim.
         for idx in range(len(sids)):
             if sids[idx] not in seeds:
-                embs[idx] = l2_normalize_fp32(torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]])).squeeze(0)
+                embs[idx] = l2_normalize_fp32(
+                    torch.tensor([[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]])
+                ).squeeze(0)
 
-        cfg = BloomConfig(tau_sim=0.90, tau_margin=0.05, max_rounds=4, use_secondary_probe=False)
+        # When tau_sim > tau_min, N_cand == 0 lowers tau_sim across rounds instead of stopping at round 1.
+        cfg_step_down = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.65,
+            tau_step_down=0.05,
+            tau_margin=0.05,
+            max_rounds=5,
+            use_secondary_probe=False,
+        )
         auditor = OracleAuditor(gt, sample_size=4)
-        engine = BloomEngine(cfg)
-        result = engine.run(embs, sids, seeds, auditor=auditor)
+        res_step = BloomEngine(cfg_step_down).run(embs, sids, seeds, auditor=auditor)
+        self.assertEqual(len(res_step["rounds"]), 3)
+        self.assertAlmostEqual(res_step["rounds"][0].tau_sim_used, 0.75, places=5)
+        self.assertAlmostEqual(res_step["rounds"][1].tau_sim_used, 0.70, places=5)
+        self.assertAlmostEqual(res_step["rounds"][2].tau_sim_used, 0.65, places=5)
 
-        self.assertEqual(len(result["rounds"]), 1)
-        self.assertEqual(result["rounds"][0].accepted_count, 0)
-        self.assertFalse(result["rounds"][0].rolled_back)
+        # When already at tau_min, N_cand == 0 stops in 1 round cleanly.
+        cfg_at_min = BloomConfig(
+            tau_sim=0.55,
+            tau_min=0.55,
+            tau_margin=0.05,
+            max_rounds=4,
+            use_secondary_probe=False,
+        )
+        res_min = BloomEngine(cfg_at_min).run(embs, sids, seeds, auditor=auditor)
+        self.assertEqual(len(res_min["rounds"]), 1)
+        self.assertEqual(res_min["rounds"][0].accepted_count, 0)
+        self.assertFalse(res_min["rounds"][0].rolled_back)
+
+    def test_accepted_zero_lowers_tau_and_revisits_review_queue(self) -> None:
+        # Round 1: small candidate pool (< min_cluster_size) with conf < high_conf -> all go to review_queue.
+        # Because tau_sim (0.80) > tau_min (0.60), round 2 lowers tau_sim to 0.70, pulling in more samples
+        # and resolving the earlier review_queue items as auto.
+        dim = 8
+        c0 = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        c0_med = l2_normalize_fp32(torch.tensor([[0.82, 0.57, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])).squeeze(0)
+        c0_low = l2_normalize_fp32(torch.tensor([[0.72, 0.69, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])).squeeze(0)
+
+        vecs = [c0, c0_med, c0_med, c0_low, c0_low]
+        sids = ["s0", "u_med_0", "u_med_1", "u_low_0", "u_low_1"]
+        seeds = {"s0": ["only"]}
+        gt = {sid: ["only"] for sid in sids}
+
+        embs = torch.stack(vecs, dim=0)
+        cfg = BloomConfig(
+            tau_sim=0.80,
+            tau_min=0.60,
+            tau_step_down=0.10,
+            tau_margin=0.05,
+            min_cluster_size=4,
+            max_rounds=3,
+            use_secondary_probe=False,
+            audit_sample_size=2,
+        )
+        auditor = OracleAuditor(gt, sample_size=2)
+        res = BloomEngine(cfg).run(embs, sids, seeds, auditor=auditor)
+        self.assertGreaterEqual(len(res["rounds"]), 2)
+        self.assertEqual(res["rounds"][0].accepted_count, 0)
+        self.assertEqual(res["rounds"][0].review_count, 2)
+        self.assertGreater(res["rounds"][1].accepted_count, 0)
+        self.assertEqual(res["coverage"], 1.0)
 
     def test_consecutive_rollback_guard_and_sqlite_revert(self) -> None:
         embs, sids, _, seeds = _make_clustered_embeddings(num_classes=2, samples_per_class=8, dim=8)
@@ -350,9 +557,9 @@ class TestBloomEngine(unittest.TestCase):
             max_consecutive_rollbacks=2,
             min_cluster_size=4,
             use_secondary_probe=False,
-            audit_sample_size=6,
+            audit_sample_size=4,
         )
-        auditor = OracleAuditor(bad_gt, sample_size=6, boundary_ratio=0.5, seed=42)
+        auditor = OracleAuditor(bad_gt, sample_size=4, boundary_ratio=0.5, seed=42)
         engine = BloomEngine(cfg)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -365,13 +572,119 @@ class TestBloomEngine(unittest.TestCase):
             self.assertAlmostEqual(result["rounds"][0].tau_sim_used, 0.75, places=5)
             self.assertAlmostEqual(result["rounds"][1].tau_sim_used, 0.83, places=5)
 
-            # After rollback, only seed assignments remain labeled; all non-seeds are unknown.
+            # Seeds remain seed, audited samples retain their reviewed labels, and un-audited revert to unknown.
+            reviewed_count = 0
+            unknown_count = 0
             for sid, item in result["assignments"].items():
                 if sid in seeds:
                     self.assertEqual(item.status, "seed")
+                elif item.status == "reviewed":
+                    reviewed_count += 1
+                    self.assertEqual(item.labels, bad_gt[sid])
                 else:
+                    unknown_count += 1
                     self.assertEqual(item.status, "unknown")
+            self.assertGreater(reviewed_count, 0)
+            self.assertGreater(unknown_count, 0)
+
+            persisted = store.get_current_assignments()
+            self.assertEqual(
+                sum(1 for x in persisted.values() if x.status == "reviewed"),
+                reviewed_count,
+            )
             store.close()
+
+    def test_step_round_confidence_clamp_and_per_cluster_prototype_update(self) -> None:
+        # Two distinct sub-clusters for class_0 plus class_1 to verify per-cluster update_dynamic.
+        dim = 8
+        c0_sub_a = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        c0_sub_b = l2_normalize_fp32(torch.tensor([[0.82, 0.57, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]])).squeeze(0)
+        c1_vec = torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        vecs = [c0_sub_a, c0_sub_b, c1_vec]
+        sids = ["seed_0a", "seed_0b", "seed_1"]
+        seeds = {"seed_0a": ["class_0"], "seed_0b": ["class_0"], "seed_1": ["class_1"]}
+        gt = dict(seeds)
+
+        for i in range(4):
+            vecs.append(c0_sub_a)
+            sid = f"p0a_{i}"
+            sids.append(sid)
+            gt[sid] = ["class_0"]
+        for i in range(4):
+            vecs.append(c0_sub_b)
+            sid = f"p0b_{i}"
+            sids.append(sid)
+            gt[sid] = ["class_0"]
+        for i in range(4):
+            vecs.append(c1_vec)
+            sid = f"p1_{i}"
+            sids.append(sid)
+            gt[sid] = ["class_1"]
+
+        embs = torch.stack(vecs, dim=0)
+        cfg = BloomConfig(
+            tau_sim=0.80,
+            tau_min=0.55,
+            tau_margin=0.05,
+            min_cluster_size=3,
+            max_prototypes_per_class=4,
+            use_secondary_probe=False,
+            audit_sample_size=2,
+        )
+        engine = BloomEngine(cfg, label_mode=LabelMode.SINGLE_LABEL)
+        bank = PrototypeBank(max_prototypes_per_class=4, update_mode="medoid")
+        bank.init_anchors(embs, sids, seeds)
+        assignments = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+
+        auditor = OracleAuditor(gt, sample_size=2)
+        step_res = engine.step_round(
+            round_idx=1,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assignments,
+            current_tau_sim=cfg.tau_sim,
+            auditor=auditor,
+        )
+        self.assertFalse(step_res["rolled_back"])
+        self.assertEqual(step_res["new_accepted"], 12)
+        # Expect 2 dynamic prototypes for class_0 (one per sub-cluster).
+        self.assertEqual(bank.dynamic_prototypes["class_0"].shape[0], 2)
+
+        # Confidence clamping check for out-of-range scores (negative and > 1.0).
+        raw_scores = torch.tensor([[1.0005], [-0.25]], dtype=torch.float32)
+        with patch.object(engine, "_score_pool", return_value=raw_scores):
+            tiny_embs = torch.tensor([[1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]], dtype=torch.float32)
+            tiny_sids = ["s0", "u0", "u1"]
+            tiny_bank = PrototypeBank()
+            tiny_bank.init_anchors(tiny_embs, tiny_sids, {"s0": ["only"]})
+            tiny_assign = {
+                "s0": LabelAssignment("s0", ["only"], "seed", 0, 1.0, "seed"),
+                "u0": LabelAssignment("u0", [], "init", 0, 0.0, "unknown"),
+                "u1": LabelAssignment("u1", [], "init", 0, 0.0, "unknown"),
+            }
+            clamp_res = engine.step_round(
+                round_idx=1,
+                embeddings=tiny_embs,
+                sample_ids=tiny_sids,
+                bank=tiny_bank,
+                assignments=tiny_assign,
+                current_tau_sim=-0.5,
+                auditor=OracleAuditor({"u0": ["only"], "u1": ["only"]}, sample_size=0),
+            )
+            self.assertEqual(clamp_res["assignments"]["u0"].confidence, 1.0)
+            self.assertEqual(clamp_res["assignments"]["u1"].confidence, 0.0)
 
     def test_single_class_seed_and_small_candidate_count(self) -> None:
         embs, sids, _, _ = _make_clustered_embeddings(num_classes=1, samples_per_class=5, dim=8, noise=0.02)
@@ -391,6 +704,74 @@ class TestBloomEngine(unittest.TestCase):
 
         self.assertGreaterEqual(len(result["rounds"]), 1)
         self.assertGreater(result["coverage"], 0.5)
+
+    def test_score_pool_scale_consistency_and_probe_regularization(self) -> None:
+        self.assertGreaterEqual(SecondaryLinearProbe().l2_reg, 0.5)
+
+        embs = l2_normalize_fp32(
+            torch.tensor(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.98, 0.1, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.1, 0.98, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],  # negative cosine to class_0, 0 to class_1
+                    [0.0, 0.0, 1.0, 0.0],   # orthogonal to both classes
+                    [0.8, 0.6, 0.0, 0.0],
+                ],
+                dtype=torch.float32,
+            )
+        )
+        sids = ["s0a", "s0b", "s1a", "s1b", "neg", "orth", "near"]
+        seeds = {"s0a": ["c0"], "s0b": ["c0"], "s1a": ["c1"], "s1b": ["c1"]}
+        assignments = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+        bank = PrototypeBank()
+        bank.init_anchors(embs, sids, seeds)
+
+        engine_no_probe = BloomEngine(BloomConfig(use_secondary_probe=False))
+        engine_zero_w = BloomEngine(BloomConfig(use_secondary_probe=True, probe_weight=0.0))
+        engine_tiny_w = BloomEngine(BloomConfig(use_secondary_probe=True, probe_weight=1e-4))
+
+        scores_no_probe = engine_no_probe._score_pool(bank, embs, [4, 5, 6], [0, 1, 2, 3], sids, assignments)
+        scores_zero_w = engine_zero_w._score_pool(bank, embs, [4, 5, 6], [0, 1, 2, 3], sids, assignments)
+        scores_tiny_w = engine_tiny_w._score_pool(bank, embs, [4, 5, 6], [0, 1, 2, 3], sids, assignments)
+
+        # Clamped to [0, 1] without (x + 1) * 0.5 shift, so orthogonal/negative remain near 0.
+        self.assertTrue(torch.all(scores_no_probe >= 0.0))
+        self.assertTrue(torch.all(scores_no_probe <= 1.0))
+        self.assertAlmostEqual(float(scores_no_probe[0, 0].item()), 0.0, places=5)
+        self.assertAlmostEqual(float(scores_no_probe[1, 0].item()), 0.0, places=5)
+        self.assertTrue(torch.allclose(scores_no_probe, scores_zero_w, atol=1e-6))
+        self.assertLess(float((scores_no_probe - scores_tiny_w).abs().max().item()), 1e-3)
+
+    def test_bloom_engine_anchor_seeds_false_runs_cleanly(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=8, dim=12, noise=0.04, seed=11
+        )
+        cfg = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.55,
+            tau_margin=0.05,
+            min_cluster_size=3,
+            max_prototypes_per_class=2,
+            max_rounds=4,
+            anchor_seeds=False,
+            audit_sample_size=4,
+        )
+        auditor = OracleAuditor(gt, sample_size=4, seed=11)
+        res = BloomEngine(cfg).run(embs, sids, seeds, auditor=auditor)
+        self.assertGreaterEqual(res["coverage"], 0.9)
+        self.assertGreater(len(res["rounds"]), 0)
 
 
 if __name__ == "__main__":

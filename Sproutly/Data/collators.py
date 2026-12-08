@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -7,6 +8,33 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from torch.utils.data import get_worker_info
+
+
+class _WorkerSeededCollator:
+    """Provide picklable, lazy per-worker torch.Generator management."""
+
+    def _init_worker_seed(self, seed: int | None) -> None:
+        self._seed: int | None = int(seed) if seed is not None else None
+        self._worker_generators: dict[tuple[int, int], torch.Generator] = {}
+
+    def _get_worker_generator(self) -> torch.Generator | None:
+        if self._seed is None:
+            return None
+        worker_info = get_worker_info()
+        worker_id = 0 if worker_info is None else int(worker_info.id)
+        key = (os.getpid(), worker_id)
+        generator = self._worker_generators.get(key)
+        if generator is None:
+            generator = torch.Generator()
+            generator.manual_seed(self._seed + worker_id)
+            self._worker_generators[key] = generator
+        return generator
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_worker_generators"] = {}
+        return state
 
 
 def _normalize_image_size(image_size: tuple[int, int] | int | None) -> tuple[int, int] | None:
@@ -108,18 +136,24 @@ def _tokenize_batch(
     max_length: int,
     pad_token_id: int,
     vocab_size: int,
+    word_segmenter: Callable[[str], str] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Tokenize texts with an optional HF-compatible tokenizer or byte fallback."""
+    """Tokenize texts with optional word segmentation and HF-compatible tokenizer or byte fallback."""
+    processed_texts = (
+        [word_segmenter(text or "") for text in texts]
+        if word_segmenter is not None
+        else list(texts)
+    )
     if tokenizer is None:
         return _simple_byte_tokenize(
-            texts,
+            processed_texts,
             max_length=max_length,
             pad_token_id=pad_token_id,
             vocab_size=vocab_size,
         )
 
     encoded = tokenizer(
-        list(texts),
+        processed_texts,
         padding=True,
         truncation=True,
         max_length=max_length,
@@ -171,7 +205,7 @@ class VisionCollator:
         return output
 
 
-class SimMIMCollator:
+class SimMIMCollator(_WorkerSeededCollator):
     """Collate image batches and generate `[B, H_p, W_p]` boolean patch masks."""
 
     def __init__(
@@ -186,11 +220,7 @@ class SimMIMCollator:
         self.patch_size = patch_size
         self.mask_ratio = float(min(1.0, max(0.0, mask_ratio)))
         self.image_size = _normalize_image_size(image_size)
-        self._generator = torch.Generator()
-        if seed is not None:
-            self._generator.manual_seed(seed)
-        else:
-            self._generator = None
+        self._init_worker_seed(seed)
 
     def __call__(self, batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
         if not batch:
@@ -212,8 +242,9 @@ class SimMIMCollator:
         if num_patches == 1:
             patch_mask = torch.ones((batch_size, 1, 1), dtype=torch.bool)
         else:
+            generator = self._get_worker_generator()
             k_mask = max(1, min(num_patches - 1, round(self.mask_ratio * num_patches)))
-            noise = torch.rand((batch_size, num_patches), generator=self._generator)
+            noise = torch.rand((batch_size, num_patches), generator=generator)
             topk_indices = torch.topk(noise, k=k_mask, dim=1).indices
             flat_mask = torch.zeros((batch_size, num_patches), dtype=torch.bool)
             flat_mask.scatter_(1, topk_indices, True)
@@ -248,6 +279,7 @@ class TextCollator:
         max_length: int = 256,
         pad_token_id: int = 0,
         vocab_size: int = 256,
+        word_segmenter: Callable[[str], str] | None = None,
     ) -> None:
         if max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
@@ -259,6 +291,7 @@ class TextCollator:
             else pad_token_id
         )
         self.vocab_size = vocab_size
+        self.word_segmenter = word_segmenter
 
     def __call__(self, batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
         if not batch:
@@ -279,6 +312,7 @@ class TextCollator:
             max_length=self.max_length,
             pad_token_id=self.pad_token_id,
             vocab_size=self.vocab_size,
+            word_segmenter=self.word_segmenter,
         )
 
         output: dict[str, Any] = {
@@ -294,7 +328,7 @@ class TextCollator:
         return output
 
 
-class MLMCollator:
+class MLMCollator(_WorkerSeededCollator):
     """Dynamic-padding collator applying BERT-style 15% MLM masking with `-100` labels."""
 
     def __init__(
@@ -307,6 +341,7 @@ class MLMCollator:
         mlm_probability: float = 0.15,
         special_token_ids: Sequence[int] | None = None,
         seed: int | None = None,
+        word_segmenter: Callable[[str], str] | None = None,
     ) -> None:
         if max_length <= 0:
             raise ValueError(f"max_length must be positive, got {max_length}")
@@ -315,6 +350,7 @@ class MLMCollator:
 
         self.tokenizer = tokenizer
         self.max_length = max_length
+        self.word_segmenter = word_segmenter
         self.pad_token_id = (
             getattr(tokenizer, "pad_token_id", pad_token_id)
             if tokenizer is not None and getattr(tokenizer, "pad_token_id", None) is not None
@@ -339,11 +375,7 @@ class MLMCollator:
             inferred_specials.update(int(tid) for tid in special_token_ids)
         self.special_token_ids = frozenset(inferred_specials)
 
-        self._generator = torch.Generator()
-        if seed is not None:
-            self._generator.manual_seed(seed)
-        else:
-            self._generator = None
+        self._init_worker_seed(seed)
 
     def __call__(self, batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
         if not batch:
@@ -364,6 +396,7 @@ class MLMCollator:
             max_length=self.max_length,
             pad_token_id=self.pad_token_id,
             vocab_size=self.vocab_size,
+            word_segmenter=self.word_segmenter,
         )
 
         labels = torch.full_like(input_ids, fill_value=-100)
@@ -379,13 +412,14 @@ class MLMCollator:
             dtype=torch.float32,
         )
         prob_matrix.masked_fill_(~eligible, 0.0)
-        masked_positions = torch.bernoulli(prob_matrix, generator=self._generator).bool()
+        generator = self._get_worker_generator()
+        masked_positions = torch.bernoulli(prob_matrix, generator=generator).bool()
 
         labels[masked_positions] = input_ids[masked_positions]
 
         # Standard MLM 80/10/10 corruption: 80% [MASK], 10% random token, 10% original.
         if masked_positions.any():
-            rand_draw = torch.rand(input_ids.shape, generator=self._generator)
+            rand_draw = torch.rand(input_ids.shape, generator=generator)
             replace_mask = masked_positions & (rand_draw < 0.8)
             masked_input_ids[replace_mask] = self.mask_token_id
 
@@ -396,7 +430,7 @@ class MLMCollator:
                     low=low,
                     high=max(low + 1, self.vocab_size),
                     size=input_ids.shape,
-                    generator=self._generator,
+                    generator=generator,
                     dtype=torch.long,
                 )
                 masked_input_ids[random_mask] = random_tokens[random_mask]
@@ -407,3 +441,162 @@ class MLMCollator:
             "attention_mask": attention_mask,
             "labels": labels,
         }
+
+
+class TSDAECollator(_WorkerSeededCollator):
+    """Dynamic-padding collator creating clean and token-deleted noisy pairs for TSDAE."""
+
+    def __init__(
+        self,
+        tokenizer: Any = None,
+        max_length: int = 256,
+        delete_prob: float = 0.6,
+        pad_token_id: int = 0,
+        word_segmenter: Callable[[str], str] | None = None,
+        vocab_size: int = 256,
+        special_token_ids: Sequence[int] | None = None,
+        seed: int | None = None,
+    ) -> None:
+        if max_length <= 0:
+            raise ValueError(f"max_length must be positive, got {max_length}")
+        if not 0.0 <= delete_prob <= 1.0:
+            raise ValueError(f"delete_prob must be in [0, 1], got {delete_prob}")
+
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.delete_prob = float(delete_prob)
+        self.word_segmenter = word_segmenter
+        self.pad_token_id = (
+            getattr(tokenizer, "pad_token_id", pad_token_id)
+            if tokenizer is not None and getattr(tokenizer, "pad_token_id", None) is not None
+            else pad_token_id
+        )
+        self.vocab_size = (
+            len(tokenizer)
+            if tokenizer is not None and hasattr(tokenizer, "__len__")
+            else vocab_size
+        )
+
+        inferred_specials: set[int] = {self.pad_token_id}
+        if tokenizer is not None:
+            if hasattr(tokenizer, "all_special_ids"):
+                inferred_specials.update(int(tid) for tid in tokenizer.all_special_ids)
+            for attr in (
+                "cls_token_id",
+                "sep_token_id",
+                "bos_token_id",
+                "eos_token_id",
+                "mask_token_id",
+                "unk_token_id",
+            ):
+                val = getattr(tokenizer, attr, None)
+                if val is not None:
+                    inferred_specials.add(int(val))
+        if special_token_ids is not None:
+            inferred_specials.update(int(tid) for tid in special_token_ids)
+        self.special_token_ids = frozenset(inferred_specials)
+
+        self._init_worker_seed(seed)
+
+    def __call__(self, batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        """Tokenize clean inputs and randomly delete content tokens for noisy views.
+
+        Returns:
+            Dictionary containing:
+            - ``input_ids``: ``[B, T_clean]`` (int64)
+            - ``attention_mask``: ``[B, T_clean]`` (int64)
+            - ``noisy_input_ids``: ``[B, T_noisy]`` (int64)
+            - ``noisy_attention_mask``: ``[B, T_noisy]`` (int64)
+            - ``sample_ids``: list of sample IDs
+            - ``labels``: ``[B, T_clean]`` (int64, ``-100`` at padding)
+        """
+        if not batch:
+            raise ValueError("Cannot collate an empty TSDAE batch.")
+
+        texts = [
+            str(item.get("text", "") or "") if isinstance(item, dict) else str(item or "")
+            for item in batch
+        ]
+        sample_ids = [
+            str(item.get("sample_id", idx)) if isinstance(item, dict) else str(idx)
+            for idx, item in enumerate(batch)
+        ]
+
+        input_ids, attention_mask = _tokenize_batch(
+            texts,
+            tokenizer=self.tokenizer,
+            max_length=self.max_length,
+            pad_token_id=self.pad_token_id,
+            vocab_size=self.vocab_size,
+            word_segmenter=self.word_segmenter,
+        )
+
+        batch_size = input_ids.shape[0]
+        keep_prob = 1.0 - self.delete_prob
+        generator = self._get_worker_generator()
+        noisy_seqs: list[list[int]] = []
+
+        for row_idx in range(batch_size):
+            active_mask = attention_mask[row_idx].bool()
+            active_tokens = input_ids[row_idx][active_mask].tolist()
+            content_positions = [
+                pos for pos, tid in enumerate(active_tokens) if tid not in self.special_token_ids
+            ]
+
+            if not content_positions:
+                noisy_seqs.append(active_tokens)
+                continue
+
+            probs = torch.rand(len(content_positions), generator=generator).tolist()
+            kept_positions = {
+                pos for pos, prob in zip(content_positions, probs) if prob < keep_prob
+            }
+            # Guarantee at least one content token survives if the input has any content tokens.
+            if not kept_positions:
+                fallback_idx = int(
+                    torch.randint(
+                        0, len(content_positions), (1,), generator=generator
+                    ).item()
+                )
+                kept_positions.add(content_positions[fallback_idx])
+
+            content_set = set(content_positions)
+            noisy_seqs.append(
+                [
+                    tid
+                    for pos, tid in enumerate(active_tokens)
+                    if pos not in content_set or pos in kept_positions
+                ]
+            )
+
+        max_noisy_len = max(1, max(len(seq) for seq in noisy_seqs))
+        noisy_input_ids = torch.full(
+            (batch_size, max_noisy_len), self.pad_token_id, dtype=torch.long
+        )
+        noisy_attention_mask = torch.zeros((batch_size, max_noisy_len), dtype=torch.long)
+
+        for row_idx, seq in enumerate(noisy_seqs):
+            if seq:
+                seq_len = len(seq)
+                noisy_input_ids[row_idx, :seq_len] = torch.tensor(seq, dtype=torch.long)
+                noisy_attention_mask[row_idx, :seq_len] = 1
+
+        labels = torch.where(
+            attention_mask.bool(),
+            input_ids,
+            torch.full_like(input_ids, -100),
+        )
+        output: dict[str, Any] = {
+            "sample_ids": sample_ids,
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "noisy_input_ids": noisy_input_ids,
+            "noisy_attention_mask": noisy_attention_mask,
+            "labels": labels,
+        }
+        if isinstance(batch[0], dict):
+            targets, is_labeled = _collate_targets_and_flags(batch)
+            if targets is not None:
+                output["targets"] = targets
+                output["is_labeled"] = is_labeled
+        return output

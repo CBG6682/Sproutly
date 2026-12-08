@@ -4,6 +4,7 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.utils.data import DataLoader
@@ -123,6 +124,23 @@ class TestAdaptGuard(unittest.TestCase):
         nan_a[0, 0] = float("nan")
         res_nan = guard.evaluate(small_b, nan_a)
         self.assertFalse(res_nan.passed)
+
+    def test_one_shot_loso_returns_none_and_respects_max_samples(self) -> None:
+        before, labels = _make_clustered_embeddings(num_classes=3, per_class=8, dim=12, seed=7)
+        # Exactly 1 seed per class -> no class has >= 2 seeds -> loso_accuracy must be None.
+        one_shot_indices = [0, 8, 16]
+        one_shot_labels = [labels[i] for i in one_shot_indices]
+        guard = AdaptGuard(max_silhouette_samples=12, knn_k=5, seed=42)
+        with patch("Sproutly.Engine.adapt_guard._compute_knn_stability", return_value=1.0) as mock_knn:
+            metrics = guard.evaluate(
+                before,
+                before.clone(),
+                seed_indices=one_shot_indices,
+                seed_labels=one_shot_labels,
+            )
+            self.assertEqual(mock_knn.call_args.kwargs["max_samples"], 12)
+        self.assertIsNone(metrics.loso_accuracy)
+        self.assertTrue(metrics.passed)
 
 
 class TestLoRAAdaptTrainer(unittest.TestCase):
@@ -290,6 +308,92 @@ class TestLoRAAdaptTrainer(unittest.TestCase):
             self.assertEqual(res["epochs_completed"], 2)
             self.assertTrue(torch.isfinite(torch.tensor(res["final_loss"])))
 
+    def test_trainable_only_checkpoint_size_and_fp16_overflow_skips_scheduler(self) -> None:
+        cfg = AdaptConfig()
+        cfg.training.epochs = 1
+        cfg.training.grad_accum_steps = 1
+        cfg.training.lr = 1e-3
+
+        trainer = LoRAAdaptTrainer()
+        wrapper, loader = self._build_vision_setup(num_samples=4, batch_size=2)
+        # Freeze backbone parameters so checkpoint saves only trainable head/adapter weights.
+        for param in wrapper.backbone.parameters():
+            param.requires_grad = False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = trainer.train(wrapper, loader, cfg, device="cpu", checkpoint_dir=tmpdir)
+            self.assertEqual(res["steps_completed"], 2)
+            payload = torch.load(Path(tmpdir) / "last_checkpoint.pt", map_location="cpu", weights_only=False)
+            self.assertTrue(payload.get("trainable_only"))
+            self.assertTrue(all(not k.startswith("backbone.") for k in payload["model"]))
+
+        # Simulate CUDA FP16 GradScaler overflow on step 1 (scale drops) -> scheduler.step() skipped,
+        # and normal step on step 2 (scale unchanged) -> optimizer & scheduler step applied.
+        wrapper2, loader2 = self._build_vision_setup(num_samples=4, batch_size=2)
+        fake_scaler = MagicMock()
+        fake_scaler.scale.side_effect = lambda loss: loss
+        fake_scaler.get_scale.side_effect = [65536.0, 32768.0, 32768.0, 32768.0]
+        step_calls = {"count": 0}
+
+        def _fake_scaler_step(opt: torch.optim.Optimizer) -> None:
+            step_calls["count"] += 1
+            if step_calls["count"] > 1:
+                opt.step()
+
+        fake_scaler.step.side_effect = _fake_scaler_step
+
+        with (
+            patch("Sproutly.Engine.adapt_trainer.resolve_amp_dtype", return_value=torch.float16),
+            patch("torch.amp.GradScaler", return_value=fake_scaler),
+            patch.object(torch.Tensor, "to", new=lambda self, *a, **kw: self),
+            patch.object(torch.nn.Module, "to", new=lambda self, *a, **kw: self),
+        ):
+            res_ovf = trainer.train(wrapper2, loader2, cfg, device="cuda", amp_dtype="fp16")
+        # First step overflowed (skipped), second step succeeded -> steps_completed == 1.
+        self.assertEqual(res_ovf["steps_completed"], 1)
+        self.assertEqual(len(res_ovf["lrs"]), 2)
+
+    def test_load_checkpoint_keeps_adamw_step_on_cpu_for_cuda_resume(self) -> None:
+        cfg = AdaptConfig()
+        cfg.training.epochs = 1
+        cfg.training.grad_accum_steps = 1
+        cfg.training.lr = 1e-3
+
+        trainer = LoRAAdaptTrainer()
+        wrapper, loader = self._build_vision_setup(num_samples=4, batch_size=2)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trainer.train(wrapper, loader, cfg, device="cpu", checkpoint_dir=tmpdir)
+            ckpt_path = Path(tmpdir) / "last_checkpoint.pt"
+
+            fresh_wrapper, _ = self._build_vision_setup(num_samples=4, batch_size=2)
+            opt = torch.optim.AdamW(
+                [p for p in fresh_wrapper.parameters() if p.requires_grad],
+                lr=1e-3,
+            )
+
+            real_torch_load = torch.load
+            seen_map_locations: list[object] = []
+
+            def _spy_load(*args: object, **kwargs: object) -> object:
+                seen_map_locations.append(kwargs.get("map_location"))
+                return real_torch_load(*args, **kwargs)
+
+            with patch("Sproutly.Engine.adapt_trainer.torch.load", side_effect=_spy_load):
+                LoRAAdaptTrainer.load_checkpoint(
+                    ckpt_path,
+                    fresh_wrapper,
+                    optimizer=opt,
+                    device="cuda",
+                    restore_rng=False,
+                )
+
+            self.assertEqual(seen_map_locations, ["cpu"])
+            self.assertGreater(len(opt.state), 0)
+            for state in opt.state.values():
+                if "step" in state and isinstance(state["step"], torch.Tensor):
+                    self.assertEqual(state["step"].device.type, "cpu")
+
 
 class TestEvaluator(unittest.TestCase):
     def test_evaluate_predictions_single_label(self) -> None:
@@ -346,6 +450,27 @@ class TestEvaluator(unittest.TestCase):
 
         empty_res = evaluate_predictions({}, {}, LabelMode.SINGLE_LABEL)
         self.assertEqual(empty_res["accuracy"], 0.0)
+
+    def test_evaluator_hallucinated_class_and_empty_gt_unknown_multilabel(self) -> None:
+        # Hallucinated class 'zebra' must penalize macro_f1 and micro_f1.
+        gt = {"s0": ["cat"], "s1": ["cat"]}
+        assigns = {
+            "s0": LabelAssignment("s0", ["cat"], "auto", 1, 0.9, "auto"),
+            "s1": LabelAssignment("s1", ["zebra"], "auto", 1, 0.8, "auto"),
+        }
+        metrics = evaluate_predictions(assigns, gt, LabelMode.SINGLE_LABEL)
+        self.assertAlmostEqual(metrics["micro_f1"], 0.5, places=5)
+        self.assertAlmostEqual(metrics["macro_f1"], 1.0 / 3.0, places=5)
+
+        # In MULTI_LABEL, an unknown sample with empty GT must NOT count as correct_total.
+        gt_ml = {"m0": ["a"], "m1": []}
+        assigns_ml = {
+            "m0": LabelAssignment("m0", ["a"], "auto", 1, 0.9, "auto"),
+            "m1": LabelAssignment("m1", [], "unknown", 1, 0.0, "unknown"),
+        }
+        metrics_ml = evaluate_predictions(assigns_ml, gt_ml, LabelMode.MULTI_LABEL)
+        self.assertAlmostEqual(metrics_ml["accuracy"], 0.5, places=5)
+        self.assertAlmostEqual(metrics_ml["unknown_count"], 1.0, places=5)
 
     def test_compute_cost_curve_auc(self) -> None:
         self.assertAlmostEqual(compute_cost_curve_auc([0, 10, 20], [0.0, 0.5, 1.0]), 0.5)

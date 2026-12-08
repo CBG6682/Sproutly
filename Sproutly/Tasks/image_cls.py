@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import copy
+import inspect
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 import torch
 from torch.utils.data import DataLoader
 
-from Sproutly.Core.cache import EmbeddingCache
-from Sproutly.Core.hardware import resolve_amp_dtype
+from Sproutly.Core.cache import (
+    EmbeddingCache,
+    compute_adapter_fingerprint,
+    compute_dataset_hash,
+)
+from Sproutly.Core.hardware import HardwareProfile, resolve_amp_dtype
 from Sproutly.Core.registry import REGISTRY, register_component
 from Sproutly.Core.schemas import (
     AdaptConfig,
@@ -26,9 +30,25 @@ from Sproutly.Data.datasets import ImageClassificationDataset
 from Sproutly.Engine.adapt_trainer import LoRAAdaptTrainer
 from Sproutly.Engine.oracle import BaseAuditor
 from Sproutly.Models.lora_adapter import LoRAManager, VisionAdaptWrapper
-from Sproutly.Models.vision_backbone import BaseVisionBackbone
+from Sproutly.Models.vision_backbone import BaseVisionBackbone, TimmVisionBackbone
 from Sproutly.Modules.bloom_ops import l2_normalize_fp32
 from Sproutly.Tasks.base import TaskPlugin
+
+
+def _is_timm_backbone(model: Any) -> bool:
+    """Check whether model or its unwrapped PEFT base is a TimmVisionBackbone."""
+    if isinstance(model, TimmVisionBackbone):
+        return True
+    if hasattr(model, "get_base_model"):
+        try:
+            if isinstance(model.get_base_model(), TimmVisionBackbone):
+                return True
+        except Exception:
+            pass
+    base = getattr(model, "base_model", None)
+    return isinstance(base, TimmVisionBackbone) or isinstance(
+        getattr(base, "model", None), TimmVisionBackbone
+    )
 
 
 def _build_vision_backbone(
@@ -62,14 +82,15 @@ class ImageClassificationTask(TaskPlugin):
         backbone_name: str = "TinySyntheticViT",
         image_size: tuple[int, int] | int = (32, 32),
         batch_size: int = 16,
-        device: str = "cpu",
+        device: str | None = None,
         amp_dtype: str = "auto",
         pretrained: bool = True,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         allow_synthetic_fallback: bool = True,
         cache: EmbeddingCache | None = None,
+        hardware: HardwareProfile | None = None,
     ) -> None:
-        super().__init__(label_mode=label_mode)
+        super().__init__(label_mode=label_mode, hardware=hardware)
         self.backbone_name = backbone_name
         self.image_size = (
             (int(image_size), int(image_size))
@@ -77,7 +98,12 @@ class ImageClassificationTask(TaskPlugin):
             else (int(image_size[0]), int(image_size[1]))
         )
         self.batch_size = max(1, int(batch_size))
-        self.device = device
+        self._explicit_device = device
+        self.device = (
+            device
+            if device is not None
+            else (hardware.device if hardware is not None else "cpu")
+        )
         self.amp_dtype = amp_dtype
         self.pretrained = pretrained
         self.synthetic_images = synthetic_images
@@ -89,16 +115,19 @@ class ImageClassificationTask(TaskPlugin):
     def backbone(self) -> BaseVisionBackbone:
         """Lazily construct and return the vision backbone."""
         if self._backbone is None:
-            self._backbone = _build_vision_backbone(
-                backbone_name=self.backbone_name,
-                image_size=self.image_size,
-                pretrained=self.pretrained,
-            )
+            # Ensure parameters are never created as inference tensors inside inference_mode.
+            with torch.inference_mode(False):
+                self._backbone = _build_vision_backbone(
+                    backbone_name=self.backbone_name,
+                    image_size=self.image_size,
+                    pretrained=self.pretrained,
+                )
         return self._backbone
 
     @backbone.setter
     def backbone(self, model: BaseVisionBackbone) -> None:
         self._backbone = model
+        self._adapter_fingerprint = None
 
     def schema_info(self) -> dict[str, Any]:
         """Return task schema metadata for image classification."""
@@ -116,7 +145,6 @@ class ImageClassificationTask(TaskPlugin):
             "image_size": self.image_size,
         }
 
-    @torch.inference_mode()
     def featurize(
         self,
         samples: Sequence[SampleRecord],
@@ -126,20 +154,27 @@ class ImageClassificationTask(TaskPlugin):
         use_cache: bool = True,
         batch_size: int | None = None,
         device: str | None = None,
+        hardware: HardwareProfile | None = None,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         allow_synthetic_fallback: bool | None = None,
     ) -> tuple[torch.Tensor, list[str]]:
         """Extract FP32 L2-normalized image embeddings [N, D] and sample IDs."""
-        if use_cache and cache_key is not None and self.cache is not None and self.cache.has(cache_key):
-            cached_emb, meta = self.cache.load(cache_key, as_torch=True)
-            cached_ids = list(meta.get("sample_ids", [s.id for s in samples]))
-            return l2_normalize_fp32(cached_emb), cached_ids
+        cached = self._try_load_cached_embeddings(
+            self.cache,
+            cache_key,
+            samples,
+            self.backbone_name,
+            use_cache=use_cache,
+            backbone_override=backbone,
+        )
+        if cached is not None:
+            return cached
 
         model = backbone if backbone is not None else self.backbone
         if len(samples) == 0:
             return torch.empty((0, model.embed_dim), dtype=torch.float32), []
 
-        target_device = device or self.device
+        target_device = self._resolve_target_device(device=device, hardware=hardware)
         resolved_amp = resolve_amp_dtype(self.amp_dtype, target_device)
         model = model.to(target_device)
         model.eval()
@@ -154,109 +189,142 @@ class ImageClassificationTask(TaskPlugin):
                 if allow_synthetic_fallback is None
                 else allow_synthetic_fallback
             ),
+            imagenet_norm=_is_timm_backbone(model),
         )
         collator = VisionCollator(image_size=self.image_size)
+        dl_kwargs = self._resolve_dataloader_kwargs(hardware, device=target_device)
         loader = DataLoader(
             dataset,
             batch_size=batch_size or self.batch_size,
             shuffle=False,
             collate_fn=collator,
+            **dl_kwargs,
         )
 
         emb_chunks: list[torch.Tensor] = []
         sample_ids: list[str] = []
         use_autocast = resolved_amp is not None and str(target_device).startswith("cuda")
 
-        for batch in loader:
-            pixel_values = batch["pixel_values"].to(target_device)
-            if use_autocast:
-                with torch.amp.autocast(device_type="cuda", dtype=resolved_amp):
+        with torch.inference_mode():
+            for batch in loader:
+                pixel_values = batch["pixel_values"].to(target_device)
+                if use_autocast:
+                    with torch.amp.autocast(device_type="cuda", dtype=resolved_amp):
+                        feats = model(pixel_values)
+                else:
                     feats = model(pixel_values)
-            else:
-                feats = model(pixel_values)
-            emb_chunks.append(l2_normalize_fp32(feats.detach().cpu()))
-            sample_ids.extend(list(batch["sample_ids"]))
+                emb_chunks.append(l2_normalize_fp32(feats.detach().cpu()))
+                sample_ids.extend(list(batch["sample_ids"]))
 
         embeddings = torch.cat(emb_chunks, dim=0)
-        if self.cache is not None and cache_key is not None:
-            self.cache.save(
-                cache_key,
-                embeddings,
-                sample_ids=sample_ids,
-                metadata={"task": self.name, "backbone": self.backbone_name},
-            )
+        self._save_cached_embeddings(
+            self.cache,
+            cache_key,
+            embeddings,
+            samples,
+            sample_ids,
+            self.backbone_name,
+            backbone_override=backbone,
+        )
         return embeddings, sample_ids
 
     def adapt(
         self,
         samples: Sequence[SampleRecord],
-        adapt_cfg: AdaptConfig | None = None,
+        adapt_cfg: AdaptConfig | Mapping[str, Sequence[str]] | Sequence[Any] | None = None,
+        seed_labels: Mapping[str, Sequence[str]] | Sequence[Any] | AdaptConfig | None = None,
+        hardware: HardwareProfile | None = None,
+        checkpoint_dir: Path | str | None = None,
         *,
         seed_indices: Sequence[int] | None = None,
-        seed_labels: Sequence[Any] | None = None,
         use_lora: bool = True,
-        checkpoint_dir: Path | str | None = None,
         resume_from: Path | str | None = None,
         smoke_test: bool = False,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         allow_synthetic_fallback: bool | None = None,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Run self-supervised vision adaptation with AdaptGuard rollback protection."""
-        cfg = adapt_cfg or AdaptConfig()
+        cfg, active_hw, guard_indices, guard_labels = self._resolve_adapt_inputs(
+            samples=samples,
+            adapt_cfg=adapt_cfg,
+            seed_labels=seed_labels,
+            seed_indices=seed_indices,
+            hardware=hardware,
+        )
+        target_device = self._resolve_target_device(hardware=hardware)
+
+        if (
+            cfg.enabled
+            and len(samples) > 0
+            and self._backbone is not None
+            and self._is_peft_wrapped(self._backbone)
+        ):
+            # Unwrap previous PEFT adapter before re-adapting to avoid double-wrapping.
+            self._backbone = self._unwrap_peft_backbone(self._backbone)
+            self._adapter_fingerprint = None
+
         before_emb, sample_ids = self.featurize(
             samples,
             use_cache=False,
+            device=target_device,
+            hardware=active_hw,
             synthetic_images=synthetic_images,
             allow_synthetic_fallback=allow_synthetic_fallback,
         )
 
         if not cfg.enabled or len(samples) == 0:
-            return {
-                "adapted": False,
-                "rolled_back": False,
-                "reason": "Adaptation disabled or empty dataset.",
-                "before_embeddings": before_emb,
-                "after_embeddings": before_emb,
-                "sample_ids": sample_ids,
-                "guard": None,
-                "train_result": None,
-            }
+            return self._adapt_noop_result(
+                before_emb,
+                sample_ids,
+                "Adaptation disabled or empty dataset.",
+            )
 
-        base_snapshot = copy.deepcopy(self.backbone)
-        candidate_backbone = copy.deepcopy(self.backbone)
+        if not getattr(self.backbone, "supports_lora", True):
+            return self._adapt_noop_result(
+                before_emb,
+                sample_ids,
+                "Backbone does not support LoRA adaptation; using frozen embeddings.",
+            )
 
+        fp_id = compute_adapter_fingerprint(
+            compute_dataset_hash(samples),
+            self.backbone_name,
+            cfg,
+        ).fingerprint_id
+
+        cpu_state_snapshot: dict[str, torch.Tensor] | None = None
         if use_lora:
-            if not getattr(candidate_backbone, "supports_lora", True):
-                return {
-                    "adapted": False,
-                    "rolled_back": False,
-                    "reason": "Backbone does not support LoRA adaptation; using frozen embeddings.",
-                    "before_embeddings": before_emb,
-                    "after_embeddings": before_emb,
-                    "sample_ids": sample_ids,
-                    "guard": None,
-                    "train_result": None,
-                }
-            candidate_backbone = LoRAManager.apply_lora(
-                candidate_backbone,
+            candidate_backbone: Any = LoRAManager.apply_lora(
+                self.backbone,
                 rank=cfg.lora.rank,
                 alpha=cfg.lora.alpha,
                 dropout=cfg.lora.dropout,
                 target_modules=cfg.lora.target_modules,
             )
+        else:
+            # Snapshot only CPU state_dict to avoid 3x model memory overhead.
+            cpu_state_snapshot = {
+                k: v.detach().cpu().clone() for k, v in self.backbone.state_dict().items()
+            }
+            candidate_backbone = self.backbone
 
-        patch_size = getattr(self.backbone, "patch_size", cfg.vision.patch_size)
-        wrapper = VisionAdaptWrapper(
-            backbone=candidate_backbone,
-            objective=cfg.vision.objective,
-            mask_ratio_start=cfg.vision.mask_ratio_start,
-            mask_ratio_end=cfg.vision.mask_ratio_end,
-            decoder_dim=cfg.vision.mae_decoder_dim,
-            decoder_depth=cfg.vision.mae_decoder_depth,
-            decoder_heads=cfg.vision.mae_decoder_heads,
-        )
-        # Ensure SimMIM/MAE patch grid aligns with backbone patch size if needed
-        _ = patch_size
+        patch_size = int(getattr(self.backbone, "patch_size", cfg.vision.patch_size))
+        if getattr(candidate_backbone, "patch_size", None) is None:
+            candidate_backbone.patch_size = patch_size
+
+        wrapper_kwargs: dict[str, Any] = {
+            "backbone": candidate_backbone,
+            "objective": cfg.vision.objective,
+            "mask_ratio_start": cfg.vision.mask_ratio_start,
+            "mask_ratio_end": cfg.vision.mask_ratio_end,
+            "decoder_dim": cfg.vision.mae_decoder_dim,
+            "decoder_depth": cfg.vision.mae_decoder_depth,
+            "decoder_heads": cfg.vision.mae_decoder_heads,
+        }
+        if "patch_size" in inspect.signature(VisionAdaptWrapper.__init__).parameters:
+            wrapper_kwargs["patch_size"] = patch_size
+        wrapper = VisionAdaptWrapper(**wrapper_kwargs)
 
         dataset = ImageClassificationDataset(
             samples=samples,
@@ -268,44 +336,67 @@ class ImageClassificationTask(TaskPlugin):
                 if allow_synthetic_fallback is None
                 else allow_synthetic_fallback
             ),
+            imagenet_norm=_is_timm_backbone(self.backbone),
         )
         collator = VisionCollator(image_size=self.image_size)
+        dl_kwargs = self._resolve_dataloader_kwargs(
+            active_hw,
+            smoke_test=smoke_test,
+            device=target_device,
+        )
         dataloader = DataLoader(
             dataset,
             batch_size=max(1, min(cfg.training.batch_size, len(dataset))),
             shuffle=True,
             collate_fn=collator,
+            **dl_kwargs,
         )
 
         trainer = LoRAAdaptTrainer()
-        train_result = trainer.train(
-            wrapper=wrapper,
-            dataloader=dataloader,
-            adapt_cfg=cfg,
-            device=self.device,
-            amp_dtype=cfg.training.amp_dtype,
-            checkpoint_dir=checkpoint_dir,
-            resume_from=resume_from,
-            smoke_test=smoke_test,
-        )
+        try:
+            train_result = trainer.train(
+                wrapper=wrapper,
+                dataloader=dataloader,
+                adapt_cfg=cfg,
+                device=target_device,
+                amp_dtype=cfg.training.amp_dtype,
+                checkpoint_dir=checkpoint_dir,
+                resume_from=resume_from,
+                smoke_test=smoke_test,
+            )
+            after_emb, _ = self.featurize(
+                samples,
+                backbone=candidate_backbone,
+                use_cache=False,
+                device=target_device,
+                hardware=active_hw,
+                synthetic_images=synthetic_images,
+                allow_synthetic_fallback=allow_synthetic_fallback,
+            )
+        except Exception:
+            self._backbone = self._rollback_backbone(
+                candidate_backbone,
+                cpu_state_snapshot,
+                target_device=target_device,
+            )
+            self._adapter_fingerprint = None
+            raise
 
-        after_emb, _ = self.featurize(
-            samples,
-            backbone=candidate_backbone,
-            use_cache=False,
-            synthetic_images=synthetic_images,
-            allow_synthetic_fallback=allow_synthetic_fallback,
-        )
         active_backbone, payload = self._finalize_adaptation(
             adapt_cfg=cfg,
             before_emb=before_emb,
             after_emb=after_emb,
             sample_ids=sample_ids,
-            base_snapshot=base_snapshot,
+            base_snapshot=None,
             candidate_backbone=candidate_backbone,
             train_result=train_result,
-            seed_indices=seed_indices,
-            seed_labels=seed_labels,
+            seed_indices=guard_indices,
+            seed_labels=guard_labels,
+            cpu_state_snapshot=cpu_state_snapshot,
+            target_device=target_device,
+            checkpoint_dir=checkpoint_dir,
+            fingerprint=fp_id,
+            use_lora=use_lora,
         )
         self._backbone = active_backbone
         return payload

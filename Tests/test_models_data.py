@@ -3,9 +3,14 @@ from __future__ import annotations
 import csv
 import importlib.util
 import json
+import pickle
+import sys
 import tempfile
+import types
 import unittest
+import warnings
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from PIL import Image
@@ -24,13 +29,18 @@ from Sproutly.Data import (
     import_image_folder,
     import_tabular,
 )
+from Sproutly.Data.collators import TSDAECollator
 from Sproutly.Models import (
+    HFTextBackbone,
     LoRAManager,
     TextAdaptWrapper,
+    TimmVisionBackbone,
     TinySyntheticTextEncoder,
     TinySyntheticViT,
     VisionAdaptWrapper,
 )
+from Sproutly.Models.lora_adapter import _infer_target_modules
+from Sproutly.Models.text_backbone import _resolve_word_segmenter, _underthesea_segmenter
 
 HAS_PEFT = importlib.util.find_spec("peft") is not None
 
@@ -165,6 +175,228 @@ class TestModelsAndAdaptWrappers(unittest.TestCase):
             lora_vit.eval()
             with torch.inference_mode():
                 self.assertTrue(torch.allclose(lora_vit(probe), reloaded(probe), atol=1e-5))
+
+    def test_deberta_target_modules_and_tied_mlm_head(self) -> None:
+        class MockDebertaBlock(torch.nn.Module):
+            def __init__(self, dim: int = 16) -> None:
+                super().__init__()
+                self.query_proj = torch.nn.Linear(dim, dim)
+                self.key_proj = torch.nn.Linear(dim, dim)
+                self.value_proj = torch.nn.Linear(dim, dim)
+                self.dense = torch.nn.Linear(dim, dim)
+
+        deberta_mock = MockDebertaBlock(dim=16)
+        inferred = _infer_target_modules(deberta_mock)
+        self.assertEqual(inferred, ["query_proj", "key_proj", "value_proj"])
+
+        enc = TinySyntheticTextEncoder(vocab_size=128, embed_dim=32)
+        mlm_wrap = TextAdaptWrapper(enc, objective="mlm", vocab_size=128)
+        self.assertIsNone(mlm_wrap.head.decoder)
+        self.assertIs(mlm_wrap.head.tied_weight, enc.token_emb.weight)
+
+    def test_timm_vision_backbone_dynamic_size_and_swin_guard(self) -> None:
+        class DummyPatchEmbed(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.patch_size = (16, 16)
+                self.proj = torch.nn.Conv2d(3, 64, kernel_size=16, stride=16)
+
+        class DummyTimmModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_features = 64
+                self.patch_embed = DummyPatchEmbed()
+                self.default_cfg = {"input_size": (3, 224, 224)}
+
+        create_calls: list[dict[str, object]] = []
+
+        def fake_create_model(name: str, **kwargs: object) -> DummyTimmModel:
+            create_calls.append({"name": name, **kwargs})
+            if "swin" in name and "dynamic_img_size" in kwargs:
+                raise TypeError("dynamic_img_size not supported")
+            return DummyTimmModel()
+
+        fake_timm = types.SimpleNamespace(create_model=fake_create_model)
+        with patch.dict(sys.modules, {"timm": fake_timm}):
+            vit_bb = TimmVisionBackbone("vit_base_patch16_224", pretrained=False)
+            swin_bb = TimmVisionBackbone("swin_tiny_patch4_window7_224", pretrained=False)
+
+        self.assertTrue(vit_bb.supports_lora)
+        self.assertEqual(vit_bb.in_chans, 3)
+        self.assertTrue(create_calls[0].get("dynamic_img_size"))
+
+        self.assertFalse(swin_bb.supports_lora)
+        self.assertEqual(swin_bb.in_chans, 3)
+
+    def test_hf_text_backbone_tokenizer_phobert_hook_and_weight_tying(self) -> None:
+        class DummyHFModel(torch.nn.Module):
+            def __init__(self, vocab_size: int = 100, hidden_size: int = 16) -> None:
+                super().__init__()
+                self.config = types.SimpleNamespace(
+                    hidden_size=hidden_size, vocab_size=vocab_size
+                )
+                self.word_emb = torch.nn.Embedding(vocab_size, hidden_size)
+
+            def get_input_embeddings(self) -> torch.nn.Embedding:
+                return self.word_emb
+
+            def forward(
+                self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+            ) -> types.SimpleNamespace:
+                hidden = self.word_emb(input_ids) * attention_mask.unsqueeze(-1).float()
+                return types.SimpleNamespace(last_hidden_state=hidden)
+
+        fake_transformers = types.SimpleNamespace(
+            AutoModel=types.SimpleNamespace(
+                from_pretrained=lambda *args, **kwargs: DummyHFModel()
+            ),
+            AutoTokenizer=types.SimpleNamespace(
+                from_pretrained=lambda *args, **kwargs: types.SimpleNamespace(
+                    pad_token_id=1, all_special_ids=[0, 1, 2]
+                )
+            ),
+        )
+        with patch.dict(
+            sys.modules,
+            {"transformers": fake_transformers, "pyvi": None, "underthesea": None},
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                phobert_bb = HFTextBackbone("vinai/phobert-base-v2", normalize=True)
+            self.assertTrue(any("PhoBERT" in str(w.message) for w in caught))
+            self.assertIsNotNone(phobert_bb.tokenizer)
+            self.assertTrue(callable(phobert_bb.word_segmenter))
+            self.assertEqual(phobert_bb.word_segmenter("xin   chào  bạn"), "xin chào bạn")
+            weight = phobert_bb.get_input_embedding_weight()
+            self.assertIsNotNone(weight)
+            self.assertEqual(tuple(weight.shape), (100, 16))
+
+            ids = torch.tensor([[3, 4, 5]], dtype=torch.long)
+            mask = torch.tensor([[1, 1, 1]], dtype=torch.long)
+            emb = phobert_bb(ids, mask)
+            self.assertAlmostEqual(float(emb.norm(dim=-1).item()), 1.0, places=4)
+
+            no_tok_bb = HFTextBackbone(
+                "sentence-transformers/all-MiniLM-L6-v2",
+                load_tokenizer=False,
+                word_segmenter=lambda s: s.upper(),
+            )
+            self.assertIsNone(no_tok_bb.tokenizer)
+            self.assertEqual(no_tok_bb.word_segmenter("abc"), "ABC")
+
+    def test_infer_target_modules_skips_conv2d_patch_embed_proj(self) -> None:
+        class MockPatchEmbed(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = torch.nn.Conv2d(3, 16, kernel_size=14, stride=14)
+
+        class MockAttn(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.qkv = torch.nn.Linear(16, 48)
+                self.proj = torch.nn.Linear(16, 16)
+
+        class MockBlock(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.attn = MockAttn()
+
+        class MockViT(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.patch_embed = MockPatchEmbed()
+                self.blocks = torch.nn.ModuleList([MockBlock(), MockBlock()])
+
+        vit = MockViT()
+        targets = _infer_target_modules(vit)
+        self.assertEqual(targets, ["qkv", "attn.proj"])
+
+        def matches_peft(name: str) -> bool:
+            return name in targets or any(name.endswith(f".{t}") for t in targets)
+
+        matched_modules = {
+            name: mod for name, mod in vit.named_modules() if name and matches_peft(name)
+        }
+        self.assertNotIn("patch_embed.proj", matched_modules)
+        self.assertIn("blocks.0.attn.qkv", matched_modules)
+        self.assertIn("blocks.0.attn.proj", matched_modules)
+        self.assertTrue(all(isinstance(m, torch.nn.Linear) for m in matched_modules.values()))
+
+    def test_timm_vision_backbone_nhwc_and_nchw_4d_features(self) -> None:
+        raw_nhwc = torch.arange(2 * 7 * 7 * 64, dtype=torch.float32).reshape(2, 7, 7, 64)
+        raw_nchw = raw_nhwc.permute(0, 3, 1, 2).contiguous()
+
+        class DummySwinModel(torch.nn.Module):
+            def __init__(self, set_output_fmt: bool) -> None:
+                super().__init__()
+                self.num_features = 64
+                if set_output_fmt:
+                    self.output_fmt = "NHWC"
+
+            def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+                return raw_nhwc[: x.shape[0]]
+
+        class DummyCNNModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.num_features = 64
+
+            def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+                return raw_nchw[: x.shape[0]]
+
+        def fake_create_model(name: str, **kwargs: object) -> torch.nn.Module:
+            if "swin_fmt" in name:
+                return DummySwinModel(set_output_fmt=True)
+            if "swin" in name:
+                return DummySwinModel(set_output_fmt=False)
+            return DummyCNNModel()
+
+        fake_timm = types.SimpleNamespace(create_model=fake_create_model)
+        x = torch.randn(2, 3, 224, 224)
+        with patch.dict(sys.modules, {"timm": fake_timm}):
+            swin_fmt = TimmVisionBackbone("swin_fmt_tiny", pretrained=False)
+            swin_infer = TimmVisionBackbone("swin_tiny", pretrained=False)
+            cnn_bb = TimmVisionBackbone("resnet18", pretrained=False)
+
+        for swin_bb in (swin_fmt, swin_infer):
+            pooled, patch_tokens = swin_bb.forward_features(x)
+            self.assertEqual(pooled.shape, (2, 64))
+            self.assertEqual(patch_tokens.shape, (2, 49, 64))
+            self.assertTrue(torch.allclose(pooled, raw_nhwc.mean(dim=(1, 2))))
+            self.assertTrue(torch.allclose(patch_tokens, raw_nhwc.reshape(2, 49, 64)))
+
+        cnn_pooled, cnn_tokens = cnn_bb.forward_features(x)
+        self.assertEqual(cnn_pooled.shape, (2, 64))
+        self.assertEqual(cnn_tokens.shape, (2, 49, 64))
+        self.assertTrue(torch.allclose(cnn_pooled, raw_nchw.mean(dim=(-2, -1))))
+
+    def test_vision_adapt_wrapper_non_divisible_patch_size_14(self) -> None:
+        for objective in ("simmim", "mae"):
+            with self.subTest(objective=objective):
+                vit = TinySyntheticViT(image_size=28, patch_size=14, embed_dim=32, depth=1, num_heads=4)
+                wrapper = VisionAdaptWrapper(vit, objective=objective, decoder_dim=24, decoder_heads=3)
+                wrapper.zero_grad()
+                pixels = torch.randn(2, 3, 32, 32)
+                out = wrapper(pixels, progress=0.5)
+                self.assertEqual(out["loss"].dtype, torch.float32)
+                self.assertEqual(out["embeddings"].shape, (2, 32))
+                self.assertEqual(out["patch_mask"].shape, (2, 3, 3))
+                self.assertTrue(torch.isfinite(out["loss"]).item())
+                out["loss"].backward()
+                _assert_finite_trainable_grads(self, wrapper)
+
+    def test_underthesea_segmenter_is_picklable(self) -> None:
+        fake_underthesea = types.SimpleNamespace(
+            word_tokenize=lambda txt, format="text": "_".join((txt or "").split())
+        )
+        with patch.dict(
+            sys.modules,
+            {"pyvi": None, "underthesea": fake_underthesea},
+        ):
+            seg = _resolve_word_segmenter("vinai/phobert-base-v2", None)
+            self.assertIs(seg, _underthesea_segmenter)
+            reloaded = pickle.loads(pickle.dumps(seg))
+            self.assertEqual(reloaded("hoc sinh di hoc"), "hoc_sinh_di_hoc")
 
 
 class TestDataImportersDatasetsCollatorsExporters(unittest.TestCase):
@@ -394,6 +626,124 @@ class TestDataImportersDatasetsCollatorsExporters(unittest.TestCase):
             self.assertTrue((folder_out / "unknown" / "txt_1.txt").is_file())
             self.assertTrue((folder_out / "unknown" / "txt_2.txt").is_file())
             self.assertTrue((folder_out / "manifest.jsonl").is_file())
+
+    def test_tsdae_collator_and_word_segmenter(self) -> None:
+        class MockHFTokenizer:
+            pad_token_id = 0
+            cls_token_id = 101
+            sep_token_id = 102
+            all_special_ids = [0, 101, 102]
+
+            def __len__(self) -> int:
+                return 1000
+
+            def __call__(
+                self,
+                texts: list[str],
+                padding: bool = True,
+                truncation: bool = True,
+                max_length: int = 256,
+                return_tensors: str = "pt",
+            ) -> dict[str, torch.Tensor]:
+                seqs = []
+                for txt in texts:
+                    toks = [101] + [10 + (abs(hash(w)) % 200) for w in txt.split()[: max_length - 2]] + [102]
+                    seqs.append(toks)
+                max_len = max(len(s) for s in seqs)
+                ids = torch.zeros((len(seqs), max_len), dtype=torch.long)
+                mask = torch.zeros((len(seqs), max_len), dtype=torch.long)
+                for i, s in enumerate(seqs):
+                    ids[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+                    mask[i, : len(s)] = 1
+                return {"input_ids": ids, "attention_mask": mask}
+
+        tok = MockHFTokenizer()
+        collator = TSDAECollator(
+            tokenizer=tok,
+            max_length=32,
+            delete_prob=0.99,
+            word_segmenter=lambda s: s.replace("-", "_"),
+            seed=42,
+        )
+        batch = collator(
+            [
+                {"sample_id": "s1", "text": "hoc-sinh di hoc o truong"},
+                {"sample_id": "s2", "text": "mot"},
+            ]
+        )
+        self.assertEqual(batch["input_ids"].dtype, torch.long)
+        self.assertEqual(batch["noisy_input_ids"].dtype, torch.long)
+        self.assertEqual(batch["noisy_attention_mask"].dtype, torch.long)
+        self.assertEqual(batch["labels"].dtype, torch.long)
+        # Special tokens (CLS=101, SEP=102) must be preserved in noisy view.
+        for row_idx in range(2):
+            active_noisy = batch["noisy_input_ids"][row_idx][
+                batch["noisy_attention_mask"][row_idx].bool()
+            ].tolist()
+            self.assertEqual(active_noisy[0], 101)
+            self.assertEqual(active_noisy[-1], 102)
+            # At least 1 content token must survive even with delete_prob=0.99.
+            content_noisy = [t for t in active_noisy if t not in {0, 101, 102}]
+            self.assertGreaterEqual(len(content_noisy), 1)
+        self.assertLessEqual(batch["noisy_input_ids"].shape[1], batch["input_ids"].shape[1])
+
+        # Verify TextCollator word_segmenter hook & TSDAE end-to-end loss/backward.
+        txt_collator = TextCollator(max_length=32, word_segmenter=lambda s: "x_" + s)
+        txt_out = txt_collator([{"sample_id": "t1", "text": "a"}])
+        self.assertEqual(txt_out["input_ids"].shape[1], 3)
+
+        byte_tsdae = TSDAECollator(max_length=32, delete_prob=0.6, vocab_size=256, seed=7)
+        byte_batch = byte_tsdae(
+            [
+                {"sample_id": "b1", "text": "sproutly text domain adaptation"},
+                {"sample_id": "b2", "text": ""},
+            ]
+        )
+        enc = TinySyntheticTextEncoder(vocab_size=256, embed_dim=32)
+        tsd_wrap = TextAdaptWrapper(enc, objective="tsdae", vocab_size=256)
+        tsd_out = tsd_wrap(
+            byte_batch["input_ids"],
+            byte_batch["attention_mask"],
+            noisy_input_ids=byte_batch["noisy_input_ids"],
+            noisy_attention_mask=byte_batch["noisy_attention_mask"],
+        )
+        self.assertTrue(torch.isfinite(tsd_out["loss"]).item())
+        tsd_out["loss"].backward()
+        _assert_finite_trainable_grads(self, tsd_wrap)
+
+    def test_image_dataset_corrupted_file_and_imagenet_norm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            good_path = root / "white.png"
+            bad_path = root / "corrupt.jpg"
+            Image.new("RGB", (16, 16), color=(255, 255, 255)).save(good_path)
+            bad_path.write_bytes(b"not-a-valid-jpeg-file")
+
+            samples = [
+                SampleRecord(id="good_1", uri_or_text=str(good_path), modality="image"),
+                SampleRecord(id="bad_1", uri_or_text=str(bad_path), modality="image"),
+            ]
+            ds_norm = ImageClassificationDataset(
+                samples,
+                image_size=16,
+                imagenet_norm=True,
+            )
+            good_tensor = ds_norm[0]["pixel_values"]
+            self.assertEqual(good_tensor.shape, (3, 16, 16))
+            expected_ch0 = (1.0 - 0.485) / 0.229
+            expected_ch1 = (1.0 - 0.456) / 0.224
+            expected_ch2 = (1.0 - 0.406) / 0.225
+            self.assertAlmostEqual(float(good_tensor[0, 0, 0].item()), expected_ch0, places=4)
+            self.assertAlmostEqual(float(good_tensor[1, 0, 0].item()), expected_ch1, places=4)
+            self.assertAlmostEqual(float(good_tensor[2, 0, 0].item()), expected_ch2, places=4)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                bad_tensor = ds_norm[1]["pixel_values"]
+            self.assertEqual(bad_tensor.shape, (3, 16, 16))
+            self.assertEqual(bad_tensor.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(bad_tensor).all().item())
+            self.assertTrue(any("bad_1" in str(w.message) for w in caught))
 
 
 if __name__ == "__main__":

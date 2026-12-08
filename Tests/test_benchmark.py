@@ -2,24 +2,54 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import math
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
+import numpy as np
+from PIL import Image
 import torch
 
-from Benchmark.ablation import run_ablation
-from Benchmark.baselines import SUPPORTED_BASELINES, BaselineRunner, sample_k_seeds
-from Benchmark.run_benchmark import measure_step_latency_and_vram, run_benchmark
-from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelMode
-from Sproutly.Models.text_backbone import TinySyntheticTextEncoder
+from Benchmark.ablation import _force_assign_unknowns, run_ablation
+from Benchmark.baselines import (
+    SUPPORTED_BASELINES,
+    BaselineRunner,
+    _clone_task_for_adapt,
+    _label_spreading_probs,
+    sample_k_seeds,
+)
+from Benchmark.run_benchmark import (
+    _infer_vision_image_size,
+    _load_benchmark_dataset,
+    _load_optional_yaml,
+    measure_step_latency_and_vram,
+    run_benchmark,
+)
+from Sproutly.Core.schemas import (
+    AdaptConfig,
+    BloomConfig,
+    LabelAssignment,
+    LabelMode,
+    SampleRecord,
+    TaskType,
+)
+from Sproutly.Engine.adapt_guard import GuardMetrics
+from Sproutly.Models.text_backbone import TfidfSvdTextBackbone, TinySyntheticTextEncoder
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
 from Sproutly.cli import build_synthetic_smoke_dataset
+
+HAS_PEFT = importlib.util.find_spec("peft") is not None
+HAS_SKLEARN = importlib.util.find_spec("sklearn") is not None
 
 
 class BenchmarkSuiteTests(unittest.TestCase):
@@ -92,26 +122,293 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 bloom_cfg=bloom_cfg,
                 adapt_cfg=adapt_cfg,
             )
-            results = runner.run_all(
+            with warnings.catch_warnings(record=True):
+                warnings.simplefilter("always")
+                results = runner.run_all(
+                    embeddings=emb,
+                    sample_ids=sample_ids,
+                    ground_truth=gt,
+                    seed_labels=seed_labels,
+                    baselines=SUPPORTED_BASELINES,
+                    task=task,
+                    samples=samples,
+                    synthetic_images=synth_imgs,
+                    seed=42,
+                    smoke_test=True,
+                )
+
+            self.assertEqual([r["method"] for r in results], list(SUPPORTED_BASELINES))
+            for res in results:
+                self.assertEqual(set(res["assignments"].keys()), set(sample_ids))
+                if res["method"] == "B4":
+                    self.assertEqual(res["human_cost"], 0)
+                    expected_na = task_name == "image_cls"
+                    self.assertEqual(bool(res["extra"].get("not_applicable")), expected_na)
+                else:
+                    self.assertGreaterEqual(res["human_cost"], len(seed_labels))
+                if res["method"] == "B1" and label_mode == LabelMode.MULTI_LABEL:
+                    # Verify B1 supports multi-label clusters without crashing and can assign multiple labels.
+                    all_b1_labels = [len(a.labels) for a in res["assignments"].values()]
+                    self.assertTrue(all(cnt >= 1 for cnt in all_b1_labels))
+                    self.assertTrue(any(cnt >= 2 for cnt in all_b1_labels))
+                if res["method"] == "B8" and not HAS_PEFT:
+                    self.assertFalse(res["extra"]["adapted"])
+                    self.assertFalse(res["extra"]["guard_passed"])
+                    self.assertTrue(res["extra"]["error"])
+                self.assertFalse(math.isnan(res["cost_curve_auc"]))
+                for k_name, v_val in res["metrics"].items():
+                    self.assertFalse(math.isnan(float(v_val)), msg=f"NaN metric {k_name} in {res['method']}")
+
+    def test_b4_zero_shot_vision_with_class_embeddings_and_encode_text(self) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+
+        runner = BaselineRunner(label_mode=LabelMode.SINGLE_LABEL)
+        # 1. Explicit class_embeddings enable zero-shot B4 for vision.
+        cls_emb = torch.randn(2, emb.shape[1])
+        res_ce = runner.run_baseline(
+            "B4",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            class_embeddings=cls_emb,
+            seed=42,
+        )
+        self.assertEqual(res_ce["human_cost"], 0)
+        self.assertFalse(res_ce["extra"]["not_applicable"])
+
+        # 2. Task with encode_text enables zero-shot B4 without explicit class_embeddings.
+        class ZeroShotVisionTask:
+            task_type = TaskType.IMAGE_CLS
+
+            def encode_text(self, texts: list[str]) -> torch.Tensor:
+                return torch.randn(len(texts), emb.shape[1])
+
+        res_et = runner.run_baseline(
+            "B4",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            task=ZeroShotVisionTask(),
+            seed=42,
+        )
+        self.assertEqual(res_et["human_cost"], 0)
+        self.assertFalse(res_et["extra"]["not_applicable"])
+
+    def test_b8_reads_guard_key_and_does_not_swallow_errors(self) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+        runner = BaselineRunner(
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=3),
+            adapt_cfg=AdaptConfig(),
+        )
+
+        class MockGuardTask:
+            def __init__(self, *, passed: bool, raise_err: Exception | None = None) -> None:
+                self.passed = passed
+                self.raise_err = raise_err
+
+            def adapt(self, **kwargs: Any) -> dict[str, Any]:
+                if self.raise_err is not None:
+                    raise self.raise_err
+                metrics = GuardMetrics(
+                    knn_stability=0.95 if self.passed else 0.2,
+                    silhouette_score=0.6 if self.passed else 0.1,
+                    effective_rank=16.0,
+                    loso_accuracy=0.9 if self.passed else 0.2,
+                    passed=self.passed,
+                    reasons=[] if self.passed else ["guard rejected"],
+                )
+                return {
+                    "adapted": self.passed,
+                    "rolled_back": not self.passed,
+                    "guard": metrics,
+                    "reason": "ok" if self.passed else "guard rejected",
+                }
+
+            def featurize(self, recs: Any, **kwargs: Any) -> tuple[torch.Tensor, list[str]]:
+                return emb.clone(), list(sample_ids)
+
+        # Case 1: AdaptGuard passes via key "guard".
+        res_pass = runner.run_baseline(
+            "B8",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            task=MockGuardTask(passed=True),
+            samples=samples,
+            synthetic_images=synth_imgs,
+            seed=42,
+            smoke_test=True,
+        )
+        self.assertTrue(res_pass["extra"]["adapted"])
+        self.assertTrue(res_pass["extra"]["guard_passed"])
+        self.assertIsNone(res_pass["extra"]["error"])
+
+        # Case 2: AdaptGuard fails via key "guard" -> guard_passed must be False.
+        res_fail = runner.run_baseline(
+            "B8",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            task=MockGuardTask(passed=False),
+            samples=samples,
+            synthetic_images=synth_imgs,
+            seed=42,
+            smoke_test=True,
+        )
+        self.assertFalse(res_fail["extra"]["adapted"])
+        self.assertFalse(res_fail["extra"]["guard_passed"])
+
+        # Case 3: RuntimeError/FloatingPointError fall back safely with warning & error record,
+        # while unexpected non-runtime exceptions (e.g. TypeError) still propagate.
+        with warnings.catch_warnings(record=True) as caught_rt:
+            warnings.simplefilter("always")
+            res_rt = runner.run_baseline(
+                "B8",
                 embeddings=emb,
                 sample_ids=sample_ids,
                 ground_truth=gt,
                 seed_labels=seed_labels,
-                baselines=SUPPORTED_BASELINES,
-                task=task,
+                task=MockGuardTask(passed=True, raise_err=RuntimeError("unexpected adapt failure")),
+                samples=samples,
+                synthetic_images=synth_imgs,
+                seed=42,
+                smoke_test=True,
+            )
+        self.assertFalse(res_rt["extra"]["adapted"])
+        self.assertFalse(res_rt["extra"]["guard_passed"])
+        self.assertEqual(res_rt["extra"]["error"], "RuntimeError: unexpected adapt failure")
+        self.assertTrue(any("RuntimeError" in str(w.message) for w in caught_rt))
+
+        with self.assertRaises(TypeError):
+            runner.run_baseline(
+                "B8",
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                task=MockGuardTask(passed=True, raise_err=TypeError("unexpected type failure")),
                 samples=samples,
                 synthetic_images=synth_imgs,
                 seed=42,
                 smoke_test=True,
             )
 
-            self.assertEqual([r["method"] for r in results], list(SUPPORTED_BASELINES))
-            for res in results:
-                self.assertEqual(set(res["assignments"].keys()), set(sample_ids))
-                self.assertGreaterEqual(res["human_cost"], len(seed_labels))
-                self.assertFalse(math.isnan(res["cost_curve_auc"]))
-                for k_name, v_val in res["metrics"].items():
-                    self.assertFalse(math.isnan(float(v_val)), msg=f"NaN metric {k_name} in {res['method']}")
+        # Case 4: Real TaskPlugin.adapt path when LoRAManager.apply_lora is available (mocked PEFT or real PEFT).
+        if HAS_PEFT:
+            adapt_cfg_real = AdaptConfig()
+            adapt_cfg_real.vision.patch_size = 8
+            adapt_cfg_real.training.epochs = 1
+            runner_real = BaselineRunner(
+                label_mode=LabelMode.SINGLE_LABEL,
+                bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=3),
+                adapt_cfg=adapt_cfg_real,
+            )
+            res_real = runner_real.run_baseline(
+                "B8",
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                task=task,
+                samples=samples,
+                synthetic_images=synth_imgs,
+                seed=42,
+                smoke_test=True,
+            )
+            self.assertIsNone(res_real["extra"]["error"])
+        else:
+            class FakePeftWrapper(torch.nn.Module):
+                def __init__(self, inner: torch.nn.Module) -> None:
+                    super().__init__()
+                    self.inner = inner
+                    self.embed_dim = getattr(inner, "embed_dim", 64)
+                    self.patch_size = getattr(inner, "patch_size", 8)
+                    self.supports_lora = True
+
+                def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+                    return self.inner(pixel_values)
+
+                def forward_features(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                    return self.inner.forward_features(pixel_values)
+
+                def unload(self) -> torch.nn.Module:
+                    return self.inner
+
+            adapt_cfg_ok = AdaptConfig()
+            adapt_cfg_ok.vision.patch_size = 8
+            adapt_cfg_ok.training.epochs = 1
+            adapt_cfg_ok.guard.min_knn_stability = 0.0
+            adapt_cfg_ok.guard.min_effective_rank_ratio = 0.0
+            adapt_cfg_ok.guard.max_silhouette_drop = 1.0
+            adapt_cfg_ok.guard.max_loso_drop = 1.0
+            runner_ok = BaselineRunner(
+                label_mode=LabelMode.SINGLE_LABEL,
+                bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=3),
+                adapt_cfg=adapt_cfg_ok,
+            )
+            with patch(
+                "Sproutly.Tasks.image_cls.LoRAManager.apply_lora",
+                side_effect=lambda m, **kw: FakePeftWrapper(m),
+            ):
+                res_peft = runner_ok.run_baseline(
+                    "B8",
+                    embeddings=emb,
+                    sample_ids=sample_ids,
+                    ground_truth=gt,
+                    seed_labels=seed_labels,
+                    task=task,
+                    samples=samples,
+                    synthetic_images=synth_imgs,
+                    seed=42,
+                    smoke_test=True,
+                )
+            self.assertTrue(res_peft["extra"]["adapted"])
+            self.assertTrue(res_peft["extra"]["guard_passed"])
+            self.assertIsNone(res_peft["extra"]["error"])
+            self.assertNotIsInstance(task.backbone, FakePeftWrapper)
 
     def test_measure_step_latency_and_vram_cpu(self) -> None:
         vit = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
@@ -168,22 +465,24 @@ class BenchmarkSuiteTests(unittest.TestCase):
 
         adapt_cfg = AdaptConfig()
         adapt_cfg.vision.patch_size = 8
-        df = run_ablation(
-            embeddings=emb,
-            sample_ids=sample_ids,
-            ground_truth=gt,
-            seed_labels=seed_labels,
-            task_name="image_cls",
-            label_mode=LabelMode.SINGLE_LABEL,
-            bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=3),
-            adapt_cfg=adapt_cfg,
-            task=task,
-            samples=samples,
-            synthetic_images=synth_imgs,
-            seed=42,
-            k_seeds=2,
-            smoke_test=True,
-        )
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            df = run_ablation(
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                task_name="image_cls",
+                label_mode=LabelMode.SINGLE_LABEL,
+                bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=3),
+                adapt_cfg=adapt_cfg,
+                task=task,
+                samples=samples,
+                synthetic_images=synth_imgs,
+                seed=42,
+                k_seeds=2,
+                smoke_test=True,
+            )
 
         expected_factors = {
             "tau_sim",
@@ -202,20 +501,108 @@ class BenchmarkSuiteTests(unittest.TestCase):
         for col in ("accuracy", "macro_f1", "coverage", "human_cost", "cost_curve_auc"):
             self.assertIn(col, df.columns)
 
+    def test_ablation_isolates_task_backbone_and_reads_guard(self) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        base_backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        base_task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=base_backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = base_task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+
+        class IsolationTrackingTask:
+            def __init__(self, inner_backbone: torch.nn.Module) -> None:
+                self._backbone = inner_backbone
+
+            def adapt(self, **kwargs: Any) -> dict[str, Any]:
+                # Fail immediately if a previous variant's mutation leaked into this variant.
+                if getattr(self._backbone, "_mutated_by_ablation", False):
+                    raise AssertionError("task._backbone leaked mutation across ablation variants!")
+                self._backbone._mutated_by_ablation = True
+                cfg = kwargs["adapt_cfg"]
+                passed = int(cfg.lora.rank) != 16
+                return {
+                    "adapted": passed,
+                    "rolled_back": not passed,
+                    "guard": GuardMetrics(
+                        knn_stability=0.95 if passed else 0.1,
+                        silhouette_score=0.6 if passed else 0.1,
+                        effective_rank=16.0,
+                        loso_accuracy=0.9 if passed else 0.1,
+                        passed=passed,
+                        reasons=[] if passed else ["rank 16 guard fail"],
+                    ),
+                }
+
+            def featurize(self, recs: Any, **kwargs: Any) -> tuple[torch.Tensor, list[str]]:
+                return emb.clone(), list(sample_ids)
+
+        tracker = IsolationTrackingTask(base_backbone)
+        df = run_ablation(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=3),
+            adapt_cfg=AdaptConfig(),
+            ablation_grid={
+                "lora_enabled": [False, True],
+                "vision_objective": ["simmim", "mae"],
+                "lora_rank": [4, 16],
+            },
+            task=tracker,
+            samples=samples,
+            synthetic_images=synth_imgs,
+            seed=42,
+            k_seeds=2,
+            smoke_test=False,
+        )
+        self.assertFalse(getattr(tracker._backbone, "_mutated_by_ablation", False))
+        rank4_row = df[(df["factor"] == "lora_rank") & (df["value"] == "4")].iloc[0]
+        rank16_row = df[(df["factor"] == "lora_rank") & (df["value"] == "16")].iloc[0]
+        self.assertTrue(bool(rank4_row["adapted"]))
+        self.assertTrue(bool(rank4_row["guard_passed"]))
+        self.assertFalse(bool(rank16_row["adapted"]))
+        self.assertFalse(bool(rank16_row["guard_passed"]))
+
     def test_run_benchmark_smoke_and_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
             out_dir = tmp_path / "Results"
             assets_dir = tmp_path / "Assets"
 
-            res = run_benchmark(
-                task_name="image_cls",
-                label_mode=LabelMode.SINGLE_LABEL,
-                output_dir=out_dir,
-                assets_dir=assets_dir,
-                smoke_test=True,
-            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                res = run_benchmark(
+                    task_name="image_cls",
+                    label_mode=LabelMode.SINGLE_LABEL,
+                    output_dir=out_dir,
+                    assets_dir=assets_dir,
+                    smoke_test=True,
+                )
+            self.assertTrue(res["is_synthetic_smoke"])
+            self.assertEqual(res["mode"], "synthetic_smoke")
+            self.assertEqual(res["dataset"], "synthetic")
+            self.assertIn("cifar10", res["configured_datasets"]["vision"])
+            self.assertIn("ag_news", res["configured_datasets"]["text"])
+            self.assertTrue(any("SYNTHETIC SMOKE-TEST" in str(w.message) for w in caught))
             self.assertEqual(len(res["raw_df"]), len(SUPPORTED_BASELINES))
+            self.assertIn("dataset", res["raw_df"].columns)
             self.assertTrue((out_dir / "benchmark_raw.csv").exists())
             self.assertTrue((out_dir / "benchmark_summary.csv").exists())
             self.assertTrue((out_dir / "benchmark_summary.json").exists())
@@ -244,8 +631,387 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("SYNTHETIC SMOKE-TEST", proc.stderr)
+            cli_payload = json.loads(proc.stdout)
+            self.assertTrue(cli_payload["is_synthetic_smoke"])
+            self.assertEqual(cli_payload["mode"], "synthetic_smoke")
             self.assertTrue((cli_out / "benchmark_summary.csv").exists())
             self.assertTrue((cli_assets / "benchmark_comparison.png").exists())
+
+    def test_run_benchmark_real_dataset_spec_and_backbone_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            img_dir = tmp_path / "fake_cifar"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            samples: list[SampleRecord] = []
+            gt: dict[str, list[str]] = {}
+            rng = np.random.default_rng(42)
+            for idx in range(12):
+                cls_name = "airplane" if idx < 6 else "ship"
+                val = 220 if idx < 6 else 35
+                arr = np.clip(val + rng.integers(-15, 16, size=(32, 32, 3)), 0, 255).astype(np.uint8)
+                p = img_dir / f"img_{idx:02d}.png"
+                Image.fromarray(arr).save(p)
+                sid = f"cifar_{idx:02d}"
+                samples.append(SampleRecord(id=sid, uri_or_text=str(p), modality="image", split="test"))
+                gt[sid] = [cls_name]
+
+            with patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)) as mock_hf:
+                res = run_benchmark(
+                    task_name="image_cls",
+                    label_mode=LabelMode.SINGLE_LABEL,
+                    dataset="cifar10",
+                    backbone_name="TinySyntheticViT",
+                    k_seeds_list=[2],
+                    random_seeds=[42],
+                    baselines=["B0", "B1", "B7"],
+                    run_ablation_study=False,
+                    output_dir=tmp_path / "RealResults",
+                    assets_dir=tmp_path / "RealAssets",
+                    smoke_test=False,
+                    num_samples=12,
+                )
+
+            mock_hf.assert_called_once()
+            call_kwargs = mock_hf.call_args.kwargs
+            self.assertEqual(call_kwargs["image_col"], "img")
+            self.assertEqual(call_kwargs["label_col"], "label")
+            self.assertFalse(res["is_synthetic_smoke"])
+            self.assertEqual(res["mode"], "real_benchmark")
+            self.assertEqual(res["dataset"], "cifar10")
+            self.assertEqual(res["backbone"], "TinySyntheticViT")
+            self.assertEqual(list(res["raw_df"]["dataset"].unique()), ["cifar10"])
+            self.assertEqual(list(res["raw_df"]["backbone"].unique()), ["TinySyntheticViT"])
+
+    def test_load_benchmark_dataset_tabular_and_banking77_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            csv_path = tmp_path / "local_text.csv"
+            csv_path.write_text(
+                "sentence,target\n"
+                "hello world,pos\n"
+                "bad service,neg\n"
+                "great app,pos\n"
+                "broken flow,neg\n",
+                encoding="utf-8",
+            )
+            samples, gt, synth, ds_label = _load_benchmark_dataset(
+                str(csv_path),
+                task_name="text_cls",
+                label_mode=LabelMode.SINGLE_LABEL,
+                max_samples=None,
+                seed=42,
+            )
+            self.assertIsNone(synth)
+            self.assertEqual(ds_label, str(csv_path))
+            self.assertEqual(len(samples), 4)
+            self.assertEqual(gt["row_0"], ["pos"])
+            self.assertEqual(gt["row_1"], ["neg"])
+
+            fake_samples = [
+                SampleRecord(id=f"b_{i}", uri_or_text=f"txt {i}", modality="text", split="test")
+                for i in range(4)
+            ]
+            fake_gt = {f"b_{i}": ["card_arrival" if i < 2 else "lost_or_stolen_card"] for i in range(4)}
+
+            seen_calls: list[tuple[str, dict[str, Any]]] = []
+
+            def _fake_import_hf(hf_id: str, **kwargs: Any) -> tuple[list[SampleRecord], dict[str, list[str]]]:
+                seen_calls.append((hf_id, kwargs))
+                if hf_id == "PolyAI/banking77":
+                    raise RuntimeError("dataset script unsupported")
+                return fake_samples, fake_gt
+
+            with patch("Benchmark.run_benchmark.import_hf_dataset", side_effect=_fake_import_hf):
+                loaded_samples, loaded_gt, _, _ = _load_benchmark_dataset(
+                    "banking77",
+                    task_name="text_cls",
+                    label_mode=LabelMode.SINGLE_LABEL,
+                    max_samples=4,
+                    seed=77,
+                    cache_dir=tmp_path / "hf_cache" / "banking77",
+                )
+
+            self.assertEqual(len(loaded_samples), 4)
+            self.assertEqual(len(loaded_gt), 4)
+            self.assertEqual(len(seen_calls), 2)
+            self.assertEqual(seen_calls[0][0], "PolyAI/banking77")
+            self.assertEqual(seen_calls[0][1]["label_col"], "label")
+            self.assertEqual(seen_calls[1][0], "mteb/banking77")
+            self.assertEqual(seen_calls[1][1]["label_col"], "label_text")
+            self.assertEqual(seen_calls[1][1]["seed"], 77)
+            self.assertTrue(str(seen_calls[1][1]["cache_dir"]).endswith("mteb__banking77__test"))
+
+    def test_infer_vision_image_size_prefers_224_for_dynamic_dinov2(self) -> None:
+        class _FakePatchEmbed:
+            def __init__(self, patch_size: int, dynamic_img_size: bool) -> None:
+                self.patch_size = (patch_size, patch_size)
+                self.dynamic_img_size = dynamic_img_size
+
+        class _FakeTimmInner:
+            def __init__(self, patch_size: int, dynamic_img_size: bool, input_hw: int) -> None:
+                self.patch_embed = _FakePatchEmbed(patch_size, dynamic_img_size)
+                self.default_cfg = {"input_size": (3, input_hw, input_hw)}
+
+        class _FakeBackbone:
+            def __init__(self, patch_size: int, dynamic_img_size: bool, input_hw: int) -> None:
+                self.patch_size = patch_size
+                self.model = _FakeTimmInner(patch_size, dynamic_img_size, input_hw)
+
+        dino_dynamic = _FakeBackbone(patch_size=14, dynamic_img_size=True, input_hw=518)
+        self.assertEqual(_infer_vision_image_size(dino_dynamic, preferred_size=224), (224, 224))
+
+        fixed_vit = _FakeBackbone(patch_size=16, dynamic_img_size=False, input_hw=384)
+        self.assertEqual(_infer_vision_image_size(fixed_vit, preferred_size=224), (384, 384))
+
+    def test_ablation_anchor_seeds_false_uses_bloom_engine_and_multilabel_force_assign(self) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+
+        seen_anchor_flags: list[bool] = []
+        from Sproutly.Engine.bloom_loop import BloomEngine as RealBloomEngine
+
+        class _SpyBloomEngine(RealBloomEngine):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                seen_anchor_flags.append(bool(self.config.anchor_seeds))
+
+        with patch("Benchmark.ablation.BloomEngine", _SpyBloomEngine):
+            df = run_ablation(
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                task_name="image_cls",
+                label_mode=LabelMode.SINGLE_LABEL,
+                bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=2),
+                ablation_grid={"anchor_seeds": [True, False]},
+                smoke_test=False,
+            )
+
+        self.assertEqual(seen_anchor_flags, [True, False])
+        self.assertEqual(len(df), 2)
+
+        # _force_assign_unknowns in MULTI_LABEL mode must not select all >= 0.0 classes.
+        classes = ["c0", "c1", "c2", "c3"]
+        forced_emb = torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.95, 0.20, 0.15, 0.10],
+            ],
+            dtype=torch.float32,
+        )
+        forced_ids = ["s0", "s1", "s2", "s3", "u0"]
+        forced_seeds = {"s0": ["c0"], "s1": ["c1"], "s2": ["c2"], "s3": ["c3"]}
+        init_assign = {
+            sid: LabelAssignment(
+                sample_id=sid,
+                labels=list(forced_seeds.get(sid, [])),
+                source="seed" if sid in forced_seeds else "unknown",
+                round_idx=0,
+                confidence=1.0 if sid in forced_seeds else 0.0,
+                status="seed" if sid in forced_seeds else "unknown",
+            )
+            for sid in forced_ids
+        }
+        forced_out = _force_assign_unknowns(
+            init_assign,
+            forced_emb,
+            forced_ids,
+            forced_seeds,
+            classes,
+            LabelMode.MULTI_LABEL,
+        )
+        self.assertEqual(forced_out["u0"].labels, ["c0"])
+
+    def test_b3_b4_multilabel_and_clone_detaches_tokenizer(self) -> None:
+        classes = ["c0", "c1", "c2", "c3"]
+        emb = torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.7071, 0.7071, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.7071, 0.7071, 0.05, 0.05],
+            ],
+            dtype=torch.float32,
+        )
+        sids = ["s0", "s1", "s2", "s3", "q0"]
+        seeds = {
+            "s0": ["c0", "c1"],
+            "s1": ["c0", "c1"],
+            "s2": ["c2"],
+            "s3": ["c3"],
+        }
+        gt = {**seeds, "q0": ["c0", "c1"]}
+
+        probs_ml = _label_spreading_probs(
+            emb, sids, seeds, classes, label_mode=LabelMode.MULTI_LABEL
+        )
+        # One-vs-rest probabilities for q0 should allow both c0 and c1 > 0.5 (row sum > 1.0).
+        self.assertGreater(float(probs_ml[4, 0].item()), 0.5)
+        self.assertGreater(float(probs_ml[4, 1].item()), 0.5)
+        self.assertLess(float(probs_ml[4, 2].item()), 0.5)
+
+        runner_ml = BaselineRunner(label_mode=LabelMode.MULTI_LABEL)
+        res_b3 = runner_ml.run_baseline(
+            "B3",
+            embeddings=emb,
+            sample_ids=sids,
+            ground_truth=gt,
+            seed_labels=seeds,
+            seed=42,
+        )
+        self.assertEqual(set(res_b3["assignments"]["q0"].labels), {"c0", "c1"})
+
+        # B4 multi-label: x0 has positive cosine on c1/c2/c3 too, must only pick c0.
+        cls_emb = torch.eye(4, dtype=torch.float32)
+        b4_emb = torch.tensor(
+            [
+                [0.95, 0.20, 0.15, 0.10],
+                [0.10, 0.90, 0.05, 0.05],
+                [0.05, 0.05, 0.90, 0.05],
+                [0.05, 0.05, 0.05, 0.90],
+            ],
+            dtype=torch.float32,
+        )
+        b4_gt = {"x0": ["c0"], "x1": ["c1"], "x2": ["c2"], "x3": ["c3"]}
+        res_b4 = runner_ml.run_baseline(
+            "B4",
+            embeddings=b4_emb,
+            sample_ids=["x0", "x1", "x2", "x3"],
+            ground_truth=b4_gt,
+            seed_labels={},
+            class_embeddings=cls_emb,
+            seed=42,
+        )
+        self.assertEqual(res_b4["assignments"]["x0"].labels, ["c0"])
+
+        # _clone_task_for_adapt detaches un-deepcopyable tokenizer & isolates _backbone.
+        class _UnpicklableTokenizer:
+            def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+                raise TypeError("cannot deepcopy Rust tokenizer")
+
+        tok = _UnpicklableTokenizer()
+        bb = TinySyntheticTextEncoder(vocab_size=64, embed_dim=32, max_length=16)
+        bb.tokenizer = tok  # type: ignore[attr-defined]
+        txt_task = TextClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=bb,
+            backbone_name="TinySyntheticTextEncoder",
+            max_length=16,
+            tokenizer=tok,  # type: ignore[arg-type]
+        )
+        cloned = _clone_task_for_adapt(txt_task)
+        self.assertIsNot(cloned, txt_task)
+        self.assertIsNot(cloned._backbone, txt_task._backbone)
+        self.assertIs(txt_task.tokenizer, tok)
+        self.assertIs(cloned.tokenizer, tok)
+        self.assertIs(txt_task._backbone.tokenizer, tok)
+        self.assertIs(cloned._backbone.tokenizer, tok)
+
+    def test_tfidf_timing_explicit_config_error_and_cost_curve_auc(self) -> None:
+        if HAS_SKLEARN:
+            tfidf_model: torch.nn.Module = TfidfSvdTextBackbone(max_features=100, n_components=8)
+        else:
+            class _StubTextListBackbone(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.embed_dim = 8
+                    self.supports_lora = False
+                    self._is_fitted = False
+
+                def fit(self, texts: list[str]) -> "_StubTextListBackbone":
+                    self._is_fitted = True
+                    return self
+
+                def forward(self, texts: list[str]) -> torch.Tensor:
+                    if not self._is_fitted:
+                        raise RuntimeError("must fit first")
+                    return torch.ones((len(texts), self.embed_dim), dtype=torch.float32)
+
+            tfidf_model = _StubTextListBackbone()
+
+        stats = measure_step_latency_and_vram(
+            tfidf_model,
+            ["apple banana orange", "car truck bus", "apple fruit", "highway truck"],
+            device="cpu",
+            amp_dtype="fp32",
+            warmup_steps=1,
+            num_iters=2,
+        )
+        self.assertGreater(stats["infer_latency_ms"], 0.0)
+        self.assertEqual(stats["peak_vram_mb"], 0.0)
+
+        with self.assertRaises(FileNotFoundError):
+            _load_optional_yaml("/tmp/nonexistent_sproutly_config_12345.yaml", required=True)
+
+        # Common cost domain: B1 (0 extra queries) must use final accuracy at seed cost, not 0.5*(seed+final).
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=12,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=6,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        seed_labels = sample_k_seeds(sample_ids, gt, k=2, seed=42)
+        runner = BaselineRunner(
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=2),
+        )
+        b1_solo = runner.run_baseline(
+            "B1",
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            seed=42,
+        )
+        self.assertAlmostEqual(b1_solo["cost_curve_auc"], float(b1_solo["metrics"]["accuracy"]), places=6)
+
+        all_res = runner.run_all(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            baselines=["B1", "B7"],
+            seed=42,
+        )
+        b7_res = next(r for r in all_res if r["method"] == "B7")
+        self.assertGreaterEqual(len(b7_res["extra"]["cost_curve_costs"]), len(b7_res["rounds"]) + 1)
 
 
 if __name__ == "__main__":

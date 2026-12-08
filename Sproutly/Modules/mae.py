@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class MAELightDecoder(nn.Module):
@@ -16,6 +19,7 @@ class MAELightDecoder(nn.Module):
         patch_size: int = 16,
         in_chans: int = 3,
         max_patches: int = 1024,
+        allow_dynamic_pos_embed: bool = True,
     ) -> None:
         super().__init__()
         if (
@@ -40,6 +44,7 @@ class MAELightDecoder(nn.Module):
         self.patch_size = patch_size
         self.in_chans = in_chans
         self.max_patches = max_patches
+        self.allow_dynamic_pos_embed = allow_dynamic_pos_embed
 
         self.enc_to_dec = nn.Linear(encoder_dim, decoder_dim)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, decoder_dim))
@@ -86,6 +91,54 @@ class MAELightDecoder(nn.Module):
         x = images.view(batch_size, chans, h_p, p, w_p, p)
         x = x.permute(0, 2, 4, 1, 3, 5).contiguous()
         return x.view(batch_size, h_p * w_p, chans * p * p)
+
+    def _get_pos_embed(
+        self,
+        h_p: int,
+        w_p: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return positional embeddings of shape [1, h_p * w_p, decoder_dim]."""
+        num_patches = h_p * w_p
+        if num_patches <= self.max_patches:
+            return self.pos_embed[:, :num_patches, :].to(dtype=dtype)
+
+        if not self.allow_dynamic_pos_embed:
+            raise ValueError(
+                f"Number of patches ({num_patches}) exceeds max_patches={self.max_patches}."
+            )
+
+        # Interpolate 2D positional grid in FP32 when N_p exceeds max_patches.
+        base_side = math.isqrt(self.max_patches)
+        if base_side >= 2:
+            pos_2d = (
+                self.pos_embed[:, : base_side * base_side, :]
+                .float()
+                .transpose(1, 2)
+                .reshape(1, self.decoder_dim, base_side, base_side)
+            )
+            interp = F.interpolate(pos_2d, size=(h_p, w_p), mode="bilinear", align_corners=False)
+            return interp.flatten(2).transpose(1, 2).to(dtype=dtype)
+
+        if self.max_patches >= 2:
+            pos_1d = self.pos_embed.float().transpose(1, 2)
+            interp = F.interpolate(pos_1d, size=num_patches, mode="linear", align_corners=False)
+            return interp.transpose(1, 2).to(dtype=dtype)
+
+        # Fallback for max_patches == 1: sinusoidal offset plus learnable base token.
+        half_dim = (self.decoder_dim + 1) // 2
+        positions = torch.arange(
+            num_patches, device=self.pos_embed.device, dtype=torch.float32
+        ).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(half_dim, device=self.pos_embed.device, dtype=torch.float32)
+            * (-math.log(10000.0) / max(1, half_dim))
+        )
+        angles = positions * div_term.unsqueeze(0)
+        sin_pe = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)[
+            :, : self.decoder_dim
+        ].unsqueeze(0)
+        return (self.pos_embed.float().expand(1, num_patches, -1) + sin_pe).to(dtype=dtype)
 
     def forward(
         self,
@@ -136,10 +189,7 @@ class MAELightDecoder(nn.Module):
             )
 
         num_patches = h_p * w_p
-        if num_patches > self.max_patches:
-            raise ValueError(
-                f"Number of patches ({num_patches}) exceeds max_patches={self.max_patches}."
-            )
+        pos_embed = self._get_pos_embed(h_p, w_p, dtype=patch_tokens.dtype)
 
         if patch_tokens.shape[1] == num_patches + 1:
             patch_tokens = patch_tokens[:, 1:, :]
@@ -159,9 +209,7 @@ class MAELightDecoder(nn.Module):
             batch_size, num_patches, -1
         )
         dec_tokens = torch.where(mask_flat, mask_tokens, dec_tokens)
-        dec_tokens = dec_tokens + self.pos_embed[:, :num_patches, :].to(
-            dtype=dec_tokens.dtype
-        )
+        dec_tokens = dec_tokens + pos_embed.to(dtype=dec_tokens.dtype)
 
         dec_tokens = self.blocks(dec_tokens)
         dec_tokens = self.norm(dec_tokens)

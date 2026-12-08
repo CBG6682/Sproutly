@@ -70,7 +70,16 @@ def evaluate_predictions(
     gt_clean: dict[str, list[str]] = {
         sid: _normalize_gt_labels(labels) for sid, labels in ground_truth.items()
     }
-    all_classes = sorted({lbl for labels in gt_clean.values() for lbl in labels})
+    pred_classes = {
+        lbl
+        for sid in gt_clean
+        for lbl in (
+            [x for x in assign_map[sid].labels if x and x != "unknown"]
+            if _is_covered(assign_map.get(sid)) and assign_map.get(sid) is not None
+            else []
+        )
+    }
+    all_classes = sorted({lbl for labels in gt_clean.values() for lbl in labels} | pred_classes)
 
     total = len(gt_clean)
     correct_total = 0
@@ -113,7 +122,7 @@ def evaluate_predictions(
         else:
             gt_set = set(gt_labels)
             pred_set = set(pred_labels)
-            is_match = (covered and pred_set == gt_set) or ((not gt_set) and (not pred_set))
+            is_match = covered and (pred_set == gt_set)
             if is_match:
                 correct_total += 1
 

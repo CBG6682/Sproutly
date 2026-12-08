@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 try:
@@ -13,6 +15,11 @@ try:
     import torch
 except ImportError:
     torch = None  # type: ignore[assignment]
+
+try:
+    import yaml
+except ImportError:
+    yaml = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     import torch as torch_typing
@@ -95,8 +102,31 @@ def _select_preset(
     return "tiny"
 
 
+def _load_default_presets_cfg() -> dict[str, Any] | None:
+    """Load Configs/presets.yaml from cwd or package root when available."""
+    if yaml is None:
+        return None
+    candidates = (
+        Path.cwd() / "Configs" / "presets.yaml",
+        Path(__file__).resolve().parents[2] / "Configs" / "presets.yaml",
+    )
+    for path in candidates:
+        if path.is_file():
+            try:
+                with path.open("r", encoding="utf-8") as handle:
+                    data = yaml.safe_load(handle)
+                if isinstance(data, dict):
+                    return data
+            except (OSError, yaml.YAMLError):
+                return None
+    return None
+
+
 def detect_hardware(presets_cfg: dict[str, Any] | None = None) -> HardwareProfile:
     """Inspect CPU/RAM/GPU resources and recommend a hardware preset."""
+    if presets_cfg is None:
+        presets_cfg = _load_default_presets_cfg()
+
     cpu_count = os.cpu_count() or 1
     ram_gb = _detect_ram_gb()
 
@@ -164,7 +194,14 @@ def resolve_amp_dtype(amp_dtype: str, device: str) -> "torch_typing.dtype | None
     if normalized in ("fp32", "float32", "none", ""):
         return None
     if normalized in ("bf16", "bfloat16"):
-        return torch.bfloat16
+        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        warnings.warn(
+            "CUDA BF16 is not supported on this device; falling back to fp16.",
+            UserWarning,
+            stacklevel=2,
+        )
+        return torch.float16
     if normalized in ("fp16", "float16"):
         return torch.float16
     if normalized == "auto":

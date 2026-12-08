@@ -58,8 +58,25 @@ class AdapterHub:
 
     def local_adapter_dir(self, fingerprint: AdapterFingerprint | str) -> Path:
         """Return the local cache directory path for a given fingerprint."""
-        fp_id = _fingerprint_id(fingerprint)
-        return self.adapters_dir / fp_id
+        fp_id = _fingerprint_id(fingerprint).strip()
+        if (
+            not fp_id
+            or fp_id in (".", "..")
+            or "/" in fp_id
+            or "\\" in fp_id
+            or ".." in fp_id
+            or "\x00" in fp_id
+        ):
+            raise ValueError(
+                f"Invalid adapter fingerprint '{fp_id}': path separators and traversal segments are not allowed."
+            )
+        base_dir = self.adapters_dir.resolve()
+        candidate = self.adapters_dir / fp_id
+        if candidate.resolve().parent != base_dir:
+            raise ValueError(
+                f"Invalid adapter fingerprint '{fp_id}': escapes local adapter cache directory."
+            )
+        return candidate
 
     def exists_locally(self, fingerprint: AdapterFingerprint | str) -> bool:
         """Return True when a valid cached adapter exists locally."""
@@ -83,7 +100,7 @@ class AdapterHub:
         if not check_remote or self.offline or not self.repo_id:
             return False
 
-        fp_id = _fingerprint_id(fingerprint)
+        fp_id = self.local_adapter_dir(fingerprint).name
         prefix = f"adapters/{fp_id}/"
         try:
             from huggingface_hub import HfApi  # type: ignore[import-untyped]
@@ -193,14 +210,15 @@ class AdapterHub:
         missing_ok: bool = False,
     ) -> Path | None:
         """Fetch adapter from local cache or HuggingFace Hub."""
-        fp_id = _fingerprint_id(fingerprint)
-        local_dir = self.local_adapter_dir(fp_id)
+        local_dir = self.local_adapter_dir(fingerprint)
+        fp_id = local_dir.name
 
         if not force_remote and self.exists_locally(fp_id):
             if target_dir is not None:
                 out_dir = Path(target_dir)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(local_dir, out_dir, dirs_exist_ok=True)
+                if out_dir.resolve() != local_dir.resolve():
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(local_dir, out_dir, dirs_exist_ok=True)
                 return out_dir
             return local_dir
 
@@ -211,6 +229,7 @@ class AdapterHub:
                 f"Adapter '{fp_id}' not found in local cache ({local_dir}) and remote lookup is disabled."
             )
 
+        tmp_dir = self.cache_dir / "hub_tmp" / fp_id
         try:
             from huggingface_hub import snapshot_download  # type: ignore[import-untyped]
 
@@ -221,7 +240,7 @@ class AdapterHub:
                     repo_id=self.repo_id,
                     token=self._token,
                     allow_patterns=[allow_pattern],
-                    local_dir=str(self.cache_dir / "hub_tmp" / fp_id),
+                    local_dir=str(tmp_dir),
                 )
             )
             remote_sub = downloaded_root / "adapters" / fp_id
@@ -234,8 +253,9 @@ class AdapterHub:
             shutil.copytree(remote_sub, local_dir, dirs_exist_ok=True)
             if target_dir is not None:
                 out_dir = Path(target_dir)
-                out_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(local_dir, out_dir, dirs_exist_ok=True)
+                if out_dir.resolve() != local_dir.resolve():
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(local_dir, out_dir, dirs_exist_ok=True)
                 return out_dir
             return local_dir
         except FileNotFoundError:
@@ -246,6 +266,11 @@ class AdapterHub:
                 LOGGER.warning(msg)
                 return None
             raise FileNotFoundError(msg) from exc
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            hub_tmp_root = self.cache_dir / "hub_tmp"
+            if hub_tmp_root.is_dir() and not any(hub_tmp_root.iterdir()):
+                hub_tmp_root.rmdir()
 
     def push(
         self,

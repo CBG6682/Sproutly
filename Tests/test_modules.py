@@ -150,6 +150,64 @@ class TestVisionModules(unittest.TestCase):
         self.assertEqual(pred_empty.dtype, torch.bfloat16)
         self.assertEqual(loss_empty.item(), 0.0)
 
+    def test_mae_light_decoder_dynamic_pos_embed_over_max_patches(self) -> None:
+        # Simulate DINOv2 518x518 with patch_size=14 -> 37x37 = 1369 patches > max_patches=1024.
+        decoder = MAELightDecoder(
+            encoder_dim=32,
+            decoder_dim=24,
+            depth=1,
+            num_heads=3,
+            patch_size=14,
+            in_chans=3,
+            max_patches=1024,
+            allow_dynamic_pos_embed=True,
+        )
+        images = torch.randn(1, 3, 518, 518)
+        tokens = torch.randn(1, 1370, 32, requires_grad=True)  # 1369 patches + CLS.
+        mask = torch.zeros(1, 37, 37, dtype=torch.bool)
+        mask[:, ::2, ::2] = True
+
+        loss, pred_patches = decoder(tokens, images, mask)
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertEqual(pred_patches.shape, (1, 1369, 3 * 14 * 14))
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+        _assert_finite_grads(self, decoder, [tokens])
+
+        # Fallback path when max_patches=1 and N_p=4.
+        tiny_decoder = MAELightDecoder(
+            encoder_dim=16,
+            decoder_dim=12,
+            depth=1,
+            num_heads=3,
+            patch_size=8,
+            in_chans=3,
+            max_patches=1,
+            allow_dynamic_pos_embed=True,
+        )
+        loss_tiny, pred_tiny = tiny_decoder(
+            torch.randn(1, 4, 16),
+            torch.randn(1, 3, 16, 16),
+            torch.ones(1, 2, 2, dtype=torch.bool),
+        )
+        self.assertEqual(pred_tiny.shape, (1, 4, 3 * 8 * 8))
+        loss_tiny.backward()
+        _assert_finite_grads(self, tiny_decoder)
+
+        # Strict mode rejects N_p > max_patches.
+        strict_decoder = MAELightDecoder(
+            encoder_dim=16,
+            decoder_dim=12,
+            depth=1,
+            num_heads=3,
+            patch_size=14,
+            in_chans=3,
+            max_patches=1024,
+            allow_dynamic_pos_embed=False,
+        )
+        with self.assertRaises(ValueError):
+            strict_decoder(tokens.detach(), images, mask)
+
 
 class TestNLPObjectives(unittest.TestCase):
     def setUp(self) -> None:
@@ -179,6 +237,45 @@ class TestNLPObjectives(unittest.TestCase):
         loss_ignored.backward()
         _assert_finite_grads(self, head_bf16, [hidden_1])
 
+    def test_mlm_head_with_tied_weight(self) -> None:
+        vocab_size, hidden_dim = 500, 32
+        frozen_emb = torch.nn.Parameter(torch.randn(vocab_size, hidden_dim), requires_grad=False)
+        head = MLMHead(hidden_dim=hidden_dim, vocab_size=vocab_size, tied_weight=frozen_emb)
+        self.assertIsNone(head.decoder)
+
+        trainable_params = sum(p.numel() for p in head.parameters() if p.requires_grad)
+        expected_trainable = (hidden_dim * hidden_dim + hidden_dim) + (2 * hidden_dim) + vocab_size
+        self.assertEqual(trainable_params, expected_trainable)
+
+        hidden = torch.randn(2, 5, hidden_dim, requires_grad=True)
+        labels = torch.tensor(
+            [[10, -100, 42, -100, 7], [-100, 99, -100, 0, -100]],
+            dtype=torch.long,
+        )
+        loss = head(hidden, labels)
+        self.assertEqual(loss.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(loss).item())
+        loss.backward()
+        _assert_finite_grads(self, head, [hidden])
+        self.assertIsNone(frozen_emb.grad)
+
+        # Trainable tied_weight in bfloat16 also receives finite gradients.
+        emb_bf16 = torch.nn.Parameter(
+            torch.randn(30, 16, dtype=torch.bfloat16), requires_grad=True
+        )
+        head_bf16 = MLMHead(hidden_dim=16, vocab_size=30, tied_weight=emb_bf16).to(
+            torch.bfloat16
+        )
+        h_bf16 = torch.randn(1, 3, 16, dtype=torch.bfloat16, requires_grad=True)
+        lbl_bf16 = torch.tensor([[1, -100, 5]], dtype=torch.long)
+        loss_bf16 = head_bf16(h_bf16, lbl_bf16)
+        self.assertEqual(loss_bf16.dtype, torch.float32)
+        loss_bf16.backward()
+        _assert_finite_grads(self, head_bf16, [h_bf16])
+
+        with self.assertRaises(ValueError):
+            MLMHead(hidden_dim=16, vocab_size=30, tied_weight=torch.randn(16, 30))
+
     def test_simcse_loss_behavior_and_batch_one(self) -> None:
         criterion = SimCSELoss(temperature=0.05)
 
@@ -204,6 +301,8 @@ class TestNLPObjectives(unittest.TestCase):
 
     def test_tsdae_loss_grads_and_edges(self) -> None:
         criterion = TSDAELoss(hidden_dim=17, vocab_size=40)
+        self.assertGreaterEqual(criterion.memory_tokens, 4)
+        self.assertEqual(criterion.ctx_proj.out_features, 17 * criterion.memory_tokens)
         pooled = torch.randn(2, 17, requires_grad=True)
         target_ids = torch.randint(0, 40, (2, 5))
         target_mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 0, 0, 0]], dtype=torch.long)
@@ -213,6 +312,8 @@ class TestNLPObjectives(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss).item())
         loss.backward()
         _assert_finite_grads(self, criterion, [pooled])
+        self.assertIsNotNone(criterion.memory_pos.grad)
+        self.assertGreater(float(criterion.memory_pos.grad.abs().sum().item()), 0.0)
 
         # B=1, T=1 and all-zero mask with bfloat16.
         criterion_bf16 = TSDAELoss(hidden_dim=16, vocab_size=30).to(torch.bfloat16)
@@ -304,6 +405,49 @@ class TestBloomOps(unittest.TestCase):
         self.assertGreater(rank_full, 10.0)
         self.assertEqual(rank_collapsed, 0.0)
         self.assertEqual(effective_rank_fp32(torch.empty(0, 8)), 0.0)
+
+    def test_compute_medoid_chunked_matches_exact(self) -> None:
+        torch.manual_seed(7)
+        cluster = torch.randn(23, 12, dtype=torch.float16)
+        emb_norm = l2_normalize_fp32(cluster)
+        sim = emb_norm @ emb_norm.transpose(0, 1)
+        exact_medoid = emb_norm[torch.argmax(sim.sum(dim=-1) - sim.diagonal())]
+
+        for chunk_size in (1, 3, 8, 64):
+            chunked_medoid = compute_medoid(cluster, chunk_size=chunk_size)
+            self.assertEqual(chunked_medoid.dtype, torch.float32)
+            self.assertTrue(torch.allclose(chunked_medoid, exact_medoid, atol=1e-6))
+
+        with self.assertRaises(ValueError):
+            compute_medoid(cluster, chunk_size=0)
+
+    def test_multi_label_selection_many_classes_exact(self) -> None:
+        torch.manual_seed(11)
+        scores = torch.randint(-2, 5, (8, 32)).float() / 4.0
+        acc, pred, conf = select_candidates_multi_label(
+            scores, tau_sim=0.5, tau_margin=0.25
+        )
+        eye_mask = ~torch.eye(32, dtype=torch.bool)
+        other = scores.unsqueeze(1).expand(8, 32, 32)[:, eye_mask].view(8, 32, 31)
+        exact_acc = (scores >= 0.5) & ((scores - other.median(dim=-1).values) >= 0.25)
+        self.assertTrue(torch.equal(acc, exact_acc))
+        self.assertTrue(torch.equal(pred, exact_acc))
+        self.assertTrue(torch.equal(conf, scores))
+
+    def test_effective_rank_subsampling_large_n(self) -> None:
+        torch.manual_seed(19)
+        large_isotropic = torch.randn(3000, 16)
+        rank_a = effective_rank_fp32(large_isotropic, max_samples=512)
+        rank_b = effective_rank_fp32(large_isotropic, max_samples=512)
+        rank_full = effective_rank_fp32(large_isotropic, max_samples=None)
+        self.assertEqual(rank_a, rank_b)
+        self.assertGreater(rank_a, 12.0)
+        self.assertLess(abs(rank_a - rank_full), 1.0)
+
+        collapsed = torch.ones(3000, 16)
+        self.assertEqual(effective_rank_fp32(collapsed, max_samples=512), 0.0)
+        with self.assertRaises(ValueError):
+            effective_rank_fp32(large_isotropic, max_samples=0)
 
 
 if __name__ == "__main__":

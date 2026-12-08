@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -18,9 +19,40 @@ _TARGET_MODULE_CANDIDATES: tuple[tuple[str, ...], ...] = (
     ("q_proj", "k_proj", "v_proj", "out_proj"),
     ("qkv", "proj"),
     ("query", "key", "value"),
+    ("query_proj", "key_proj", "value_proj"),
     ("q_lin", "k_lin", "v_lin", "out_lin"),
     ("out_proj", "linear1", "linear2"),
 )
+
+
+def _resolve_tied_embedding_weight(
+    backbone: nn.Module,
+    vocab_size: int,
+    embed_dim: int,
+) -> torch.Tensor | None:
+    """Extract input word embedding weight ``[V, D]`` from backbone or PEFT wrapper."""
+    candidates: list[Any] = [backbone]
+    base = getattr(backbone, "base_model", None)
+    if base is not None:
+        candidates.append(base)
+        inner = getattr(base, "model", None)
+        if inner is not None:
+            candidates.append(inner)
+    inner_direct = getattr(backbone, "model", None)
+    if inner_direct is not None:
+        candidates.append(inner_direct)
+
+    for cand in candidates:
+        get_emb = getattr(cand, "get_input_embedding_weight", None)
+        if callable(get_emb):
+            weight = get_emb()
+            if (
+                isinstance(weight, torch.Tensor)
+                and weight.ndim == 2
+                and tuple(weight.shape) == (vocab_size, embed_dim)
+            ):
+                return weight
+    return None
 
 
 def _check_lora_support(model: nn.Module) -> None:
@@ -36,13 +68,48 @@ def _check_lora_support(model: nn.Module) -> None:
         raise ValueError("Backbone does not support LoRA adaptation; use frozen embeddings.")
 
 
+def _disambiguate_target_modules(
+    targets: list[str],
+    linear_paths: list[str],
+    non_linear_paths: list[str],
+) -> list[str]:
+    """Expand target suffixes when a leaf name collides with a non-Linear module (e.g., Conv2d)."""
+    resolved: list[str] = []
+    seen: set[str] = set()
+
+    for leaf in targets:
+        collides = any(p == leaf or p.endswith(f".{leaf}") for p in non_linear_paths)
+        if not collides:
+            if leaf not in seen:
+                resolved.append(leaf)
+                seen.add(leaf)
+            continue
+
+        matching_linear = [p for p in linear_paths if p == leaf or p.endswith(f".{leaf}")]
+        for path in matching_linear:
+            parts = path.split(".")
+            chosen: str | None = None
+            for depth in range(2, len(parts) + 1):
+                candidate = ".".join(parts[-depth:])
+                if not any(p == candidate or p.endswith(f".{candidate}") for p in non_linear_paths):
+                    chosen = candidate
+                    break
+            if chosen is not None and chosen not in seen:
+                resolved.append(chosen)
+                seen.add(chosen)
+
+    return resolved
+
+
 def _infer_target_modules(model: nn.Module) -> list[str]:
-    """Infer suitable nn.Linear leaf module names for PEFT LoRA injection."""
-    linear_names = {
-        name.split(".")[-1]
-        for name, module in model.named_modules()
-        if isinstance(module, nn.Linear)
-    }
+    """Infer suitable nn.Linear module suffixes for PEFT LoRA injection."""
+    linear_paths = [
+        name for name, module in model.named_modules() if name and isinstance(module, nn.Linear)
+    ]
+    non_linear_paths = [
+        name for name, module in model.named_modules() if name and not isinstance(module, nn.Linear)
+    ]
+    linear_names = {path.split(".")[-1] for path in linear_paths}
     if not linear_names:
         raise ValueError("No nn.Linear modules found in model for LoRA adaptation.")
 
@@ -50,11 +117,15 @@ def _infer_target_modules(model: nn.Module) -> list[str]:
         matched = [name for name in group if name in linear_names]
         # Require the primary projection(s) of a group so out_proj alone does not mask FFN layers.
         if matched and (group[0] in linear_names or len(matched) >= 2):
-            return matched
+            resolved = _disambiguate_target_modules(matched, linear_paths, non_linear_paths)
+            if resolved:
+                return resolved
 
     excluded = {"head", "classifier", "lm_head", "cls"}
     fallback = sorted(name for name in linear_names if name not in excluded)
-    return fallback if fallback else sorted(linear_names)
+    candidates = fallback if fallback else sorted(linear_names)
+    resolved_fallback = _disambiguate_target_modules(candidates, linear_paths, non_linear_paths)
+    return resolved_fallback if resolved_fallback else candidates
 
 
 class LoRAManager:
@@ -194,12 +265,21 @@ class VisionAdaptWrapper(nn.Module):
             ``pred``, and ``patch_mask`` ``[B, H_p, W_p]``.
         """
         bsz, _, height, width = pixel_values.shape
+        # Pad spatial dimensions to multiples of patch_size before patch masking and head loss.
+        pad_h = (self.patch_size - height % self.patch_size) % self.patch_size
+        pad_w = (self.patch_size - width % self.patch_size) % self.patch_size
+        if pad_h > 0 or pad_w > 0:
+            aligned_pixels = F.pad(pixel_values, (0, pad_w, 0, pad_h))
+        else:
+            aligned_pixels = pixel_values
+
+        _, _, aligned_h, aligned_w = aligned_pixels.shape
         patch_mask = self.mask_generator(
             bsz,
-            height,
-            width,
+            aligned_h,
+            aligned_w,
             progress=progress,
-            device=pixel_values.device,
+            device=aligned_pixels.device,
         )
 
         px_mask = (
@@ -207,18 +287,10 @@ class VisionAdaptWrapper(nn.Module):
             .repeat_interleave(self.patch_size, dim=2)
             .repeat_interleave(self.patch_size, dim=3)
         )
-        if px_mask.shape[2] < height or px_mask.shape[3] < width:
-            px_mask = F.pad(
-                px_mask,
-                (0, width - px_mask.shape[3], 0, height - px_mask.shape[2]),
-                value=False,
-            )
-        else:
-            px_mask = px_mask[:, :, :height, :width]
 
-        masked_pixels = pixel_values * (~px_mask).to(dtype=pixel_values.dtype)
+        masked_pixels = aligned_pixels * (~px_mask).to(dtype=aligned_pixels.dtype)
         embeddings, patch_tokens = self.backbone.forward_features(masked_pixels)
-        loss, pred = self.head(patch_tokens, pixel_values, patch_mask)
+        loss, pred = self.head(patch_tokens, aligned_pixels, patch_mask)
         return {
             "loss": loss,
             "embeddings": embeddings,
@@ -250,7 +322,12 @@ class TextAdaptWrapper(nn.Module):
         embed_dim = int(backbone.embed_dim)
 
         if obj == "mlm":
-            self.head: nn.Module = MLMHead(hidden_dim=embed_dim, vocab_size=self.vocab_size)
+            tied_weight = _resolve_tied_embedding_weight(backbone, self.vocab_size, embed_dim)
+            self.head: nn.Module = MLMHead(
+                hidden_dim=embed_dim,
+                vocab_size=self.vocab_size,
+                tied_weight=tied_weight,
+            )
         elif obj == "simcse":
             self.head = SimCSELoss(temperature=temperature)
         else:

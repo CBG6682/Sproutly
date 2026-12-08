@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from Sproutly.Core.registry import register_component
 
@@ -46,11 +49,60 @@ def _build_safe_attention_mask(
     return safe_mask_bool, row_has_token
 
 
+def _whitespace_segmenter(text: str) -> str:
+    """Normalize whitespace safely when Vietnamese word segmenters are unavailable."""
+    return " ".join((text or "").split())
+
+
+def _underthesea_segmenter(text: str) -> str:
+    """Segment Vietnamese words using underthesea in a top-level picklable function."""
+    from underthesea import word_tokenize
+
+    return word_tokenize(text or "", format="text")
+
+
+def _resolve_word_segmenter(
+    model_name: str,
+    word_segmenter: Callable[[str], str] | None,
+) -> Callable[[str], str] | None:
+    """Resolve an explicit or model-appropriate word segmentation hook (e.g., PhoBERT)."""
+    if word_segmenter is not None:
+        return word_segmenter
+    if "phobert" not in model_name.lower():
+        return None
+
+    try:
+        from pyvi import ViTokenizer
+
+        return ViTokenizer.tokenize
+    except ImportError:
+        pass
+
+    try:
+        from underthesea import word_tokenize  # noqa: F401
+
+        return _underthesea_segmenter
+    except ImportError:
+        pass
+
+    warnings.warn(
+        f"PhoBERT model '{model_name}' expects Vietnamese word segmentation (pyvi or underthesea), "
+        "neither of which is installed. Falling back to whitespace normalization.",
+        UserWarning,
+        stacklevel=3,
+    )
+    return _whitespace_segmenter
+
+
 class BaseTextBackbone(nn.Module, ABC):
     """Abstract base class for token-based text encoders."""
 
     embed_dim: int
     supports_lora: bool
+
+    def get_input_embedding_weight(self) -> torch.Tensor | None:
+        """Return input embedding matrix ``[V, D]`` for weight tying, or None."""
+        return None
 
     @abstractmethod
     def forward(
@@ -87,13 +139,16 @@ class BaseTextBackbone(nn.Module, ABC):
 
 @register_component("text_backbone", "HFTextBackbone")
 class HFTextBackbone(BaseTextBackbone):
-    """HuggingFace Transformer wrapper with FP32 mean or CLS pooling."""
+    """HuggingFace Transformer wrapper with FP32 pooling, tokenizer, and word-segmenter hooks."""
 
     def __init__(
         self,
-        model_name: str,
+        model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
         pooling: str = "mean",
+        normalize: bool = True,
         max_length: int = 256,
+        load_tokenizer: bool = True,
+        word_segmenter: Callable[[str], str] | None = None,
         trust_remote_code: bool = False,
     ) -> None:
         super().__init__()
@@ -108,14 +163,39 @@ class HFTextBackbone(BaseTextBackbone):
 
         self.model_name = model_name
         self.pooling = pooling
+        self.normalize = bool(normalize)
         self.max_length = max_length
         self.model: Any = AutoModel.from_pretrained(
             model_name,
             trust_remote_code=trust_remote_code,
         )
+        self.tokenizer: Any = None
+        if load_tokenizer:
+            from transformers import AutoTokenizer
+
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                model_name,
+                trust_remote_code=trust_remote_code,
+            )
+        self.word_segmenter = _resolve_word_segmenter(model_name, word_segmenter)
         self.embed_dim = int(self.model.config.hidden_size)
         self.vocab_size = int(getattr(self.model.config, "vocab_size", 30522))
         self.supports_lora = True
+
+    def get_input_embedding_weight(self) -> torch.Tensor | None:
+        """Return input word embedding weight ``[V, D]`` for tied MLM heads if available."""
+        get_emb = getattr(self.model, "get_input_embeddings", None)
+        if callable(get_emb):
+            emb = get_emb()
+            weight = getattr(emb, "weight", None)
+            if isinstance(weight, torch.Tensor):
+                return weight
+        embeddings = getattr(self.model, "embeddings", None)
+        word_emb = getattr(embeddings, "word_embeddings", None)
+        weight = getattr(word_emb, "weight", None)
+        if isinstance(weight, torch.Tensor):
+            return weight
+        return None
 
     def forward_tokens(
         self,
@@ -136,9 +216,12 @@ class HFTextBackbone(BaseTextBackbone):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute pooled sentence embeddings ``[B, D]`` in FP32."""
+        """Compute pooled sentence embeddings ``[B, D]`` in FP32 (optionally L2-normalized)."""
         token_embs = self.forward_tokens(input_ids, attention_mask)
-        return _pool_text_tokens(token_embs, attention_mask, self.pooling)
+        pooled = _pool_text_tokens(token_embs, attention_mask, self.pooling)
+        if self.normalize:
+            pooled = F.normalize(pooled.float(), p=2, dim=-1).to(pooled.dtype)
+        return pooled
 
 
 @register_component("text_backbone", "TfidfSvdTextBackbone")
@@ -247,6 +330,10 @@ class TinySyntheticTextEncoder(BaseTextBackbone):
         )
         self.norm = nn.LayerNorm(embed_dim)
         self._init_weights()
+
+    def get_input_embedding_weight(self) -> torch.Tensor | None:
+        """Return token embedding weight ``[V, D]`` for tied MLM heads."""
+        return self.token_emb.weight
 
     def _init_weights(self) -> None:
         nn.init.normal_(self.token_emb.weight, mean=0.0, std=0.02)

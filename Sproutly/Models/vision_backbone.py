@@ -39,6 +39,7 @@ class BaseVisionBackbone(nn.Module, ABC):
 
     embed_dim: int
     patch_size: int
+    in_chans: int
     supports_lora: bool
 
     @abstractmethod
@@ -76,6 +77,7 @@ class TimmVisionBackbone(BaseVisionBackbone):
         model_name: str,
         pretrained: bool = True,
         pool_mode: str = "token",
+        in_chans: int = 3,
     ) -> None:
         super().__init__()
         if pool_mode not in {"token", "avg", "head"}:
@@ -91,7 +93,21 @@ class TimmVisionBackbone(BaseVisionBackbone):
 
         self.model_name = model_name
         self.pool_mode = pool_mode
-        self.model: Any = timm.create_model(model_name, pretrained=pretrained, num_classes=0)
+        create_kwargs: dict[str, Any] = {
+            "pretrained": pretrained,
+            "num_classes": 0,
+        }
+        if in_chans != 3:
+            create_kwargs["in_chans"] = int(in_chans)
+
+        try:
+            self.model: Any = timm.create_model(
+                model_name,
+                dynamic_img_size=True,
+                **create_kwargs,
+            )
+        except TypeError:
+            self.model = timm.create_model(model_name, **create_kwargs)
 
         embed_dim = getattr(self.model, "num_features", None) or getattr(
             self.model, "embed_dim", None
@@ -107,12 +123,28 @@ class TimmVisionBackbone(BaseVisionBackbone):
             patch_size = int(raw_ps[0] if isinstance(raw_ps, (tuple, list)) else raw_ps)
         self.patch_size = patch_size
 
+        inferred_chans = getattr(self.model, "in_chans", None)
+        if inferred_chans is None and patch_embed is not None:
+            proj = getattr(patch_embed, "proj", None)
+            inferred_chans = getattr(proj, "in_channels", None)
+        if inferred_chans is None:
+            cfg = getattr(self.model, "default_cfg", None) or getattr(
+                self.model, "pretrained_cfg", None
+            )
+            if isinstance(cfg, dict):
+                input_size = cfg.get("input_size")
+                if isinstance(input_size, (tuple, list)) and len(input_size) == 3:
+                    inferred_chans = input_size[0]
+        self.in_chans = int(inferred_chans if inferred_chans is not None else in_chans)
+
         lower_name = model_name.lower()
         is_cnn = any(prefix in lower_name for prefix in _CNN_MODEL_PREFIXES)
+        # Swin produces 4D NHWC feature maps incompatible with 3D patch-token SimMIM/MAE heads.
+        is_swin = "swin" in lower_name
         has_vit_blocks = patch_embed is not None or any(
-            k in lower_name for k in ("vit", "dino", "clip", "siglip", "eva", "deit", "beit", "swin")
+            k in lower_name for k in ("vit", "dino", "clip", "siglip", "eva", "deit", "beit")
         )
-        self.supports_lora = bool(has_vit_blocks and not is_cnn)
+        self.supports_lora = bool(has_vit_blocks and not is_cnn and not is_swin)
 
     def forward_features(
         self,
@@ -129,12 +161,23 @@ class TimmVisionBackbone(BaseVisionBackbone):
         feats = self.model.forward_features(pixel_values)
 
         if feats.ndim == 4:
-            # CNN spatial feature map [B, D, H_f, W_f] -> pooled [B, D], tokens [B, H_f * W_f, D].
+            output_fmt = str(getattr(self.model, "output_fmt", "")).upper()
+            is_nhwc = output_fmt == "NHWC" or (
+                output_fmt != "NCHW"
+                and feats.shape[-1] == self.embed_dim
+                and feats.shape[1] != self.embed_dim
+            )
             if hasattr(self.model, "forward_head"):
                 pooled = self.model.forward_head(feats, pre_logits=True)
+            elif is_nhwc:
+                pooled = feats.float().mean(dim=(1, 2)).to(feats.dtype)
             else:
                 pooled = feats.float().mean(dim=(-2, -1)).to(feats.dtype)
-            patch_tokens = feats.flatten(2).transpose(1, 2)
+
+            if is_nhwc:
+                patch_tokens = feats.flatten(1, 2)
+            else:
+                patch_tokens = feats.flatten(2).transpose(1, 2)
             return pooled, patch_tokens
 
         if feats.ndim == 2:

@@ -12,13 +12,19 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from Sproutly.cli import run_train_pipeline
+from Sproutly.cli import DEFAULT_DB_NAME, run_train_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser for training and Bloom expansion."""
     parser = argparse.ArgumentParser(description="Run Sproutly LoRA adaptation and Bloom loop.")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML or JSON config file.")
+    parser.add_argument(
+        "--adapt-config",
+        type=str,
+        default=None,
+        help="Optional separate YAML/JSON config file for LoRA domain adaptation.",
+    )
     parser.add_argument(
         "--task",
         type=str,
@@ -35,6 +41,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--data", type=str, default=None, help="Dataset path (ImageFolder, CSV, or JSONL).")
     parser.add_argument("--seeds", type=str, default=None, help="Optional seed labels JSON/CSV/JSONL file.")
+    parser.add_argument(
+        "--seeds-per-class",
+        type=int,
+        default=None,
+        help="Sample up to K seeds per class from file labels when --seeds is omitted.",
+    )
     parser.add_argument("--backbone", type=str, default=None, help="Backbone model name.")
     parser.add_argument(
         "--adapt",
@@ -52,6 +64,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-lora", action="store_true", help="Adapt full/head without LoRA adapters.")
     parser.add_argument("--no-bloom", action="store_true", help="Skip Bloom expansion after adaptation.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory for session, checkpoints, and exports.")
+    parser.add_argument(
+        "--db-name",
+        type=str,
+        default=DEFAULT_DB_NAME,
+        help="SQLite session database filename inside --output-dir.",
+    )
     parser.add_argument("--assets-dir", type=str, default="Assets", help="Directory for visualization plots.")
     parser.add_argument(
         "--export-format",
@@ -81,14 +99,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         task_name=args.task,
         label_mode=args.label_mode,
         config_path=args.config,
+        adapt_config_path=args.adapt_config,
         data_path=args.data,
         seeds_path=args.seeds,
+        seeds_per_class=args.seeds_per_class,
         backbone_name=args.backbone,
         adapt=run_adapt,
         use_lora=not args.no_lora,
         run_bloom=not args.no_bloom,
         output_dir=out_dir,
         assets_dir=args.assets_dir,
+        db_name=args.db_name,
         export_format=args.export_format,
         smoke_test=args.smoke_test,
         visualize=args.visualize,

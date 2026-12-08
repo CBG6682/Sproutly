@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 import math
 from typing import Any, Sequence
@@ -44,32 +45,44 @@ def _kmeans_labels_fp32(
     n_clusters: int,
     seed: int,
     max_iter: int = 20,
+    n_init: int = 5,
 ) -> torch.Tensor:
-    """Cluster normalized [M, D] FP32 embeddings deterministically with K-Means."""
+    """Cluster normalized [M, D] FP32 embeddings deterministically with multi-init K-Means."""
     n_samples = embeddings.shape[0]
     if n_samples == 0 or n_clusters <= 1:
         return torch.zeros(n_samples, dtype=torch.long)
 
     k = min(n_clusters, n_samples)
-    generator = torch.Generator(device="cpu")
-    generator.manual_seed(seed)
-    init_idx = torch.randperm(n_samples, generator=generator)[:k]
-    centroids = embeddings[init_idx].clone()
+    best_labels = torch.zeros(n_samples, dtype=torch.long)
+    best_inertia = float("inf")
 
-    labels = torch.zeros(n_samples, dtype=torch.long)
-    for _ in range(max_iter):
-        dists = torch.cdist(embeddings, centroids, p=2)
-        new_labels = dists.argmin(dim=1)
-        if torch.equal(new_labels, labels):
-            break
-        labels = new_labels
+    for restart in range(max(1, n_init)):
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(seed + restart)
+        init_idx = torch.randperm(n_samples, generator=generator)[:k]
+        centroids = embeddings[init_idx].clone()
 
-        for cid in range(k):
-            mask = labels == cid
-            if mask.any():
-                centroids[cid] = l2_normalize_fp32(embeddings[mask].mean(dim=0, keepdim=True)).squeeze(0)
+        labels = torch.zeros(n_samples, dtype=torch.long)
+        for _ in range(max_iter):
+            dists = torch.cdist(embeddings, centroids, p=2)
+            new_labels = dists.argmin(dim=1)
+            if torch.equal(new_labels, labels):
+                break
+            labels = new_labels
 
-    return labels
+            for cid in range(k):
+                mask = labels == cid
+                if mask.any():
+                    centroids[cid] = l2_normalize_fp32(
+                        embeddings[mask].mean(dim=0, keepdim=True)
+                    ).squeeze(0)
+
+        inertia = float(((embeddings - centroids[labels]) ** 2).sum().item())
+        if inertia < best_inertia:
+            best_inertia = inertia
+            best_labels = labels.clone()
+
+    return best_labels
 
 
 def _silhouette_score_fp32(embeddings: torch.Tensor, labels: torch.Tensor) -> float:
@@ -165,7 +178,9 @@ def _compute_loso_accuracy(seed_emb: torch.Tensor, seed_labels: Sequence[Any]) -
         return None
 
     keys = [_normalize_label_key(lbl) for lbl in seed_labels]
-    if len(set(keys)) < 2:
+    counts = Counter(keys)
+    # Require at least 2 classes and at least 1 class with >= 2 seeds so LOSO is well-defined.
+    if len(counts) < 2 or max(counts.values()) < 2:
         return None
 
     sim = seed_emb @ seed_emb.T
@@ -282,7 +297,7 @@ class AdaptGuard:
             before_norm,
             after_norm,
             knn_k=self.knn_k,
-            max_samples=max(self.max_silhouette_samples, 2048),
+            max_samples=self.max_silhouette_samples,
             seed=self.seed,
         )
         if n_samples > 1 and knn_stability < self.min_knn_stability:

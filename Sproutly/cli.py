@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import csv
 import importlib.util
 import inspect
 import json
+import math
+import random
+import re
 import sqlite3
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -31,6 +36,7 @@ from Sproutly.Data.importers import import_image_folder, import_tabular, parse_l
 from Sproutly.Engine.bloom_loop import PrototypeBank
 from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictions
 from Sproutly.Engine.oracle import InteractiveCallbackAuditor, OracleAuditor
+from Sproutly.Models.lora_adapter import LoRAManager
 from Sproutly.Modules.bloom_ops import (
     select_candidates_multi_label,
     select_candidates_single_label,
@@ -84,16 +90,17 @@ class _FallbackTyper:
                 flag = f"--{param_name.replace('_', '-')}"
                 default = None if param.default is inspect.Parameter.empty else param.default
                 ann = param.annotation
-                if ann is bool or isinstance(default, bool):
+                ann_str = str(ann) if ann is not inspect.Parameter.empty else ""
+                if ann is bool or isinstance(default, bool) or ann_str == "bool":
                     sub.add_argument(
                         flag,
                         dest=param_name,
                         action="store_true" if not default else "store_false",
                         default=bool(default),
                     )
-                elif ann is int or isinstance(default, int):
+                elif ann is int or isinstance(default, int) or ann_str in ("int", "int | None"):
                     sub.add_argument(flag, dest=param_name, type=int, default=default)
-                elif ann is float or isinstance(default, float):
+                elif ann is float or isinstance(default, float) or ann_str in ("float", "float | None"):
                     sub.add_argument(flag, dest=param_name, type=float, default=default)
                 else:
                     sub.add_argument(flag, dest=param_name, type=str, default=default)
@@ -123,15 +130,36 @@ app = _create_app()
 # ---------------------------------------------------------------------------
 # Configuration, dataset, and state helpers
 # ---------------------------------------------------------------------------
+DEFAULT_DB_NAME: str = "session.db"
+
+
 def _has_package(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
+
+
+def _validate_db_name(db_name: str) -> str:
+    cleaned = Path(db_name.strip()).name if db_name and db_name.strip() else ""
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError(f"Invalid --db-name '{db_name}'. Expected a valid filename such as 'session.db'.")
+    return cleaned
+
+
+def _resolve_session_db_path(session_db: str | Path, db_name: str = DEFAULT_DB_NAME) -> Path:
+    """Resolve a SQLite session database path, supporting directory inputs via db_name."""
+    safe_name = _validate_db_name(db_name)
+    target = Path(session_db)
+    if target.is_dir():
+        target = target / safe_name
+    if not target.exists():
+        raise FileNotFoundError(f"Session database not found: {target}")
+    return target
 
 
 def _resolve_latest_session_id(session_db: str | Path, session_id: str | None) -> str:
     """Resolve explicit session_id or fall back to the most recent session in SQLite."""
     if session_id is not None:
         return session_id
-    with sqlite3.connect(str(session_db)) as conn:
+    with contextlib.closing(sqlite3.connect(str(session_db))) as conn:
         row = conn.execute("SELECT session_id FROM sessions ORDER BY rowid DESC LIMIT 1").fetchone()
     if row is None or not row[0]:
         raise ValueError(f"No sessions found in database: {session_db}")
@@ -145,6 +173,38 @@ def _resolve_device(device: str) -> tuple[str, HardwareProfile]:
     return device, hw
 
 
+def _find_default_config(filename: str) -> Path | None:
+    candidates = (
+        Path.cwd() / "Configs" / filename,
+        Path(__file__).resolve().parents[1] / "Configs" / filename,
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _load_optional_yaml_defaults(filename: str) -> dict[str, Any]:
+    """Load default YAML config from Configs/<filename> when PyYAML and the file exist."""
+    cfg_path = _find_default_config(filename)
+    if cfg_path is None:
+        return {}
+    try:
+        return load_yaml_config(cfg_path)
+    except ImportError:
+        return {}
+
+
+def _deep_merge_dicts(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, val in override.items():
+        if isinstance(val, Mapping) and isinstance(merged.get(key), Mapping):
+            merged[key] = _deep_merge_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
 def load_config_dict(config_path: str | Path | None) -> dict[str, Any]:
     """Load configuration from JSON or YAML file into a dictionary."""
     if config_path is None:
@@ -153,8 +213,11 @@ def load_config_dict(config_path: str | Path | None) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
     if path.suffix.lower() == ".json":
-        with path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON syntax in config file {path}: {exc}") from exc
         if not isinstance(data, dict):
             raise ValueError(f"Config root must be a JSON object: {path}")
         return data
@@ -164,22 +227,61 @@ def load_config_dict(config_path: str | Path | None) -> dict[str, Any]:
 def _parse_configs(
     config_dict: Mapping[str, Any],
     *,
+    adapt_config_dict: Mapping[str, Any] | None = None,
     max_rounds: int | None = None,
     seed: int | None = None,
 ) -> tuple[BloomConfig, AdaptConfig]:
-    bloom_raw = dict(config_dict.get("bloom", config_dict)) if config_dict else {}
+    """Parse Bloom and Adapt configs, auto-filling missing sections from Configs/*.yaml."""
+    if not isinstance(config_dict, Mapping):
+        raise ValueError("Configuration root must be a mapping/dictionary.")
+
     bloom_fields = set(BloomConfig.__dataclass_fields__.keys())
-    bloom_kwargs = {k: v for k, v in bloom_raw.items() if k in bloom_fields}
+    adapt_keys = {"enabled", "vision", "nlp", "lora", "training", "guard"}
+
+    # Auto-load default Configs/bloom.yaml and merge any explicit bloom settings.
+    bloom_base = _load_optional_yaml_defaults("bloom.yaml")
+    if "bloom" in config_dict:
+        if not isinstance(config_dict["bloom"], Mapping):
+            raise ValueError("Config section 'bloom' must be a mapping.")
+        bloom_override = dict(config_dict["bloom"])
+    else:
+        bloom_override = {k: v for k, v in config_dict.items() if k in bloom_fields}
+    bloom_merged = _deep_merge_dicts(bloom_base, bloom_override)
+    bloom_kwargs = {k: v for k, v in bloom_merged.items() if k in bloom_fields}
     if max_rounds is not None:
         bloom_kwargs["max_rounds"] = int(max_rounds)
     if seed is not None:
         bloom_kwargs["seed"] = int(seed)
-    bloom_cfg = BloomConfig.from_dict(bloom_kwargs)
+    try:
+        bloom_cfg = BloomConfig.from_dict(bloom_kwargs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Bloom configuration: {exc}") from exc
 
-    adapt_raw = dict(config_dict.get("adapt", config_dict)) if config_dict else {}
-    adapt_keys = {"enabled", "vision", "nlp", "lora", "training", "guard"}
-    adapt_kwargs = {k: v for k, v in adapt_raw.items() if k in adapt_keys}
-    adapt_cfg = AdaptConfig.from_dict(adapt_kwargs)
+    # Auto-load default Configs/adapt.yaml and merge any explicit adapt settings.
+    adapt_base = _load_optional_yaml_defaults("adapt.yaml")
+    adapt_override: dict[str, Any] = {}
+    if "adapt" in config_dict:
+        if not isinstance(config_dict["adapt"], Mapping):
+            raise ValueError("Config section 'adapt' must be a mapping.")
+        adapt_override = dict(config_dict["adapt"])
+    elif any(k in adapt_keys for k in config_dict):
+        adapt_override = {k: v for k, v in config_dict.items() if k in adapt_keys}
+
+    if adapt_config_dict is not None:
+        if "adapt" in adapt_config_dict:
+            if not isinstance(adapt_config_dict["adapt"], Mapping):
+                raise ValueError("Adapt config section 'adapt' must be a mapping.")
+            extra_adapt = dict(adapt_config_dict["adapt"])
+        else:
+            extra_adapt = {k: v for k, v in adapt_config_dict.items() if k in adapt_keys}
+        adapt_override = _deep_merge_dicts(adapt_override, extra_adapt)
+
+    adapt_merged = _deep_merge_dicts(adapt_base, adapt_override)
+    adapt_kwargs = {k: v for k, v in adapt_merged.items() if k in adapt_keys}
+    try:
+        adapt_cfg = AdaptConfig.from_dict(adapt_kwargs)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid Adapt configuration: {exc}") from exc
     if seed is not None:
         adapt_cfg.training.seed = int(seed)
     return bloom_cfg, adapt_cfg
@@ -291,7 +393,7 @@ def _load_label_mapping(
                 if not line:
                     continue
                 row = json.loads(line)
-                sid = str(row.get(id_col) or row.get("id") or f"row_{idx:05d}")
+                sid = str(row.get(id_col) or row.get("id") or f"row_{idx}")
                 raw_lbl = row.get(label_col) if label_col in row else row.get("labels")
                 labels = parse_labels(raw_lbl, label_mode=label_mode, delimiter=delimiter)
                 if labels:
@@ -302,7 +404,7 @@ def _load_label_mapping(
         with file_path.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
             for idx, row in enumerate(reader):
-                sid = str(row.get(id_col) or row.get("id") or f"row_{idx:05d}")
+                sid = str(row.get(id_col) or row.get("id") or f"row_{idx}")
                 raw_lbl = row.get(label_col) if label_col in row else row.get("labels")
                 labels = parse_labels(raw_lbl, label_mode=label_mode, delimiter=delimiter)
                 if labels:
@@ -347,15 +449,53 @@ def load_assignments_from_file(
         status_raw = str(row.get("status") or ("auto" if labels else "unknown"))
         if status_raw not in {"seed", "auto", "reviewed", "unknown", "review_queue"}:
             status_raw = "auto" if labels else "unknown"
+        raw_round = row.get("round_idx", 0)
+        try:
+            round_idx = max(0, int(raw_round if raw_round not in (None, "") else 0))
+        except (TypeError, ValueError):
+            round_idx = 0
+        raw_conf = row.get("confidence", 0.0)
+        try:
+            conf_val = float(raw_conf if raw_conf not in (None, "") else 0.0)
+        except (TypeError, ValueError):
+            conf_val = 0.0
+        if not math.isfinite(conf_val):
+            conf_val = 0.0
+        confidence = max(0.0, min(1.0, conf_val))
         assignments[sid] = LabelAssignment(
             sample_id=sid,
             labels=labels,
             source=str(row.get("source") or "loaded"),
-            round_idx=int(row.get("round_idx", 0) or 0),
-            confidence=float(row.get("confidence", 0.0) or 0.0),
+            round_idx=round_idx,
+            confidence=confidence,
             status=status_raw,  # type: ignore[arg-type]
         )
     return assignments
+
+
+def _sample_k_seeds_per_class(
+    file_labels: Mapping[str, list[str]],
+    *,
+    k: int,
+    seed: int = 42,
+) -> dict[str, list[str]]:
+    """Deterministically sample up to k seed items per primary class from file labels."""
+    if k <= 0 or not file_labels:
+        return {}
+    by_class: dict[str, list[str]] = {}
+    for sid in sorted(file_labels.keys()):
+        lbls = file_labels[sid]
+        if lbls:
+            by_class.setdefault(lbls[0], []).append(sid)
+
+    rng = random.Random(int(seed))
+    sampled: dict[str, list[str]] = {}
+    for cls_name in sorted(by_class.keys()):
+        ids = list(by_class[cls_name])
+        rng.shuffle(ids)
+        for sid in ids[: int(k)]:
+            sampled[sid] = list(file_labels[sid])
+    return sampled
 
 
 def _load_dataset_for_task(
@@ -364,6 +504,8 @@ def _load_dataset_for_task(
     *,
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
     seeds_path: str | Path | None = None,
+    seeds_per_class: int | None = None,
+    seed: int = 42,
     text_col: str = "text",
     label_col: str | None = "label",
     id_col: str | None = "id",
@@ -389,9 +531,144 @@ def _load_dataset_for_task(
 
     if seeds_path is not None:
         seed_labels = _load_label_mapping(seeds_path, label_mode=label_mode)
-    else:
+        ground_truth = dict(file_labels)
+    elif seeds_per_class is not None:
+        seed_labels = _sample_k_seeds_per_class(file_labels, k=seeds_per_class, seed=seed)
+        ground_truth = dict(file_labels)
+    elif 0 < len(file_labels) < len(samples):
+        # Partial labels without --seeds are explicit seed rows, not held-out ground truth.
         seed_labels = dict(file_labels)
-    return samples, seed_labels, dict(file_labels)
+        ground_truth = {}
+    else:
+        # Keep 100% file labels as ground_truth only instead of treating every sample as a seed.
+        seed_labels = {}
+        ground_truth = dict(file_labels)
+    return samples, seed_labels, ground_truth
+
+
+def _lookup_model_spec(
+    task_name: Literal["image_cls", "text_cls"],
+    backbone_name: str,
+) -> dict[str, Any]:
+    """Look up optional model metadata in Configs/models.yaml."""
+    models_cfg = _load_optional_yaml_defaults("models.yaml")
+    section = "vision" if task_name == "image_cls" else "text"
+    sec_map = models_cfg.get(section)
+    if not isinstance(sec_map, Mapping):
+        return {}
+    for tier_val in sec_map.values():
+        if isinstance(tier_val, Mapping) and tier_val.get("name") == backbone_name:
+            return dict(tier_val)
+        if isinstance(tier_val, Sequence) and not isinstance(tier_val, (str, bytes)):
+            for entry in tier_val:
+                if isinstance(entry, Mapping) and entry.get("name") == backbone_name:
+                    return dict(entry)
+    return {}
+
+
+def _resolve_default_backbone(
+    task_name: Literal["image_cls", "text_cls"],
+    *,
+    smoke_test: bool = False,
+) -> str:
+    """Resolve default synthetic or production backbone from Configs/models.yaml."""
+    if smoke_test:
+        return "TinySyntheticViT" if task_name == "image_cls" else "TinySyntheticTextEncoder"
+    models_cfg = _load_optional_yaml_defaults("models.yaml")
+    section = "vision" if task_name == "image_cls" else "text"
+    tier = "small" if task_name == "image_cls" else "tiny"
+    sec_map = models_cfg.get(section)
+    if isinstance(sec_map, Mapping):
+        entries = sec_map.get(tier) or sec_map.get("tiny")
+        if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)):
+            for entry in entries:
+                if isinstance(entry, Mapping) and entry.get("name") and entry.get("supports_lora", True):
+                    return str(entry["name"])
+            for entry in entries:
+                if isinstance(entry, Mapping) and entry.get("name"):
+                    return str(entry["name"])
+    return (
+        "vit_small_patch14_dinov2.lvd142m"
+        if task_name == "image_cls"
+        else "sentence-transformers/all-MiniLM-L6-v2"
+    )
+
+
+def _infer_initial_image_size(
+    backbone_name: str,
+    model_spec: Mapping[str, Any] | None = None,
+) -> tuple[int, int]:
+    """Infer initial (H, W) for a vision backbone before model instantiation."""
+    if backbone_name == "TinySyntheticViT":
+        return (32, 32)
+    spec_size = (model_spec or {}).get("image_size")
+    base_size = int(spec_size[0] if isinstance(spec_size, (tuple, list)) else spec_size) if spec_size else 224
+    base_size = max(1, base_size)
+
+    raw_ps = (model_spec or {}).get("patch_size")
+    patch_size = int(raw_ps) if raw_ps else 0
+    if patch_size <= 0:
+        match = re.search(r"patch(\d+)", backbone_name.lower())
+        if match:
+            patch_size = int(match.group(1))
+    if patch_size > 0 and base_size % patch_size != 0:
+        base_size = max(patch_size, ((base_size + patch_size - 1) // patch_size) * patch_size)
+    return (base_size, base_size)
+
+
+def _infer_vision_image_size(backbone: Any, preferred_size: int = 224) -> tuple[int, int]:
+    """Refine (H, W) from an instantiated vision backbone's patch_size and dynamic_img_size."""
+    inner = getattr(backbone, "model", None)
+    patch_embed = getattr(inner, "patch_embed", None)
+
+    raw_ps = getattr(backbone, "patch_size", None)
+    if raw_ps is None and patch_embed is not None:
+        raw_ps = getattr(patch_embed, "patch_size", None)
+    if isinstance(raw_ps, (tuple, list)) and raw_ps:
+        patch_size = int(raw_ps[0])
+    elif raw_ps is not None:
+        patch_size = int(raw_ps)
+    else:
+        patch_size = 0
+
+    has_dynamic = bool(
+        getattr(backbone, "dynamic_img_size", False)
+        or getattr(inner, "dynamic_img_size", False)
+        or getattr(patch_embed, "dynamic_img_size", False)
+        or (patch_embed is not None and getattr(patch_embed, "strict_img_size", True) is False)
+    )
+    pref = max(1, int(preferred_size))
+    if has_dynamic and patch_size > 0 and pref % patch_size == 0:
+        return (pref, pref)
+
+    for attr in ("default_cfg", "pretrained_cfg"):
+        cfg = getattr(inner, attr, None)
+        if isinstance(cfg, Mapping):
+            inp = cfg.get("input_size")
+            if isinstance(inp, (tuple, list)) and len(inp) == 3:
+                h, w = int(inp[1]), int(inp[2])
+                if patch_size > 0 and (h % patch_size != 0 or w % patch_size != 0):
+                    h = max(patch_size, ((h + patch_size - 1) // patch_size) * patch_size)
+                    w = max(patch_size, ((w + patch_size - 1) // patch_size) * patch_size)
+                return (h, w)
+
+    if patch_size > 0 and pref % patch_size != 0:
+        aligned = max(patch_size, ((pref + patch_size - 1) // patch_size) * patch_size)
+        return (aligned, aligned)
+    return (pref, pref)
+
+
+def _infer_text_max_length(
+    backbone_name: str,
+    model_spec: Mapping[str, Any] | None = None,
+) -> int:
+    """Infer token max_length for a text backbone."""
+    if backbone_name == "TinySyntheticTextEncoder":
+        return 64
+    raw_len = (model_spec or {}).get("max_length")
+    if raw_len is not None:
+        return max(1, int(raw_len))
+    return 256
 
 
 def _create_task_plugin(
@@ -404,24 +681,37 @@ def _create_task_plugin(
     batch_size: int,
     synthetic_images: Mapping[str, torch.Tensor] | None = None,
     allow_synthetic_fallback: bool = False,
+    hardware: HardwareProfile | None = None,
 ) -> ImageClassificationTask | TextClassificationTask:
+    resolved_backbone = (
+        backbone_name.strip()
+        if isinstance(backbone_name, str) and backbone_name.strip()
+        else _resolve_default_backbone(task_name, smoke_test=allow_synthetic_fallback)
+    )
+    model_spec = _lookup_model_spec(task_name, resolved_backbone)
     if task_name == "image_cls":
+        image_size = _infer_initial_image_size(resolved_backbone, model_spec)
         return ImageClassificationTask(
             label_mode=label_mode,
-            backbone_name=backbone_name or "TinySyntheticViT",
+            backbone_name=resolved_backbone,
+            image_size=image_size,
             batch_size=batch_size,
             device=device,
             amp_dtype=amp_dtype,
-            pretrained=False if backbone_name in (None, "TinySyntheticViT") else True,
+            pretrained=False if resolved_backbone == "TinySyntheticViT" else True,
             synthetic_images=synthetic_images,
             allow_synthetic_fallback=allow_synthetic_fallback,
+            hardware=hardware,
         )
+    max_length = _infer_text_max_length(resolved_backbone, model_spec)
     return TextClassificationTask(
         label_mode=label_mode,
-        backbone_name=backbone_name or "TinySyntheticTextEncoder",
+        backbone_name=resolved_backbone,
+        max_length=max_length,
         batch_size=batch_size,
         device=device,
         amp_dtype=amp_dtype,
+        hardware=hardware,
     )
 
 
@@ -484,14 +774,46 @@ def save_inference_state(
     for cls_name in bank.classes:
         proto_tensors[f"proto::{cls_name}"] = bank.get_class_prototypes(cls_name).detach().cpu()
 
+    adapter_merged = False
+    adapter_dir: str | None = None
     if backbone is not None:
-        for key, tensor in backbone.state_dict().items():
+        is_peft = (
+            hasattr(backbone, "peft_config")
+            or hasattr(backbone, "merge_and_unload")
+            or (hasattr(backbone, "save_pretrained") and hasattr(backbone, "get_base_model"))
+        )
+        saved_backbone = backbone
+        if is_peft and hasattr(backbone, "merge_and_unload"):
+            try:
+                copied = copy.deepcopy(backbone)
+                merged = copied.merge_and_unload()
+                if isinstance(merged, torch.nn.Module):
+                    saved_backbone = merged
+                    adapter_merged = True
+            except Exception:
+                saved_backbone = backbone
+
+        if is_peft and not adapter_merged and (
+            hasattr(backbone, "save_pretrained")
+            or hasattr(getattr(backbone, "backbone", None), "save_pretrained")
+        ):
+            LoRAManager.save_adapter(backbone, out / "adapter")
+            adapter_dir = "adapter"
+            if hasattr(backbone, "get_base_model"):
+                try:
+                    base_mod = backbone.get_base_model()
+                    if isinstance(base_mod, torch.nn.Module):
+                        saved_backbone = base_mod
+                except Exception:
+                    pass
+
+        for key, tensor in saved_backbone.state_dict().items():
             proto_tensors[f"backbone::{key}"] = tensor.detach().cpu()
 
     state_path = out / "infer_state.pt"
     torch.save(proto_tensors, state_path)
 
-    meta = {
+    meta: dict[str, Any] = {
         "task": task_name,
         "backbone_name": backbone_name,
         "label_mode": LabelMode(label_mode).value,
@@ -499,7 +821,10 @@ def save_inference_state(
         "tau_sim": float(bloom_cfg.tau_sim),
         "tau_margin": float(bloom_cfg.tau_margin),
         "has_backbone_weights": backbone is not None,
+        "adapter_merged": adapter_merged,
     }
+    if adapter_dir is not None:
+        meta["adapter_dir"] = adapter_dir
     meta_path = out / "infer_meta.json"
     with meta_path.open("w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=2)
@@ -526,6 +851,13 @@ def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch
     with meta_path.open("r", encoding="utf-8") as handle:
         meta = json.load(handle)
 
+    if isinstance(meta.get("adapter_dir"), str) and meta["adapter_dir"]:
+        raw_adapter = Path(meta["adapter_dir"])
+        if not raw_adapter.is_absolute():
+            candidate_adapter = meta_path.parent / raw_adapter
+            if candidate_adapter.exists():
+                meta["adapter_dir"] = str(candidate_adapter.resolve())
+
     prototypes: dict[str, torch.Tensor] = {}
     backbone_state: dict[str, torch.Tensor] = {}
     for key, tensor in raw_tensors.items():
@@ -545,14 +877,17 @@ def run_train_pipeline(
     task_name: Literal["image_cls", "text_cls"] = "image_cls",
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
     config_path: str | Path | None = None,
+    adapt_config_path: str | Path | None = None,
     data_path: str | Path | None = None,
     seeds_path: str | Path | None = None,
+    seeds_per_class: int | None = None,
     backbone_name: str | None = None,
     adapt: bool = True,
     use_lora: bool = True,
     run_bloom: bool = True,
     output_dir: str | Path = "Outputs/train",
     assets_dir: str | Path = "Assets",
+    db_name: str = DEFAULT_DB_NAME,
     export_format: Literal["csv", "jsonl", "folder"] = "csv",
     smoke_test: bool = False,
     visualize: bool = False,
@@ -565,6 +900,7 @@ def run_train_pipeline(
 ) -> dict[str, Any]:
     """Execute end-to-end training: DataLoader -> Adapt -> Checkpoint -> Featurize -> Bloom -> Export."""
     seed_everything(seed)
+    safe_db_name = _validate_db_name(db_name)
     resolved_device, hw_profile = _resolve_device(device)
     if smoke_test:
         resolved_device = "cpu"
@@ -575,7 +911,13 @@ def run_train_pipeline(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     cfg_dict = load_config_dict(config_path)
-    bloom_cfg, adapt_cfg = _parse_configs(cfg_dict, max_rounds=max_rounds, seed=seed)
+    adapt_cfg_dict = load_config_dict(adapt_config_path) if adapt_config_path is not None else None
+    bloom_cfg, adapt_cfg = _parse_configs(
+        cfg_dict,
+        adapt_config_dict=adapt_cfg_dict,
+        max_rounds=max_rounds,
+        seed=seed,
+    )
 
     synthetic_images: dict[str, torch.Tensor] | None = None
     if smoke_test:
@@ -595,16 +937,19 @@ def run_train_pipeline(
             data_path,
             label_mode=label_mode,
             seeds_path=seeds_path,
+            seeds_per_class=seeds_per_class,
+            seed=seed,
             text_col=text_col,
             label_col=label_col,
             id_col=id_col,
         )
-        effective_backbone = backbone_name or (
-            "TinySyntheticViT" if task_name == "image_cls" else "TinySyntheticTextEncoder"
+        effective_backbone = backbone_name or _resolve_default_backbone(
+            task_name, smoke_test=False
         )
         effective_batch_size = adapt_cfg.training.batch_size
         allow_synth_fallback = False
 
+    task_hw = None if smoke_test else hw_profile
     task = _create_task_plugin(
         task_name,
         label_mode=label_mode,
@@ -614,14 +959,27 @@ def run_train_pipeline(
         batch_size=effective_batch_size,
         synthetic_images=synthetic_images,
         allow_synthetic_fallback=allow_synth_fallback,
+        hardware=task_hw,
     )
+    if not smoke_test and task_name == "image_cls" and effective_backbone != "TinySyntheticViT":
+        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=task.image_size[0])
 
     adapt_result: dict[str, Any] | None = None
-    actual_use_lora = bool(use_lora and _has_package("peft"))
+    has_peft = _has_package("peft")
+    if adapt and use_lora and not has_peft:
+        warnings.warn(
+            "LoRA adaptation was requested (--adapt/--use-lora), but 'peft' is not installed. "
+            "Falling back to non-LoRA adaptation. Install with `pip install peft`.",
+            UserWarning,
+            stacklevel=2,
+        )
+    actual_use_lora = bool(use_lora and has_peft)
     if adapt:
         adapt_result = task.adapt(
             samples,
             adapt_cfg=adapt_cfg,
+            seed_labels=seed_labels or None,
+            hardware=task_hw,
             use_lora=actual_use_lora,
             checkpoint_dir=ckpt_dir,
             smoke_test=smoke_test,
@@ -645,10 +1003,15 @@ def run_train_pipeline(
 
     propose_result: dict[str, Any] = {}
     exported_path: Path | None = None
-    session_db_path = out_dir / "session.db"
+    session_db_path = out_dir / safe_db_name
 
     if run_bloom:
         if not seed_labels:
+            if ground_truth:
+                raise ValueError(
+                    "Seed labels are required for the Bloom loop. "
+                    "Full file labels were preserved as ground truth; pass --seeds <path> or --seeds-per-class <k>."
+                )
             raise ValueError("Seed labels are required to run the Bloom loop.")
         session = SessionStore(session_db_path)
         task_enum = TaskType.IMAGE_CLS if task_name == "image_cls" else TaskType.TEXT_CLS
@@ -755,11 +1118,73 @@ def run_train_pipeline(
     }
 
 
+def _compute_session_cost_curve_auc(
+    session_db_path: Path,
+    session_id: str,
+    round_summaries: Sequence[RoundSummary],
+    ground_truth: Mapping[str, Sequence[str]],
+    label_mode: LabelMode | str,
+) -> float | None:
+    """Compute cost-curve AUC from actual per-round SessionStore assignments and human query counts."""
+    if not session_db_path.exists():
+        return None
+    round_points = sorted({0, *(r.round_idx for r in round_summaries if not r.rolled_back)})
+    if not round_points:
+        return None
+
+    costs: list[int] = []
+    accs: list[float] = []
+    with contextlib.closing(sqlite3.connect(str(session_db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        for r_idx in round_points:
+            rows = conn.execute(
+                """
+                SELECT a.sample_id, a.labels_json, a.source, a.round_idx, a.confidence, a.status
+                FROM assignments a
+                INNER JOIN (
+                    SELECT sample_id, MAX(round_idx) AS max_round
+                    FROM assignments
+                    WHERE session_id = ? AND round_idx <= ?
+                    GROUP BY sample_id
+                ) latest
+                ON a.sample_id = latest.sample_id AND a.round_idx = latest.max_round
+                WHERE a.session_id = ?;
+                """,
+                (session_id, r_idx, session_id),
+            ).fetchall()
+            if not rows:
+                continue
+            r_assigns = {
+                row["sample_id"]: LabelAssignment(
+                    sample_id=row["sample_id"],
+                    labels=json.loads(row["labels_json"]),
+                    source=row["source"],
+                    round_idx=int(row["round_idx"]),
+                    confidence=float(row["confidence"]),
+                    status=row["status"],
+                )
+                for row in rows
+            }
+            human_cost = sum(
+                1
+                for item in r_assigns.values()
+                if item.status in ("seed", "reviewed") and len(item.labels) > 0
+            )
+            acc = evaluate_predictions(r_assigns, ground_truth, label_mode=label_mode)["accuracy"]
+            costs.append(human_cost)
+            accs.append(float(acc))
+
+    if not costs:
+        return None
+    return float(compute_cost_curve_auc(costs, accs))
+
+
 def run_eval_pipeline(
     *,
     config_path: str | Path | None = None,
     session_db: str | Path | None = None,
     session_id: str | None = None,
+    db_name: str = DEFAULT_DB_NAME,
     predictions_path: str | Path | None = None,
     ground_truth_path: str | Path | None = None,
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
@@ -773,12 +1198,17 @@ def run_eval_pipeline(
 ) -> dict[str, Any]:
     """Evaluate predictions from a session or exported file and optionally generate charts."""
     seed_everything(seed)
-    _ = load_config_dict(config_path)
+    safe_db_name = _validate_db_name(db_name)
+    if config_path is not None:
+        cfg_dict = load_config_dict(config_path)
+        _parse_configs(cfg_dict, seed=seed)
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     round_summaries: list[RoundSummary] = []
+    resolved_db_path: Path | None = None
+    resolved_sid: str | None = None
     embeddings: torch.Tensor | None = None
     history: dict[str, list[float]] | None = None
     samples: list[SampleRecord] = []
@@ -797,14 +1227,32 @@ def run_eval_pipeline(
         embeddings, sample_ids = task.featurize(samples, use_cache=False)
         auditor = OracleAuditor(ground_truth=ground_truth, sample_size=4, seed=seed)
         bloom_cfg = BloomConfig(max_rounds=3, min_cluster_size=3, seed=seed)
-        propose_res = task.propose(embeddings, sample_ids, seed_labels, auditor=auditor, bloom_cfg=bloom_cfg)
+        resolved_db_path = out_dir / safe_db_name
+        smoke_store = SessionStore(resolved_db_path)
+        try:
+            resolved_sid = smoke_store.create_session(
+                task_type=TaskType.IMAGE_CLS,
+                label_mode=label_mode,
+                config=bloom_cfg,
+            )
+            propose_res = task.propose(
+                embeddings,
+                sample_ids,
+                seed_labels,
+                auditor=auditor,
+                bloom_cfg=bloom_cfg,
+                session=smoke_store,
+            )
+        finally:
+            smoke_store.close()
         assignments = propose_res["assignments"]
         round_summaries = propose_res["rounds"]
         history = {"step_losses": [0.9, 0.6, 0.4], "grad_norms": [1.1, 0.8, 0.5]}
     else:
         if session_db is not None:
-            resolved_sid = _resolve_latest_session_id(session_db, session_id)
-            store = SessionStore(session_db)
+            resolved_db_path = _resolve_session_db_path(session_db, safe_db_name)
+            resolved_sid = _resolve_latest_session_id(resolved_db_path, session_id)
+            store = SessionStore(resolved_db_path)
             try:
                 assignments = store.get_current_assignments(session_id=resolved_sid)
                 round_summaries = store.get_round_summaries(session_id=resolved_sid)
@@ -838,10 +1286,16 @@ def run_eval_pipeline(
                 history = json.load(handle)
 
     metrics = evaluate_predictions(assignments, ground_truth, label_mode=label_mode)
-    if round_summaries:
-        costs = [max(1, (i + 1) * 4) for i in range(len(round_summaries))]
-        accs = [min(1.0, max(0.0, r.coverage * metrics["accuracy"])) for r in round_summaries]
-        metrics["cost_curve_auc"] = float(compute_cost_curve_auc(costs, accs))
+    if resolved_db_path is not None and resolved_sid is not None and round_summaries:
+        auc = _compute_session_cost_curve_auc(
+            resolved_db_path,
+            resolved_sid,
+            round_summaries,
+            ground_truth,
+            label_mode,
+        )
+        if auc is not None:
+            metrics["cost_curve_auc"] = auc
 
     metrics_file = out_dir / "eval_metrics.json"
     with metrics_file.open("w", encoding="utf-8") as handle:
@@ -888,6 +1342,7 @@ def run_infer_pipeline(
     *,
     config_path: str | Path | None = None,
     state_path: str | Path | None = None,
+    db_name: str = DEFAULT_DB_NAME,
     task_name: Literal["image_cls", "text_cls"] | None = None,
     label_mode: LabelMode | str | None = None,
     data_path: str | Path | None = None,
@@ -904,6 +1359,7 @@ def run_infer_pipeline(
 ) -> dict[str, Any]:
     """Run @torch.inference_mode() batch prediction from saved prototypes and backbone."""
     seed_everything(seed)
+    _validate_db_name(db_name)
     resolved_device, _ = _resolve_device(device)
     if smoke_test:
         resolved_device = "cpu"
@@ -984,9 +1440,30 @@ def run_infer_pipeline(
         allow_synthetic_fallback=smoke_test,
     )
     if isinstance(task.backbone, torch.nn.Module):
+        adapter_dir_raw = meta.get("adapter_dir")
+        adapter_merged = bool(meta.get("adapter_merged", False))
         if backbone_state:
-            task.backbone.load_state_dict(backbone_state, strict=False)
+            expected_keys = set(task.backbone.state_dict().keys())
+            matched_keys = expected_keys & set(backbone_state.keys())
+            if not matched_keys:
+                if not adapter_dir_raw:
+                    raise RuntimeError(
+                        "Loaded backbone state matched 0 expected parameters; "
+                        "LoRA weights may be unmerged or incompatible with the target backbone."
+                    )
+            else:
+                incompatible = task.backbone.load_state_dict(backbone_state, strict=False)
+                if not adapter_dir_raw and any("lora_" in k for k in incompatible.unexpected_keys):
+                    raise RuntimeError(
+                        "Loaded backbone state contains unmerged LoRA keys without an adapter directory."
+                    )
+        if adapter_dir_raw and not adapter_merged:
+            with torch.inference_mode(False):
+                task.backbone = LoRAManager.load_adapter(task.backbone, Path(str(adapter_dir_raw)))
         task.backbone.eval()
+
+    if not smoke_test and eff_task == "image_cls" and task.backbone_name != "TinySyntheticViT":
+        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=task.image_size[0])
 
     amp_torch_dtype = resolve_amp_dtype(adapt_cfg.training.amp_dtype, resolved_device)
     amp_ctx = (
@@ -1121,11 +1598,13 @@ def run_export_pipeline(
     task_name: Literal["image_cls", "text_cls"] = "image_cls",
     data_path: str | Path | None = None,
     session_id: str | None = None,
+    db_name: str = DEFAULT_DB_NAME,
     fmt: Literal["csv", "jsonl", "folder"] = "csv",
 ) -> Path:
     """Export current assignments from a SessionStore SQLite database."""
-    resolved_sid = _resolve_latest_session_id(session_db, session_id)
-    store = SessionStore(session_db)
+    resolved_db_path = _resolve_session_db_path(session_db, db_name)
+    resolved_sid = _resolve_latest_session_id(resolved_db_path, session_id)
+    store = SessionStore(resolved_db_path)
     try:
         assignments = store.get_current_assignments(session_id=resolved_sid)
     finally:
@@ -1202,13 +1681,16 @@ def cmd_bloom(
     task: str = "image_cls",
     label_mode: str = "single_label",
     config: str | None = None,
+    adapt_config: str | None = None,
     data: str | None = None,
     seeds: str | None = None,
+    seeds_per_class: int | None = None,
     backbone: str | None = None,
     adapt: bool = False,
     no_lora: bool = False,
     output_dir: str = "Outputs/bloom",
     assets_dir: str = "Assets",
+    db_name: str = DEFAULT_DB_NAME,
     export_format: str = "csv",
     smoke_test: bool = False,
     visualize: bool = False,
@@ -1220,14 +1702,17 @@ def cmd_bloom(
         task_name=task,  # type: ignore[arg-type]
         label_mode=label_mode,
         config_path=config,
+        adapt_config_path=adapt_config,
         data_path=data,
         seeds_path=seeds,
+        seeds_per_class=seeds_per_class,
         backbone_name=backbone,
         adapt=adapt,
         use_lora=not no_lora,
         run_bloom=True,
         output_dir=output_dir,
         assets_dir=assets_dir,
+        db_name=db_name,
         export_format=export_format,  # type: ignore[arg-type]
         smoke_test=smoke_test,
         visualize=visualize,
@@ -1246,6 +1731,7 @@ def cmd_eval(
     config: str | None = None,
     session_db: str | None = None,
     session_id: str | None = None,
+    db_name: str = DEFAULT_DB_NAME,
     predictions: str | None = None,
     ground_truth: str | None = None,
     label_mode: str = "single_label",
@@ -1260,6 +1746,7 @@ def cmd_eval(
         config_path=config,
         session_db=session_db,
         session_id=session_id,
+        db_name=db_name,
         predictions_path=predictions,
         ground_truth_path=ground_truth,
         label_mode=label_mode,
@@ -1279,6 +1766,7 @@ def cmd_export(
     task: str = "image_cls",
     data: str | None = None,
     session_id: str | None = None,
+    db_name: str = DEFAULT_DB_NAME,
     fmt: str = "csv",
 ) -> None:
     """Export predictions from a saved SQLite session database."""
@@ -1290,6 +1778,7 @@ def cmd_export(
         task_name=task,  # type: ignore[arg-type]
         data_path=data,
         session_id=session_id,
+        db_name=db_name,
         fmt=fmt,  # type: ignore[arg-type]
     )
     print(f"Exported predictions to {out_path}")

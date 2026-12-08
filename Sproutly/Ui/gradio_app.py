@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
 import torch
+from PIL import Image
 
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware
 from Sproutly.Core.schemas import (
@@ -23,18 +25,13 @@ from Sproutly.Core.schemas import (
 from Sproutly.Core.session import SessionStore
 from Sproutly.Data import import_image_folder, import_tabular
 from Sproutly.Engine import (
-    BloomClusterer,
     BloomEngine,
     GuardMetrics,
     InteractiveCallbackAuditor,
     PrototypeBank,
-    SecondaryLinearProbe,
-)
-from Sproutly.Modules.bloom_ops import (
-    select_candidates_multi_label,
-    select_candidates_single_label,
 )
 from Sproutly.Tasks import ImageClassificationTask, TaskPlugin, TextClassificationTask
+from Sproutly.Utils.repro import load_yaml_config
 from Sproutly.Utils.visualize import plot_embedding_projection
 
 try:
@@ -48,6 +45,81 @@ HAS_GRADIO: bool = gr is not None
 def _default_ui_dir() -> Path:
     cache_root = Path(os.environ.get("SPROUTLY_CACHE_DIR", Path.home() / ".cache" / "sproutly"))
     return cache_root / "ui_sessions"
+
+
+def _load_optional_yaml(filename: str) -> dict[str, Any]:
+    """Load Configs/<filename> when present and PyYAML is installed."""
+    candidates = (
+        Path.cwd() / "Configs" / filename,
+        Path(__file__).resolve().parents[2] / "Configs" / filename,
+    )
+    for path in candidates:
+        if path.is_file():
+            try:
+                return load_yaml_config(path)
+            except ImportError:
+                return {}
+    return {}
+
+
+def _lookup_ui_model_spec(
+    task_name: Literal["image_cls", "text_cls"],
+    backbone_name: str,
+) -> dict[str, Any]:
+    """Look up model metadata from Configs/models.yaml when available."""
+    models_cfg = _load_optional_yaml("models.yaml")
+    section = "vision" if task_name == "image_cls" else "text"
+    sec_map = models_cfg.get(section)
+    if not isinstance(sec_map, Mapping):
+        return {}
+    for tier_val in sec_map.values():
+        if isinstance(tier_val, Mapping) and tier_val.get("name") == backbone_name:
+            return dict(tier_val)
+        if isinstance(tier_val, Sequence) and not isinstance(tier_val, (str, bytes)):
+            for entry in tier_val:
+                if isinstance(entry, Mapping) and entry.get("name") == backbone_name:
+                    return dict(entry)
+    return {}
+
+
+def _infer_ui_image_size(backbone_name: str) -> tuple[int, int]:
+    """Infer image spatial size for UI tasks (32x32 synthetic, >=224x224 real)."""
+    if backbone_name == "TinySyntheticViT":
+        return (32, 32)
+    spec = _lookup_ui_model_spec("image_cls", backbone_name)
+    raw_size = spec.get("image_size")
+    base_size = int(raw_size[0] if isinstance(raw_size, (tuple, list)) else raw_size) if raw_size else 224
+    base_size = max(1, base_size)
+    raw_ps = spec.get("patch_size")
+    patch_size = int(raw_ps) if raw_ps else 0
+    if patch_size <= 0:
+        match = re.search(r"patch(\d+)", backbone_name.lower())
+        if match:
+            patch_size = int(match.group(1))
+    if patch_size > 0 and base_size % patch_size != 0:
+        base_size = max(patch_size, ((base_size + patch_size - 1) // patch_size) * patch_size)
+    return (base_size, base_size)
+
+
+def _infer_ui_max_length(backbone_name: str) -> int:
+    """Infer token max_length for UI text tasks (64 synthetic, 256+ real)."""
+    if backbone_name == "TinySyntheticTextEncoder":
+        return 64
+    spec = _lookup_ui_model_spec("text_cls", backbone_name)
+    raw_len = spec.get("max_length")
+    if raw_len is not None:
+        return max(1, int(raw_len))
+    return 256
+
+
+def _load_default_bloom_config() -> BloomConfig:
+    raw = _load_optional_yaml("bloom.yaml")
+    return BloomConfig.from_dict(raw) if raw else BloomConfig()
+
+
+def _load_default_adapt_config() -> AdaptConfig:
+    raw = _load_optional_yaml("adapt.yaml")
+    return AdaptConfig.from_dict(raw) if raw else AdaptConfig()
 
 
 def _parse_label_mode(value: LabelMode | str) -> LabelMode:
@@ -138,7 +210,8 @@ class UIAppState:
     assignments: dict[str, LabelAssignment] = field(default_factory=dict)
     round_summaries: list[RoundSummary] = field(default_factory=list)
     current_round: int = 0
-    tau_sim_current: float = BloomConfig().tau_sim
+    tau_sim_current: float = field(default_factory=lambda: _load_default_bloom_config().tau_sim)
+    last_input_tau_sim: float | None = None
     consecutive_rollbacks: int = 0
     prototype_bank: PrototypeBank | None = None
     undo_stack: list[_RoundSnapshot] = field(default_factory=list)
@@ -152,6 +225,15 @@ class SproutlyUIController:
         resolved_dir = Path(session_dir) if session_dir is not None else _default_ui_dir()
         resolved_dir.mkdir(parents=True, exist_ok=True)
         self.state = UIAppState(session_dir=resolved_dir)
+
+    def close(self) -> None:
+        """Close the active SessionStore handle if open."""
+        if self.state.session_store is not None:
+            try:
+                self.state.session_store.close()
+            except Exception:
+                pass
+            self.state.session_store = None
 
     # ------------------------------------------------------------------
     # Tab 1: Hardware Preset & Dataset Loading
@@ -180,23 +262,29 @@ class SproutlyUIController:
         batch_size = max(1, min(self.state.hardware.batch_size, 32))
         if task_name == "image_cls":
             chosen = backbone_name.strip() if backbone_name and backbone_name.strip() else "TinySyntheticViT"
+            image_size = _infer_ui_image_size(chosen)
             return ImageClassificationTask(
                 label_mode=label_mode,
                 backbone_name=chosen,
+                image_size=image_size,
                 batch_size=batch_size,
                 device=device,
                 amp_dtype=amp_dtype,
                 pretrained=False if chosen == "TinySyntheticViT" else True,
                 synthetic_images=synthetic_images,
                 allow_synthetic_fallback=True,
+                hardware=self.state.hardware,
             )
         chosen = backbone_name.strip() if backbone_name and backbone_name.strip() else "TinySyntheticTextEncoder"
+        max_length = _infer_ui_max_length(chosen)
         return TextClassificationTask(
             label_mode=label_mode,
             backbone_name=chosen,
+            max_length=max_length,
             batch_size=batch_size,
             device=device,
             amp_dtype=amp_dtype,
+            hardware=self.state.hardware,
         )
 
     def load_dataset(
@@ -256,7 +344,9 @@ class SproutlyUIController:
         chosen_backbone = backbone_name.strip() or default_backbone
         task = self._build_task(task_name, mode, chosen_backbone, synthetic_images)
 
-        db_path = self.state.session_dir / "session.sqlite"
+        # Close previous SQLite connection before opening a new dataset session.
+        self.close()
+        db_path = self.state.session_dir / "session.db"
         store = SessionStore(db_path)
         task_type = TaskType.IMAGE_CLS if task_name == "image_cls" else TaskType.TEXT_CLS
         session_id = store.create_session(
@@ -288,6 +378,7 @@ class SproutlyUIController:
         if seed_assignments:
             store.save_assignments(0, seed_assignments, session_id=session_id)
 
+        default_bloom = _load_default_bloom_config()
         self.state.session_store = store
         self.state.session_id = session_id
         self.state.task_name = task_name
@@ -303,7 +394,8 @@ class SproutlyUIController:
         self.state.assignments = assignments
         self.state.round_summaries = []
         self.state.current_round = 0
-        self.state.tau_sim_current = BloomConfig().tau_sim
+        self.state.tau_sim_current = default_bloom.tau_sim
+        self.state.last_input_tau_sim = None
         self.state.consecutive_rollbacks = 0
         self.state.prototype_bank = None
         self.state.undo_stack = []
@@ -315,6 +407,8 @@ class SproutlyUIController:
             "session_id": session_id,
             "sample_count": len(samples),
             "seed_count": len(seed_labels),
+            "tau_sim": self.state.tau_sim_current,
+            "image_previews": self.get_image_preview_items(),
             "preview_rows": self.get_sample_preview_rows(),
             "assignments_rows": self.get_assignments_rows(),
             "review_rows": self.get_review_queue_rows(),
@@ -355,6 +449,7 @@ class SproutlyUIController:
             status="seed",
         )
         self.state.assignments[sid] = asn
+        self.state.prototype_bank = None
         assert self.state.session_store is not None
         self.state.session_store.save_assignments(
             self.state.current_round,
@@ -427,6 +522,7 @@ class SproutlyUIController:
             self.state.assignments[sid] = asn
             to_save.append(asn)
 
+        self.state.prototype_bank = None
         assert self.state.session_store is not None
         self.state.session_store.save_assignments(
             self.state.current_round,
@@ -455,6 +551,7 @@ class SproutlyUIController:
 
         self.state.embeddings = embeddings
         self.state.sample_ids = list(sample_ids)
+        self.state.prototype_bank = None
         return {
             "ok": True,
             "message": f"Extracted embeddings: shape={tuple(embeddings.shape)}, dtype={embeddings.dtype}.",
@@ -476,7 +573,7 @@ class SproutlyUIController:
             return self._error_payload(err)
 
         assert self.state.task is not None
-        cfg = AdaptConfig()
+        cfg = _load_default_adapt_config()
         cfg.lora.rank = max(1, int(lora_rank))
         cfg.training.epochs = max(1, int(epochs))
         cfg.training.lr = float(lr)
@@ -513,6 +610,9 @@ class SproutlyUIController:
             self.state.embeddings = after_emb
         if res.get("sample_ids"):
             self.state.sample_ids = list(res["sample_ids"])
+        # Invalidate prototype bank and undo snapshots after embedding space adaptation.
+        self.state.prototype_bank = None
+        self.state.undo_stack = []
 
         guard_summary = self._format_guard_metrics(guard)
         status = "Adapted" if res.get("adapted") else "Rolled back by AdaptGuard"
@@ -539,9 +639,11 @@ class SproutlyUIController:
         audit_sample_size: int | None = None,
         max_rounds: int | None = None,
     ) -> BloomConfig:
-        cfg = BloomConfig()
+        cfg = _load_default_bloom_config()
         if tau_sim is not None:
             cfg.tau_sim = float(tau_sim)
+            cfg.tau_min = min(cfg.tau_min, cfg.tau_sim)
+            cfg.tau_max = max(cfg.tau_max, cfg.tau_sim)
         if tau_margin is not None:
             cfg.tau_margin = float(tau_margin)
         if rho is not None:
@@ -621,10 +723,30 @@ class SproutlyUIController:
                 update_mode=cfg.prototype_update_mode,
                 ema_momentum=cfg.ema_momentum,
             )
-            bank.init_anchors(self.state.embeddings, self.state.sample_ids, self.state.seed_labels)
+            anchor_labels: dict[str, list[str]] = {
+                sid: list(lbls) for sid, lbls in self.state.seed_labels.items() if lbls
+            }
+            for sid, asn in self.state.assignments.items():
+                if asn.status == "reviewed" and asn.labels:
+                    anchor_labels[sid] = list(asn.labels)
+            bank.init_anchors(self.state.embeddings, self.state.sample_ids, anchor_labels)
+
+            # Re-populate dynamic prototypes from committed auto assignments if mid-session.
+            sid_to_idx = {sid: idx for idx, sid in enumerate(self.state.sample_ids)}
+            auto_by_class: dict[str, list[int]] = {}
+            for sid, asn in self.state.assignments.items():
+                if asn.status == "auto" and asn.labels and sid in sid_to_idx:
+                    for lbl in asn.labels:
+                        if lbl in bank.classes:
+                            auto_by_class.setdefault(lbl, []).append(sid_to_idx[sid])
+            for cls_name, idx_list in auto_by_class.items():
+                if idx_list:
+                    bank.update_dynamic(cls_name, self.state.embeddings[idx_list])
+
             self.state.prototype_bank = bank
-            self.state.tau_sim_current = cfg.tau_sim
-            self.state.consecutive_rollbacks = 0
+            if self.state.current_round == 0 and self.state.last_input_tau_sim is None:
+                self.state.tau_sim_current = cfg.tau_sim
+                self.state.consecutive_rollbacks = 0
         return self.state.prototype_bank
 
     def step_bloom_round(
@@ -639,7 +761,7 @@ class SproutlyUIController:
         audit_mode: Literal["auto_approve", "queue_for_review"] = "auto_approve",
         audit_callback: Callable[[list[LabelAssignment], int], tuple[list[LabelAssignment], float] | list[LabelAssignment]] | None = None,
     ) -> dict[str, Any]:
-        """Execute one incremental Bloom round with clustering, audit, and rollback guard."""
+        """Execute one incremental Bloom round via BloomEngine.step_round()."""
         err = self._ensure_ready_for_bloom()
         if err:
             return self._error_payload(err)
@@ -656,14 +778,43 @@ class SproutlyUIController:
         assert self.state.embeddings is not None
         assert self.state.session_store is not None
 
-        if self.state.prototype_bank is None:
-            self.state.tau_sim_current = cfg.tau_sim
+        # Ensure every sample_id has a valid initial assignment entry before step_round().
+        for sid in self.state.sample_ids:
+            if sid not in self.state.assignments:
+                if sid in self.state.seed_labels and self.state.seed_labels[sid]:
+                    self.state.assignments[sid] = LabelAssignment(
+                        sample_id=sid,
+                        labels=list(self.state.seed_labels[sid]),
+                        source="human",
+                        round_idx=0,
+                        confidence=1.0,
+                        status="seed",
+                    )
+                else:
+                    self.state.assignments[sid] = LabelAssignment(
+                        sample_id=sid,
+                        labels=[],
+                        source="init",
+                        round_idx=0,
+                        confidence=0.0,
+                        status="unknown",
+                    )
+
+        # Honor interactive user edits to tau_sim on any round while preserving adaptive steps.
+        if tau_sim is not None:
+            req_tau = float(tau_sim)
+            if self.state.last_input_tau_sim is None or (
+                abs(req_tau - self.state.last_input_tau_sim) > 1e-9
+                and abs(req_tau - self.state.tau_sim_current) > 1e-9
+            ):
+                self.state.tau_sim_current = req_tau
+            self.state.last_input_tau_sim = req_tau
+
         bank = self._ensure_prototype_bank(cfg)
-        tau_used = self.state.tau_sim_current
+        tau_used = float(self.state.tau_sim_current)
         next_round = self.state.current_round + 1
         total_n = len(self.state.sample_ids)
 
-        # Save snapshot prior to round execution for Undo Round support.
         pre_snapshot = _RoundSnapshot(
             round_idx=self.state.current_round,
             tau_sim=tau_used,
@@ -671,130 +822,6 @@ class SproutlyUIController:
             proto_snapshot=bank.snapshot(),
         )
 
-        # Identify remaining unlabeled / unknown / review_queue sample indices.
-        trusted_statuses = {"seed", "auto", "reviewed"}
-        cand_indices = [
-            idx
-            for idx, sid in enumerate(self.state.sample_ids)
-            if sid not in self.state.assignments or self.state.assignments[sid].status not in trusted_statuses
-        ]
-
-        if not cand_indices:
-            coverage = self._compute_coverage()
-            return {
-                "ok": True,
-                "message": f"No unlabeled candidates left (coverage={coverage:.2%}).",
-                "round_summary": None,
-                "assignments_rows": self.get_assignments_rows(),
-                "review_rows": self.get_review_queue_rows(),
-                "round_rows": self.get_round_rows(),
-            }
-
-        cand_emb = self.state.embeddings[cand_indices]
-        proto_scores = bank.compute_class_scores(cand_emb)
-        classes = list(bank.classes)
-
-        # Blend prototype scores with SecondaryLinearProbe when enabled and fitted.
-        blended_scores = proto_scores
-        if cfg.use_secondary_probe:
-            labeled_indices = [
-                idx
-                for idx, sid in enumerate(self.state.sample_ids)
-                if sid in self.state.assignments
-                and self.state.assignments[sid].status in trusted_statuses
-                and self.state.assignments[sid].labels
-            ]
-            if len(labeled_indices) >= 2:
-                probe = SecondaryLinearProbe(label_mode=self.state.label_mode, seed=cfg.seed)
-                fit_emb = self.state.embeddings[labeled_indices]
-                fit_lbls = [self.state.assignments[self.state.sample_ids[i]].labels for i in labeled_indices]
-                if probe.fit(fit_emb, fit_lbls, classes):
-                    probe_probs = probe.predict_proba(cand_emb)
-                    if probe_probs is not None:
-                        w = float(cfg.probe_weight)
-                        blended_scores = (1.0 - w) * proto_scores + w * probe_probs
-
-        # Candidate selection (single-label vs multi-label).
-        if self.state.label_mode == LabelMode.SINGLE_LABEL:
-            sel_mask, pred_cls, conf = select_candidates_single_label(
-                blended_scores, tau_sim=tau_used, tau_margin=cfg.tau_margin
-            )
-            selected_local = torch.nonzero(sel_mask, as_tuple=False).squeeze(1)
-            pred_tensor = pred_cls[selected_local]
-            conf_tensor = conf[selected_local]
-            proposed_labels_list = [[classes[int(c.item())]] for c in pred_tensor]
-        else:
-            sel_mat, pred_mat, conf_mat = select_candidates_multi_label(
-                blended_scores, tau_sim=tau_used, tau_margin=cfg.tau_margin
-            )
-            row_has_pos = (sel_mat & pred_mat).any(dim=1)
-            selected_local = torch.nonzero(row_has_pos, as_tuple=False).squeeze(1)
-            pred_tensor = pred_mat[selected_local]
-            conf_tensor = conf_mat[selected_local].max(dim=1).values if selected_local.numel() > 0 else torch.empty(0)
-            proposed_labels_list = [
-                [classes[c_i] for c_i, flag in enumerate(row.tolist()) if flag]
-                for row in pred_tensor
-            ]
-
-        accepted_assignments: list[LabelAssignment] = []
-        review_assignments: list[LabelAssignment] = []
-        unknown_assignments: list[LabelAssignment] = []
-
-        selected_set = set(selected_local.tolist())
-        if selected_local.numel() > 0:
-            clusterer = BloomClusterer(min_cluster_size=cfg.min_cluster_size, rho=cfg.rho, seed=cfg.seed)
-            c_res = clusterer.filter_candidates(
-                candidate_embeddings=cand_emb[selected_local],
-                candidate_preds=pred_tensor,
-                candidate_confidences=conf_tensor,
-                num_classes=len(classes),
-                high_conf_threshold=min(cfg.tau_max, tau_used + 0.05),
-                label_mode=self.state.label_mode,
-            )
-            for pos_i, local_i in enumerate(selected_local.tolist()):
-                sid = self.state.sample_ids[cand_indices[local_i]]
-                lbls = proposed_labels_list[pos_i]
-                score_val = float(conf_tensor[pos_i].item())
-                if bool(c_res.accepted_mask[pos_i].item()):
-                    accepted_assignments.append(
-                        LabelAssignment(
-                            sample_id=sid,
-                            labels=lbls,
-                            source="bloom",
-                            round_idx=next_round,
-                            confidence=score_val,
-                            status="auto",
-                        )
-                    )
-                else:
-                    review_assignments.append(
-                        LabelAssignment(
-                            sample_id=sid,
-                            labels=lbls,
-                            source="bloom_cluster_review",
-                            round_idx=next_round,
-                            confidence=score_val,
-                            status="review_queue",
-                        )
-                    )
-
-        # Remaining unselected candidates become unknown.
-        for local_i, global_i in enumerate(cand_indices):
-            if local_i not in selected_set:
-                sid = self.state.sample_ids[global_i]
-                best_score = float(blended_scores[local_i].max().item()) if blended_scores.numel() > 0 else 0.0
-                unknown_assignments.append(
-                    LabelAssignment(
-                        sample_id=sid,
-                        labels=[],
-                        source="bloom",
-                        round_idx=next_round,
-                        confidence=best_score,
-                        status="unknown",
-                    )
-                )
-
-        # Audit accepted candidates via InteractiveCallbackAuditor.
         auditor = self._build_auditor(
             audit_mode=audit_mode,
             sample_size=cfg.audit_sample_size,
@@ -802,101 +829,64 @@ class SproutlyUIController:
             seed=cfg.seed + next_round,
             audit_callback=audit_callback,
         )
-        audited_list, audit_error_rate = auditor.audit(accepted_assignments, next_round)
-        audited_map = {a.sample_id: a for a in audited_list}
+        engine = BloomEngine(cfg, label_mode=self.state.label_mode)
+        prev_log_count = len(self.state.session_store.get_round_summaries(self.state.session_id))
+        step_res = engine.step_round(
+            round_idx=next_round,
+            embeddings=self.state.embeddings,
+            sample_ids=self.state.sample_ids,
+            bank=bank,
+            assignments=self.state.assignments,
+            current_tau_sim=tau_used,
+            auditor=auditor,
+            consecutive_rollbacks=self.state.consecutive_rollbacks,
+            session_store=self.state.session_store,
+            session_id=self.state.session_id,
+        )
 
-        round_assignments: list[LabelAssignment] = []
-        final_accepted_for_proto: dict[str, list[int]] = {c: [] for c in classes}
-        sid_to_global = {sid: idx for idx, sid in enumerate(self.state.sample_ids)}
+        summary: RoundSummary = step_res["summary"]
+        self.state.assignments = dict(step_res["assignments"])
+        self.state.tau_sim_current = float(step_res["next_tau_sim"])
+        self.state.consecutive_rollbacks = int(step_res["consecutive_rollbacks"])
+        self.state.round_summaries = self.state.session_store.get_round_summaries(self.state.session_id)
 
-        for asn in accepted_assignments:
-            final_asn = audited_map.get(asn.sample_id, asn)
-            round_assignments.append(final_asn)
-            if final_asn.status in {"auto", "reviewed"}:
-                for lbl in final_asn.labels:
-                    if lbl in final_accepted_for_proto:
-                        final_accepted_for_proto[lbl].append(sid_to_global[final_asn.sample_id])
-
-        round_assignments.extend(review_assignments)
-        round_assignments.extend(unknown_assignments)
-
-        # Persist round assignments and check rollback threshold.
-        self.state.session_store.save_assignments(next_round, round_assignments, session_id=self.state.session_id)
-
-        rolled_back = audit_error_rate > cfg.eps
-        accepted_count = sum(1 for a in round_assignments if a.status in {"auto", "reviewed"})
-        review_count = sum(1 for a in round_assignments if a.status == "review_queue")
-        unknown_count = sum(1 for a in round_assignments if a.status == "unknown")
-
-        if rolled_back:
-            restored = self.state.session_store.rollback_to_round(
-                self.state.current_round,
-                session_id=self.state.session_id,
-            )
-            bank.restore(pre_snapshot.proto_snapshot or {})
-            self.state.assignments = dict(restored)
-            self.state.consecutive_rollbacks += 1
-            self.state.tau_sim_current = min(cfg.tau_max, tau_used + cfg.tau_step_up)
-            coverage = self._compute_coverage()
-            summary = RoundSummary(
-                round_idx=next_round,
-                accepted_count=0,
-                unknown_count=unknown_count,
-                review_count=review_count,
-                audit_error_rate=float(audit_error_rate),
-                rolled_back=True,
-                tau_sim_used=tau_used,
-                coverage=coverage,
-            )
-            self.state.session_store.log_round(summary, session_id=self.state.session_id)
-            self.state.round_summaries = self.state.session_store.get_round_summaries(self.state.session_id)
+        if step_res.get("stop_reason") == "pool_exhausted" and len(self.state.round_summaries) == prev_log_count:
             return {
                 "ok": True,
-                "message": (
-                    f"Round {next_round} rolled back automatically "
-                    f"(audit_error_rate={audit_error_rate:.2%} > eps={cfg.eps:.2%}). "
-                    f"Tightened tau_sim -> {self.state.tau_sim_current:.3f}."
-                ),
-                "round_summary": summary,
+                "message": f"No unlabeled candidates left (coverage={summary.coverage:.2%}).",
+                "round_summary": None,
+                "tau_sim": self.state.tau_sim_current,
                 "assignments_rows": self.get_assignments_rows(),
                 "review_rows": self.get_review_queue_rows(),
                 "round_rows": self.get_round_rows(),
             }
 
-        # Commit round updates in memory and update dynamic prototypes.
-        for asn in round_assignments:
-            self.state.assignments[asn.sample_id] = asn
-        for cls_name, global_idxs in final_accepted_for_proto.items():
-            if global_idxs:
-                bank.update_dynamic(cls_name, self.state.embeddings[global_idxs])
+        if bool(step_res["rolled_back"]):
+            return {
+                "ok": True,
+                "message": (
+                    f"Round {next_round} rolled back automatically "
+                    f"(audit_error_rate={summary.audit_error_rate:.2%} > eps={cfg.eps:.2%}). "
+                    f"Tightened tau_sim -> {self.state.tau_sim_current:.3f}."
+                ),
+                "round_summary": summary,
+                "tau_sim": self.state.tau_sim_current,
+                "assignments_rows": self.get_assignments_rows(),
+                "review_rows": self.get_review_queue_rows(),
+                "round_rows": self.get_round_rows(),
+            }
 
         self.state.undo_stack.append(pre_snapshot)
         self.state.current_round = next_round
-        self.state.consecutive_rollbacks = 0
-        self.state.tau_sim_current = max(cfg.tau_min, tau_used - cfg.tau_step_down)
-
-        coverage = self._compute_coverage()
-        summary = RoundSummary(
-            round_idx=next_round,
-            accepted_count=accepted_count,
-            unknown_count=unknown_count,
-            review_count=review_count,
-            audit_error_rate=float(audit_error_rate),
-            rolled_back=False,
-            tau_sim_used=tau_used,
-            coverage=coverage,
-        )
-        self.state.session_store.log_round(summary, session_id=self.state.session_id)
-        self.state.round_summaries = self.state.session_store.get_round_summaries(self.state.session_id)
-
         return {
             "ok": True,
             "message": (
-                f"Round {next_round} completed: accepted={accepted_count}, "
-                f"review_queue={review_count}, unknown={unknown_count}, "
-                f"coverage={coverage:.2%} ({total_n} total)."
+                f"Round {next_round} completed: accepted={summary.accepted_count}, "
+                f"review_queue={summary.review_count}, unknown={summary.unknown_count}, "
+                f"coverage={summary.coverage:.2%} ({total_n} total)."
             ),
             "round_summary": summary,
+            "tau_sim": self.state.tau_sim_current,
             "assignments_rows": self.get_assignments_rows(),
             "review_rows": self.get_review_queue_rows(),
             "round_rows": self.get_round_rows(),
@@ -932,11 +922,14 @@ class SproutlyUIController:
         assert self.state.embeddings is not None
         assert self.state.session_store is not None
 
-        # Combine initial seeds and human-reviewed labels as trusted anchors.
+        # Combine initial seeds and human-reviewed labels as trusted anchors before resetting SQLite rounds.
         effective_seeds: dict[str, list[str]] = {k: list(v) for k, v in self.state.seed_labels.items()}
         for sid, asn in self.state.assignments.items():
             if asn.status == "reviewed" and asn.labels:
                 effective_seeds[sid] = list(asn.labels)
+
+        if self.state.session_id is not None:
+            self.state.session_store.rollback_to_round(0, session_id=self.state.session_id)
 
         auditor = self._build_auditor(
             audit_mode=audit_mode,
@@ -957,6 +950,12 @@ class SproutlyUIController:
         self.state.round_summaries = list(result["rounds"])
         completed_rounds = [r.round_idx for r in self.state.round_summaries if not r.rolled_back]
         self.state.current_round = max(completed_rounds) if completed_rounds else 0
+        self.state.tau_sim_current = (
+            float(self.state.round_summaries[-1].tau_sim_used)
+            if self.state.round_summaries
+            else cfg.tau_sim
+        )
+        self.state.last_input_tau_sim = None
         self.state.prototype_bank = None
         self.state.undo_stack = []
 
@@ -968,6 +967,7 @@ class SproutlyUIController:
             ),
             "coverage": float(result["coverage"]),
             "human_cost": int(result["human_cost"]),
+            "tau_sim": self.state.tau_sim_current,
             "assignments_rows": self.get_assignments_rows(),
             "review_rows": self.get_review_queue_rows(),
             "round_rows": self.get_round_rows(),
@@ -979,21 +979,43 @@ class SproutlyUIController:
         if err:
             return self._error_payload(err)
 
-        if self.state.current_round <= 0:
+        assert self.state.session_store is not None
+        db_history = self.state.session_store.export_history(self.state.session_id)
+        db_current_round = int(db_history["session"]["current_round"])
+        effective_round = min(self.state.current_round, db_current_round)
+        if effective_round <= 0:
+            self.state.current_round = db_current_round
+            self.state.round_summaries = self.state.session_store.get_round_summaries(self.state.session_id)
+            self.state.undo_stack = []
             return {
                 "ok": False,
                 "message": "Already at Round 0 (human seeds only). Nothing to undo.",
+                "current_round": self.state.current_round,
                 "assignments_rows": self.get_assignments_rows(),
                 "review_rows": self.get_review_queue_rows(),
                 "round_rows": self.get_round_rows(),
             }
 
-        target_round = self.state.current_round - 1
-        assert self.state.session_store is not None
-        restored = self.state.session_store.rollback_to_round(
-            target_round,
-            session_id=self.state.session_id,
-        )
+        target_round = max(0, min(effective_round - 1, db_current_round))
+        try:
+            restored = self.state.session_store.rollback_to_round(
+                target_round,
+                session_id=self.state.session_id,
+            )
+        except ValueError as exc:
+            refreshed = self.state.session_store.export_history(self.state.session_id)
+            self.state.current_round = int(refreshed["session"]["current_round"])
+            self.state.round_summaries = self.state.session_store.get_round_summaries(self.state.session_id)
+            self.state.assignments = self.state.session_store.get_current_assignments(self.state.session_id)
+            return {
+                "ok": False,
+                "message": f"Undo synchronized to Round {self.state.current_round}: {exc}",
+                "current_round": self.state.current_round,
+                "assignments_rows": self.get_assignments_rows(),
+                "review_rows": self.get_review_queue_rows(),
+                "round_rows": self.get_round_rows(),
+            }
+
         self.state.assignments = dict(restored)
         self.state.current_round = target_round
         self.state.round_summaries = self.state.session_store.get_round_summaries(self.state.session_id)
@@ -1007,11 +1029,13 @@ class SproutlyUIController:
         else:
             # Re-align prototype bank if rounds were executed via Auto Bloom.
             self.state.prototype_bank = None
+        self.state.last_input_tau_sim = None
 
         return {
             "ok": True,
             "message": f"Rolled back to Round {target_round}. Active assignments: {len(self.state.assignments)}.",
             "current_round": target_round,
+            "tau_sim": self.state.tau_sim_current,
             "assignments_rows": self.get_assignments_rows(),
             "review_rows": self.get_review_queue_rows(),
             "round_rows": self.get_round_rows(),
@@ -1073,6 +1097,7 @@ class SproutlyUIController:
             return self._error_payload(f"Unsupported review action: {action}")
 
         self.state.assignments[sid] = updated
+        self.state.prototype_bank = None
         assert self.state.session_store is not None
         self.state.session_store.save_assignments(
             self.state.current_round,
@@ -1185,11 +1210,33 @@ class SproutlyUIController:
         return {
             "ok": False,
             "message": message,
+            "tau_sim": self.state.tau_sim_current,
+            "image_previews": self.get_image_preview_items(),
             "preview_rows": self.get_sample_preview_rows(),
             "assignments_rows": self.get_assignments_rows(),
             "review_rows": self.get_review_queue_rows(),
             "round_rows": self.get_round_rows(),
         }
+
+    def get_image_preview_items(self, limit: int = 12) -> list[tuple[Any, str]]:
+        """Build (image_or_path, caption) pairs for Vision gallery preview."""
+        if self.state.task_name != "image_cls" or not self.state.samples:
+            return []
+        items: list[tuple[Any, str]] = []
+        for s in self.state.samples[:limit]:
+            seeds = ";".join(self.state.seed_labels.get(s.id, []))
+            caption = f"{s.id} ({seeds or 'unlabeled'})"
+            if self.state.synthetic_images is not None and s.id in self.state.synthetic_images:
+                tensor = self.state.synthetic_images[s.id].detach().cpu()
+                if tensor.ndim == 3 and tensor.shape[0] in (1, 3):
+                    rgb = tensor if tensor.shape[0] == 3 else tensor.repeat(3, 1, 1)
+                    arr = (rgb.clamp(0.0, 1.0) * 255.0).to(torch.uint8).permute(1, 2, 0).numpy()
+                    items.append((Image.fromarray(arr, mode="RGB"), caption))
+                continue
+            img_path = Path(s.uri_or_text)
+            if img_path.is_file():
+                items.append((str(img_path), caption))
+        return items
 
     @staticmethod
     def _format_guard_metrics(guard: GuardMetrics | None) -> str:
@@ -1263,23 +1310,33 @@ def build_gradio_app(
     *,
     controller: SproutlyUIController | None = None,
 ) -> Any:
-    """Build the 4-tab Gradio Blocks UI for Sproutly."""
+    """Build the 4-tab Gradio Blocks UI with per-session gr.State isolation."""
     if not HAS_GRADIO or gr is None:
         raise ImportError(
             "gradio is required to build the Sproutly UI. Install with `pip install sproutly[ui]`."
         )
 
-    ctrl = controller or SproutlyUIController(session_dir=session_dir)
-    default_bloom = BloomConfig()
-    default_adapt = AdaptConfig()
+    resolved_session_dir = Path(session_dir) if session_dir is not None else _default_ui_dir()
+    resolved_session_dir.mkdir(parents=True, exist_ok=True)
+    probe_ctrl = controller or SproutlyUIController(session_dir=resolved_session_dir)
+    default_bloom = _load_default_bloom_config()
+    default_adapt = _load_default_adapt_config()
+
+    def _resolve_ctrl(state_ctrl: SproutlyUIController | None) -> SproutlyUIController:
+        if isinstance(state_ctrl, SproutlyUIController):
+            return state_ctrl
+        if controller is not None:
+            return controller
+        return SproutlyUIController(session_dir=resolved_session_dir)
 
     with gr.Blocks(title="Sproutly — Seed-to-Bloom Labeling") as demo:
+        ctrl_state = gr.State(None)
         gr.Markdown("# Sproutly — Local-First Seed-to-Bloom Labeling")
 
         with gr.Tab("1. Data & Hardware Preset"):
             hw_box = gr.Textbox(
                 label="Hardware Profile & Recommended Preset",
-                value=ctrl.get_hardware_summary(),
+                value=probe_ctrl.get_hardware_summary(),
                 interactive=False,
             )
             refresh_hw_btn = gr.Button("Refresh Hardware")
@@ -1304,6 +1361,7 @@ def build_gradio_app(
                 delim_tb = gr.Textbox(label="Multi-label Delimiter", value=";")
             load_btn = gr.Button("Load Dataset & Init Session", variant="primary")
             load_status = gr.Textbox(label="Status", interactive=False)
+            image_gallery = gr.Gallery(label="Sample Image Preview (Vision)", columns=4, height="auto")
             preview_df = gr.Dataframe(
                 headers=["sample_id", "modality", "content", "seeds"],
                 label="Dataset Preview",
@@ -1406,37 +1464,74 @@ def build_gradio_app(
 
             with gr.Row():
                 export_dir_tb = gr.Textbox(
-                    label="Export Directory", value=str(ctrl.state.session_dir / "exports")
+                    label="Export Directory", value=str(resolved_session_dir / "exports")
                 )
                 export_fmt_dd = gr.Dropdown(choices=["csv", "jsonl", "folder"], value="csv", label="Format")
                 export_btn = gr.Button("Export Predictions", variant="secondary")
             export_status = gr.Textbox(label="Export Status", interactive=False)
 
-        # Wire UI callbacks through controller methods.
-        def _on_load(*args: Any) -> tuple[str, list[list[Any]], list[list[Any]], list[list[Any]], list[list[Any]]]:
+        # Wire UI callbacks through per-session controller state.
+        def _on_refresh_hw(state_ctrl: SproutlyUIController | None) -> tuple[SproutlyUIController, str]:
+            ctrl = _resolve_ctrl(state_ctrl)
+            return ctrl, ctrl.get_hardware_summary()
+
+        def _on_load(
+            state_ctrl: SproutlyUIController | None,
+            *args: Any,
+        ) -> tuple[
+            SproutlyUIController,
+            str,
+            list[tuple[Any, str]],
+            list[list[Any]],
+            list[list[Any]],
+            list[list[Any]],
+            list[list[Any]],
+            float,
+        ]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.load_dataset(*args)
             return (
+                ctrl,
                 str(res["message"]),
+                res.get("image_previews", []),
                 res.get("preview_rows", []),
                 res.get("assignments_rows", []),
                 res.get("review_rows", []),
                 res.get("round_rows", []),
+                float(res.get("tau_sim", ctrl.state.tau_sim_current)),
             )
 
-        def _on_add_seed(sid: str, lbls: str) -> tuple[str, list[list[Any]], list[list[Any]]]:
+        def _on_add_seed(
+            state_ctrl: SproutlyUIController | None,
+            sid: str,
+            lbls: str,
+        ) -> tuple[SproutlyUIController, str, list[list[Any]], list[list[Any]]]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.add_seed(sid, lbls)
-            return str(res["message"]), res.get("preview_rows", []), res.get("assignments_rows", [])
+            return ctrl, str(res["message"]), res.get("preview_rows", []), res.get("assignments_rows", [])
 
-        def _on_bulk_seed(bulk: str) -> tuple[str, list[list[Any]], list[list[Any]]]:
+        def _on_bulk_seed(
+            state_ctrl: SproutlyUIController | None,
+            bulk: str,
+        ) -> tuple[SproutlyUIController, str, list[list[Any]], list[list[Any]]]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.apply_bulk_seeds(bulk)
-            return str(res["message"]), res.get("preview_rows", []), res.get("assignments_rows", [])
+            return ctrl, str(res["message"]), res.get("preview_rows", []), res.get("assignments_rows", [])
 
-        def _on_extract() -> str:
-            return str(ctrl.extract_features()["message"])
+        def _on_extract(state_ctrl: SproutlyUIController | None) -> tuple[SproutlyUIController, str]:
+            ctrl = _resolve_ctrl(state_ctrl)
+            return ctrl, str(ctrl.extract_features()["message"])
 
         def _on_adapt(
-            use_lora: bool, objective: str, epochs: float, rank: float, lr: float, smoke: bool
-        ) -> tuple[str, str]:
+            state_ctrl: SproutlyUIController | None,
+            use_lora: bool,
+            objective: str,
+            epochs: float,
+            rank: float,
+            lr: float,
+            smoke: bool,
+        ) -> tuple[SproutlyUIController, str, str]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.run_adapt(
                 use_lora=bool(use_lora),
                 objective=str(objective),
@@ -1445,51 +1540,84 @@ def build_gradio_app(
                 lr=float(lr),
                 smoke_test=bool(smoke),
             )
-            return str(res["message"]), str(res.get("guard_summary", ""))
+            return ctrl, str(res["message"]), str(res.get("guard_summary", ""))
 
-        def _on_step_bloom(*args: Any) -> tuple[str, list[list[Any]], list[list[Any]], list[list[Any]]]:
+        def _on_step_bloom(
+            state_ctrl: SproutlyUIController | None,
+            *args: Any,
+        ) -> tuple[SproutlyUIController, str, list[list[Any]], list[list[Any]], list[list[Any]], float]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.step_bloom_round(*args)
             return (
+                ctrl,
                 str(res["message"]),
                 res.get("round_rows", []),
                 res.get("review_rows", []),
                 res.get("assignments_rows", []),
+                float(res.get("tau_sim", ctrl.state.tau_sim_current)),
             )
 
-        def _on_auto_bloom(*args: Any) -> tuple[str, list[list[Any]], list[list[Any]], list[list[Any]]]:
+        def _on_auto_bloom(
+            state_ctrl: SproutlyUIController | None,
+            *args: Any,
+        ) -> tuple[SproutlyUIController, str, list[list[Any]], list[list[Any]], list[list[Any]], float]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.run_auto_bloom(*args)
             return (
+                ctrl,
                 str(res["message"]),
                 res.get("round_rows", []),
                 res.get("review_rows", []),
                 res.get("assignments_rows", []),
+                float(res.get("tau_sim", ctrl.state.tau_sim_current)),
             )
 
-        def _on_undo() -> tuple[str, list[list[Any]], list[list[Any]], list[list[Any]]]:
+        def _on_undo(
+            state_ctrl: SproutlyUIController | None,
+        ) -> tuple[SproutlyUIController, str, list[list[Any]], list[list[Any]], list[list[Any]], float]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.undo_round()
             return (
+                ctrl,
                 str(res["message"]),
                 res.get("round_rows", []),
                 res.get("review_rows", []),
                 res.get("assignments_rows", []),
+                float(res.get("tau_sim", ctrl.state.tau_sim_current)),
             )
 
-        def _on_review(sid: str, lbls: str, action: str) -> tuple[str, list[list[Any]], list[list[Any]]]:
+        def _on_review(
+            state_ctrl: SproutlyUIController | None,
+            sid: str,
+            lbls: str,
+            action: str,
+        ) -> tuple[SproutlyUIController, str, list[list[Any]], list[list[Any]]]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.submit_review(sid, lbls, action=action)  # type: ignore[arg-type]
-            return str(res["message"]), res.get("review_rows", []), res.get("assignments_rows", [])
+            return ctrl, str(res["message"]), res.get("review_rows", []), res.get("assignments_rows", [])
 
-        def _on_project(method: str) -> tuple[str, str | None]:
+        def _on_project(
+            state_ctrl: SproutlyUIController | None,
+            method: str,
+        ) -> tuple[SproutlyUIController, str, str | None]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.render_projection(method=method)
-            return str(res["message"]), res.get("image_path")
+            return ctrl, str(res["message"]), res.get("image_path")
 
-        def _on_export(out_dir: str, fmt: str) -> str:
+        def _on_export(
+            state_ctrl: SproutlyUIController | None,
+            out_dir: str,
+            fmt: str,
+        ) -> tuple[SproutlyUIController, str]:
+            ctrl = _resolve_ctrl(state_ctrl)
             res = ctrl.export_results(output_dir=out_dir, fmt=fmt)  # type: ignore[arg-type]
-            return str(res["message"])
+            return ctrl, str(res["message"])
 
-        refresh_hw_btn.click(fn=ctrl.get_hardware_summary, inputs=[], outputs=[hw_box])
+        refresh_hw_btn.click(fn=_on_refresh_hw, inputs=[ctrl_state], outputs=[ctrl_state, hw_box])
         load_btn.click(
             fn=_on_load,
             inputs=[
+                ctrl_state,
                 task_dd,
                 mode_dd,
                 source_dd,
@@ -1501,27 +1629,37 @@ def build_gradio_app(
                 delim_tb,
                 syn_count_num,
             ],
-            outputs=[load_status, preview_df, assignments_df, review_df, rounds_df],
+            outputs=[
+                ctrl_state,
+                load_status,
+                image_gallery,
+                preview_df,
+                assignments_df,
+                review_df,
+                rounds_df,
+                tau_sim_num,
+            ],
         )
         add_seed_btn.click(
             fn=_on_add_seed,
-            inputs=[seed_id_tb, seed_lbl_tb],
-            outputs=[seed_status, preview_df, assignments_df],
+            inputs=[ctrl_state, seed_id_tb, seed_lbl_tb],
+            outputs=[ctrl_state, seed_status, preview_df, assignments_df],
         )
         bulk_seed_btn.click(
             fn=_on_bulk_seed,
-            inputs=[bulk_seed_tb],
-            outputs=[seed_status, preview_df, assignments_df],
+            inputs=[ctrl_state, bulk_seed_tb],
+            outputs=[ctrl_state, seed_status, preview_df, assignments_df],
         )
-        extract_btn.click(fn=_on_extract, inputs=[], outputs=[seed_status])
+        extract_btn.click(fn=_on_extract, inputs=[ctrl_state], outputs=[ctrl_state, seed_status])
         adapt_btn.click(
             fn=_on_adapt,
-            inputs=[use_lora_cb, obj_dd, epochs_num, rank_num, lr_num, smoke_cb],
-            outputs=[adapt_status, guard_box],
+            inputs=[ctrl_state, use_lora_cb, obj_dd, epochs_num, rank_num, lr_num, smoke_cb],
+            outputs=[ctrl_state, adapt_status, guard_box],
         )
         step_bloom_btn.click(
             fn=_on_step_bloom,
             inputs=[
+                ctrl_state,
                 tau_sim_num,
                 tau_margin_num,
                 rho_num,
@@ -1531,11 +1669,12 @@ def build_gradio_app(
                 audit_size_num,
                 audit_mode_dd,
             ],
-            outputs=[bloom_status, rounds_df, review_df, assignments_df],
+            outputs=[ctrl_state, bloom_status, rounds_df, review_df, assignments_df, tau_sim_num],
         )
         auto_bloom_btn.click(
             fn=_on_auto_bloom,
             inputs=[
+                ctrl_state,
                 tau_sim_num,
                 tau_margin_num,
                 rho_num,
@@ -1546,20 +1685,28 @@ def build_gradio_app(
                 gr.State(default_bloom.max_rounds),
                 audit_mode_dd,
             ],
-            outputs=[bloom_status, rounds_df, review_df, assignments_df],
+            outputs=[ctrl_state, bloom_status, rounds_df, review_df, assignments_df, tau_sim_num],
         )
         undo_btn.click(
             fn=_on_undo,
-            inputs=[],
-            outputs=[bloom_status, rounds_df, review_df, assignments_df],
+            inputs=[ctrl_state],
+            outputs=[ctrl_state, bloom_status, rounds_df, review_df, assignments_df, tau_sim_num],
         )
         rev_btn.click(
             fn=_on_review,
-            inputs=[rev_id_tb, rev_lbl_tb, rev_act_dd],
-            outputs=[bloom_status, review_df, assignments_df],
+            inputs=[ctrl_state, rev_id_tb, rev_lbl_tb, rev_act_dd],
+            outputs=[ctrl_state, bloom_status, review_df, assignments_df],
         )
-        proj_btn.click(fn=_on_project, inputs=[proj_method_dd], outputs=[proj_status, proj_image])
-        export_btn.click(fn=_on_export, inputs=[export_dir_tb, export_fmt_dd], outputs=[export_status])
+        proj_btn.click(
+            fn=_on_project,
+            inputs=[ctrl_state, proj_method_dd],
+            outputs=[ctrl_state, proj_status, proj_image],
+        )
+        export_btn.click(
+            fn=_on_export,
+            inputs=[ctrl_state, export_dir_tb, export_fmt_dd],
+            outputs=[ctrl_state, export_status],
+        )
 
     return demo
 

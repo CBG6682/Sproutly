@@ -174,6 +174,7 @@ class BloomConfig:
     audit_sample_size: int = 16
     audit_boundary_ratio: float = 0.5
     seed: int = 42
+    anchor_seeds: bool = True
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.tau_min <= self.tau_sim <= self.tau_max <= 1.0):

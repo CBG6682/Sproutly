@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import io
+import itertools
 import json
 import math
+import random
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -130,9 +135,12 @@ def import_image_folder(
     )
     unlabeled_set = {name.lower() for name in unlabeled_dirs}
 
-    iterator = root_path.rglob("*") if recursive else root_path.glob("*")
+    if recursive:
+        candidate_paths: Iterable[Path] = root_path.rglob("*")
+    else:
+        candidate_paths = itertools.chain(root_path.glob("*"), root_path.glob("*/*"))
     image_paths = sorted(
-        p for p in iterator if p.is_file() and p.suffix.lower() in allowed_exts
+        {p for p in candidate_paths if p.is_file() and p.suffix.lower() in allowed_exts}
     )
 
     samples: list[SampleRecord] = []
@@ -230,6 +238,7 @@ def import_tabular(
     rows = _read_tabular_rows(file_path)
     samples: list[SampleRecord] = []
     labels_map: dict[str, list[str]] = {}
+    seen_ids: set[str] = set()
 
     for idx, row in enumerate(rows):
         if text_col not in row:
@@ -237,6 +246,9 @@ def import_tabular(
 
         raw_id = row.get(id_col) if id_col else None
         sample_id = str(raw_id) if raw_id is not None and str(raw_id) != "" else f"row_{idx}"
+        if sample_id in seen_ids:
+            raise ValueError(f"Duplicate sample_id '{sample_id}' found at row {idx} in {file_path}.")
+        seen_ids.add(sample_id)
 
         raw_content = row.get(text_col)
         content = "" if raw_content is None else str(raw_content)
@@ -274,9 +286,117 @@ def import_tabular(
 # HuggingFace Dataset Importer
 
 
+def _stratify_key(raw_val: Any) -> str:
+    """Convert a raw label value into a deterministic stratum key."""
+    if _is_missing_or_unknown(raw_val):
+        return "__unlabeled__"
+    if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        return "__unlabeled__" if raw_val < 0 else f"int:{raw_val}"
+    if isinstance(raw_val, (list, tuple, set)):
+        items = sorted(
+            str(item).strip()
+            for item in raw_val
+            if not _is_missing_or_unknown(item)
+            and not (isinstance(item, int) and not isinstance(item, bool) and item < 0)
+        )
+        return "multi:" + "|".join(items) if items else "__unlabeled__"
+    return f"str:{str(raw_val).strip()}"
+
+
+def _select_sample_indices(
+    total: int,
+    max_samples: int,
+    raw_labels: Sequence[Any] | None,
+    seed: int | None,
+    stratified: bool,
+) -> list[int]:
+    """Select `max_samples` indices using stratified or uniform seeded sampling."""
+    rng = random.Random(seed) if seed is not None else random.Random()
+    if not stratified or raw_labels is None:
+        indices = list(range(total))
+        rng.shuffle(indices)
+        return indices[:max_samples]
+
+    groups: dict[str, list[int]] = {}
+    for idx in range(total):
+        key = _stratify_key(raw_labels[idx])
+        groups.setdefault(key, []).append(idx)
+
+    keys = sorted(groups)
+    rng.shuffle(keys)
+    for key in keys:
+        rng.shuffle(groups[key])
+
+    num_strata = len(keys)
+    if max_samples <= num_strata:
+        selected = [groups[key][0] for key in keys[:max_samples]]
+        rng.shuffle(selected)
+        return selected
+
+    # Guarantee at least 1 sample per stratum, then allocate remainder proportionally.
+    alloc: dict[str, int] = {key: 1 for key in keys}
+    remaining = max_samples - num_strata
+    rem_capacities = {key: len(groups[key]) - 1 for key in keys}
+    total_rem_cap = sum(rem_capacities.values())
+
+    if remaining > 0 and total_rem_cap > 0:
+        exact_shares = {
+            key: (remaining * rem_capacities[key]) / total_rem_cap for key in keys
+        }
+        for key in keys:
+            extra = min(rem_capacities[key], int(math.floor(exact_shares[key])))
+            alloc[key] += extra
+
+        leftover = max_samples - sum(alloc.values())
+        if leftover > 0:
+            by_remainder = sorted(
+                keys,
+                key=lambda k: exact_shares[k] - math.floor(exact_shares[k]),
+                reverse=True,
+            )
+            while leftover > 0:
+                progressed = False
+                for key in by_remainder:
+                    if leftover <= 0:
+                        break
+                    if alloc[key] < len(groups[key]):
+                        alloc[key] += 1
+                        leftover -= 1
+                        progressed = True
+                if not progressed:
+                    break
+
+    selected = []
+    for key in keys:
+        selected.extend(groups[key][: alloc[key]])
+    rng.shuffle(selected)
+    return selected
+
+
+def _build_hf_image_dir(
+    cache_dir: str | Path,
+    dataset_or_name: Any,
+    subset: str | None,
+    split: str,
+) -> Path:
+    """Build an isolated image cache directory scoped by `(dataset, subset, split)`."""
+    if isinstance(dataset_or_name, str):
+        ds_id = dataset_or_name
+    else:
+        info_name = getattr(getattr(dataset_or_name, "info", None), "dataset_name", None)
+        fingerprint = getattr(dataset_or_name, "_fingerprint", None)
+        ds_id = str(info_name or fingerprint or type(dataset_or_name).__name__)
+    scope_payload = f"{ds_id}\x00{subset or ''}\x00{split}"
+    scope_hash = hashlib.sha256(scope_payload.encode("utf-8")).hexdigest()[:12]
+    out_dir = Path(cache_dir) / "hf_images" / scope_hash
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir
+
+
 def import_hf_dataset(
     dataset_or_name: str | Iterable[Mapping[str, Any]],
     split: str = "train",
+    subset: str | None = None,
     text_col: str | None = "text",
     image_col: str | None = None,
     label_col: str | None = "label",
@@ -286,6 +406,8 @@ def import_hf_dataset(
     delimiter: str = ";",
     max_samples: int | None = None,
     cache_dir: str | Path | None = None,
+    seed: int | None = 42,
+    stratified: bool = True,
     **load_kwargs: Any,
 ) -> tuple[list[SampleRecord], dict[str, list[str]]]:
     """Import a HuggingFace dataset object or load one by hub name.
@@ -293,6 +415,7 @@ def import_hf_dataset(
     Args:
         dataset_or_name: Dataset name string or already-loaded iterable of mappings.
         split: Dataset split when loading by name.
+        subset: Optional dataset subset/config name passed to `datasets.load_dataset`.
         text_col: Column containing text content (used when modality is `"text"`).
         image_col: Column containing PIL images or image paths (used for `"image"`).
         label_col: Optional column containing class IDs, strings, or label lists.
@@ -300,13 +423,27 @@ def import_hf_dataset(
         modality: Explicit modality; inferred from `image_col`/`text_col` when `None`.
         label_mode: Single-label or multi-label parsing mode.
         delimiter: Delimiter for multi-label strings.
-        max_samples: Optional cap on imported rows.
+        max_samples: Optional cap on imported rows; uses stratified/seeded sampling when smaller than dataset size.
         cache_dir: Optional directory for HF cache or saving PIL images when needed.
+        seed: Random seed for stratified/shuffled sampling when `max_samples` is applied.
+        stratified: Whether to preserve class proportions when subsampling to `max_samples`.
         **load_kwargs: Extra keyword arguments forwarded to `datasets.load_dataset`.
 
     Returns:
         Tuple of `(samples, labels_map)`.
     """
+    if max_samples is not None:
+        max_samples = int(max_samples)
+        if max_samples < 0:
+            raise ValueError(f"max_samples must be non-negative or None, got {max_samples}")
+        if max_samples == 0:
+            return [], {}
+
+    hf_kwargs = dict(load_kwargs)
+    resolved_subset = subset if subset is not None else hf_kwargs.get("name")
+    if subset is not None and "name" not in hf_kwargs:
+        hf_kwargs["name"] = subset
+
     dataset: Any
     if isinstance(dataset_or_name, str):
         try:
@@ -320,7 +457,7 @@ def import_hf_dataset(
             dataset_or_name,
             split=split,
             cache_dir=str(cache_dir) if cache_dir is not None else None,
-            **load_kwargs,
+            **hf_kwargs,
         )
     else:
         dataset = dataset_or_name
@@ -344,39 +481,103 @@ def import_hf_dataset(
 
     image_out_dir: Path | None = None
     if resolved_modality == "image" and cache_dir is not None:
-        image_out_dir = Path(cache_dir) / "hf_images"
-        image_out_dir.mkdir(parents=True, exist_ok=True)
+        image_out_dir = _build_hf_image_dir(cache_dir, dataset_or_name, resolved_subset, split)
+
+    indexed_rows: Iterable[tuple[int, Mapping[str, Any]]]
+    if max_samples is not None:
+        if hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__"):
+            total = len(dataset)
+            if total > max_samples:
+                raw_labels: Sequence[Any] | None = None
+                if stratified and label_col:
+                    if hasattr(dataset, "column_names"):
+                        if label_col in dataset.column_names:
+                            raw_labels = list(dataset[label_col])
+                    else:
+                        raw_labels = [row.get(label_col) for row in dataset]
+                selected_indices = _select_sample_indices(
+                    total=total,
+                    max_samples=max_samples,
+                    raw_labels=raw_labels,
+                    seed=seed,
+                    stratified=stratified,
+                )
+                if hasattr(dataset, "select"):
+                    indexed_rows = zip(selected_indices, dataset.select(selected_indices))
+                else:
+                    indexed_rows = ((orig_idx, dataset[orig_idx]) for orig_idx in selected_indices)
+            else:
+                indexed_rows = enumerate(dataset)
+        else:
+            if hasattr(dataset, "shuffle") and seed is not None:
+                dataset = dataset.shuffle(seed=seed, buffer_size=max(1000, max_samples * 5))
+            indexed_rows = itertools.islice(enumerate(dataset), max_samples)
+    else:
+        indexed_rows = enumerate(dataset)
 
     samples: list[SampleRecord] = []
     labels_map: dict[str, list[str]] = {}
+    seen_ids: set[str] = set()
 
-    for idx, row in enumerate(dataset):
-        if max_samples is not None and idx >= max_samples:
-            break
-
+    for orig_idx, row in indexed_rows:
         raw_id = row.get(id_col) if id_col else None
-        sample_id = str(raw_id) if raw_id is not None and str(raw_id) != "" else f"hf_{idx}"
+        sample_id = str(raw_id) if raw_id is not None and str(raw_id) != "" else f"hf_{orig_idx}"
+        if sample_id in seen_ids:
+            raise ValueError(f"Duplicate sample_id '{sample_id}' found at index {orig_idx}.")
+        seen_ids.add(sample_id)
 
         metadata: dict[str, Any] = {}
         if resolved_modality == "image":
             col = image_col or "image"
             if col not in row:
-                raise KeyError(f"Missing image column '{col}' at index {idx}")
+                raise KeyError(f"Missing image column '{col}' at index {orig_idx}")
             img_val = row[col]
             if isinstance(img_val, (str, Path)):
                 uri_or_text = str(img_val)
-            else:
-                if image_out_dir is not None and hasattr(img_val, "save"):
-                    img_file = image_out_dir / f"{sample_id}.png"
-                    img_val.convert("RGB").save(img_file)
+            elif image_out_dir is not None:
+                safe_id = (
+                    re.sub(r"[^A-Za-z0-9._-]+", "_", sample_id).strip("._")[:80]
+                    or f"hf_{orig_idx}"
+                )
+                id_hash = hashlib.sha256(sample_id.encode("utf-8")).hexdigest()[:10]
+                img_file = image_out_dir / f"{safe_id}_{id_hash}.png"
+                if isinstance(img_val, Mapping):
+                    img_path = img_val.get("path")
+                    img_bytes = img_val.get("bytes")
+                    if img_path and Path(str(img_path)).is_file():
+                        uri_or_text = str(img_path)
+                    elif img_bytes is not None:
+                        if not img_file.exists():
+                            from PIL import Image
+
+                            with Image.open(io.BytesIO(img_bytes)) as raw_pil:
+                                rgb_img = raw_pil.convert("RGB")
+                                try:
+                                    rgb_img.save(img_file)
+                                finally:
+                                    rgb_img.close()
+                        uri_or_text = str(img_file)
+                    else:
+                        uri_or_text = f"hf://{sample_id}"
+                elif hasattr(img_val, "save"):
+                    if not img_file.exists():
+                        rgb_img = img_val.convert("RGB")
+                        try:
+                            rgb_img.save(img_file)
+                        finally:
+                            rgb_img.close()
+                    if hasattr(img_val, "close"):
+                        img_val.close()
                     uri_or_text = str(img_file)
                 else:
                     uri_or_text = f"hf://{sample_id}"
-                    metadata["pil_image"] = img_val
+            else:
+                uri_or_text = f"hf://{sample_id}"
+                metadata["pil_image"] = img_val
         else:
             col = text_col or "text"
             if col not in row:
-                raise KeyError(f"Missing text column '{col}' at index {idx}")
+                raise KeyError(f"Missing text column '{col}' at index {orig_idx}")
             raw_text = row[col]
             uri_or_text = "" if raw_text is None else str(raw_text)
 

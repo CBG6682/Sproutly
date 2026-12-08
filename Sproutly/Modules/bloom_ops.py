@@ -157,25 +157,24 @@ def select_candidates_multi_label(
     elif num_classes == 1:
         accepted = scores_f >= tau_sim
     else:
-        # Leave-one-out median across non-target classes as a negative reference.
-        eye_mask = ~torch.eye(num_classes, device=scores.device, dtype=torch.bool)
-        other_scores = (
-            scores_f.unsqueeze(1)
-            .expand(num_samples, num_classes, num_classes)[:, eye_mask]
-            .view(num_samples, num_classes, num_classes - 1)
-        )
-        neg_ref = other_scores.median(dim=-1).values
+        # Compute leave-one-out median in O(N * C) memory without [N, C, C-1] allocation.
+        sorted_scores, _ = torch.sort(scores_f, dim=-1)
+        mid = (num_classes - 2) // 2
+        mid_low = sorted_scores[:, mid : mid + 1]
+        mid_high = sorted_scores[:, mid + 1 : mid + 2]
+        neg_ref = torch.where(scores_f <= mid_low, mid_high, mid_low)
         accepted = (scores_f >= tau_sim) & ((scores_f - neg_ref) >= tau_margin)
 
     pred_matrix = accepted.clone()
     return accepted, pred_matrix, scores_f
 
 
-def compute_medoid(embeddings: torch.Tensor) -> torch.Tensor:
+def compute_medoid(embeddings: torch.Tensor, chunk_size: int = 1024) -> torch.Tensor:
     """Compute the L2-normalized cosine medoid from a set of embeddings in FP32.
 
     Args:
         embeddings: Cluster embeddings of shape [M, D] with M >= 1.
+        chunk_size: Row block size for similarity accumulation (O(M * chunk_size) memory).
 
     Returns:
         Medoid embedding of shape [D] with dtype torch.float32.
@@ -184,12 +183,24 @@ def compute_medoid(embeddings: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"embeddings must be 2D [M, D] with M >= 1, got shape {tuple(embeddings.shape)}."
         )
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+
     emb_norm = l2_normalize_fp32(embeddings)
-    if emb_norm.shape[0] == 1:
+    num_samples = emb_norm.shape[0]
+    if num_samples == 1:
         return emb_norm[0]
 
-    sim = emb_norm @ emb_norm.transpose(0, 1)
-    total_sim = sim.sum(dim=-1) - sim.diagonal()
+    # Accumulate row-wise similarity sums in blocks to avoid materializing [M, M].
+    total_sim = torch.empty(num_samples, device=emb_norm.device, dtype=torch.float32)
+    emb_t = emb_norm.transpose(0, 1)
+    for start in range(0, num_samples, chunk_size):
+        end = min(start + chunk_size, num_samples)
+        block_sim = emb_norm[start:end] @ emb_t
+        local_idx = torch.arange(end - start, device=emb_norm.device)
+        self_sim = block_sim[local_idx, start + local_idx]
+        total_sim[start:end] = block_sim.sum(dim=-1) - self_sim
+
     best_idx = torch.argmax(total_sim)
     return emb_norm[best_idx]
 
@@ -221,7 +232,11 @@ def ema_update_prototype(
     return l2_normalize_fp32(blended)
 
 
-def effective_rank_fp32(embeddings: torch.Tensor, eps: float = 1e-12) -> float:
+def effective_rank_fp32(
+    embeddings: torch.Tensor,
+    eps: float = 1e-12,
+    max_samples: int | None = 2048,
+) -> float:
     """Compute effective rank exp(H(p)) of centered embeddings in FP32.
 
     Detects representation collapse when effective rank drops sharply.
@@ -229,6 +244,7 @@ def effective_rank_fp32(embeddings: torch.Tensor, eps: float = 1e-12) -> float:
     Args:
         embeddings: Sample embeddings of shape [N, D].
         eps: Numerical floor for singular values and log stability.
+        max_samples: Optional maximum row count before deterministic subsampling.
 
     Returns:
         Effective rank as a Python float (>= 0.0). Returns 0.0 for empty or
@@ -238,8 +254,18 @@ def effective_rank_fp32(embeddings: torch.Tensor, eps: float = 1e-12) -> float:
         raise ValueError(
             f"embeddings must be 2D [N, D], got shape {tuple(embeddings.shape)}."
         )
+    if max_samples is not None and max_samples <= 0:
+        raise ValueError(f"max_samples must be positive or None, got {max_samples}.")
     if embeddings.shape[0] == 0 or embeddings.shape[1] == 0:
         return 0.0
+
+    # Subsample deterministically to bound SVD memory/time on large datasets.
+    if max_samples is not None and embeddings.shape[0] > max_samples:
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        indices = torch.randperm(embeddings.shape[0], generator=gen)[:max_samples]
+        if embeddings.device.type != "cpu":
+            indices = indices.to(device=embeddings.device)
+        embeddings = embeddings.index_select(0, indices)
 
     x = embeddings.float()
     x_centered = x - x.mean(dim=0, keepdim=True)

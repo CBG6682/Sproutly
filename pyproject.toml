@@ -12,7 +12,6 @@ license = { text = "MIT" }
 dependencies = [
     "torch>=2.1",
     "numpy>=1.24",
-    "pydantic>=2.5",
     "pyyaml>=6.0",
     "safetensors>=0.4",
     "typer>=0.12",
@@ -22,29 +21,35 @@ dependencies = [
     "pillow>=10.0",
     "scikit-learn>=1.4",
     "huggingface_hub>=0.22",
-    "sqlmodel>=0.0.16",
     "psutil>=5.9",
 ]
 
 [project.optional-dependencies]
 vision = [
-    "timm>=0.9",
+    "timm>=0.9,<2.0",
 ]
 nlp = [
-    "transformers>=4.40",
-    "peft>=0.10",
+    "transformers>=4.40,<5.0",
+    "peft>=0.10,<1.0",
     "sentence-transformers>=2.6",
     "datasets>=2.18",
 ]
 ui = [
-    "gradio>=4.20",
+    "gradio>=4.20,<5.0",
+]
+search = [
+    "faiss-cpu>=1.7",
+    "hdbscan>=0.8.33",
+]
+viz = [
+    "umap-learn>=0.5",
 ]
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
 ]
 all = [
-    "sproutly[vision,nlp,ui,dev]",
+    "sproutly[vision,nlp,ui,search,viz,dev]",
 ]
 
 [project.scripts]

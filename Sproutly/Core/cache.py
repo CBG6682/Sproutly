@@ -9,6 +9,7 @@ import math
 import os
 import re
 import struct
+import tempfile
 from array import array
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -40,7 +41,8 @@ def _sanitize_key(key: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", key).strip("_")
     if not cleaned:
         raise ValueError("Cache key must contain at least one alphanumeric character.")
-    return cleaned
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return f"{digest}_{cleaned[:80]}"
 
 
 def _to_2d_float32_list(data: Any) -> list[list[float]]:
@@ -93,7 +95,10 @@ def _save_npy_float32(path: Path, data: Any) -> tuple[int, int]:
             arr = arr[None, :]
         if arr.ndim != 2:
             raise ValueError(f"Expected 2D embeddings array, got shape {arr.shape}.")
-        np.save(path, arr, allow_pickle=False)
+        with path.open("wb") as f:
+            np.save(f, arr, allow_pickle=False)
+            f.flush()
+            os.fsync(f.fileno())
         return int(arr.shape[0]), int(arr.shape[1])
 
     rows = _to_2d_float32_list(data)
@@ -116,6 +121,8 @@ def _save_npy_float32(path: Path, data: Any) -> tuple[int, int]:
             f.write(buf.tobytes())
         else:  # pragma: no cover - defensive on exotic architectures
             f.write(struct.pack(f"<{len(buf)}f", *buf))
+        f.flush()
+        os.fsync(f.fileno())
     return n_rows, n_cols
 
 
@@ -230,21 +237,64 @@ class EmbeddingCache:
         self.embeddings_dir.mkdir(parents=True, exist_ok=True)
         npy_path, meta_path = self._entry_paths(key)
 
-        n_rows, n_cols = _save_npy_float32(npy_path, embeddings)
-        if sample_ids is not None and len(sample_ids) != n_rows:
+        if torch is not None and isinstance(embeddings, torch.Tensor):
+            n_rows_est = 1 if embeddings.ndim == 1 else (int(embeddings.shape[0]) if embeddings.ndim == 2 else -1)
+        elif np is not None and isinstance(embeddings, np.ndarray):
+            n_rows_est = 1 if embeddings.ndim == 1 else (int(embeddings.shape[0]) if embeddings.ndim == 2 else -1)
+        else:
+            rows_preview = _to_2d_float32_list(embeddings)
+            embeddings = rows_preview
+            n_rows_est = len(rows_preview)
+
+        if sample_ids is not None and n_rows_est >= 0 and len(sample_ids) != n_rows_est:
             raise ValueError(
-                f"Length of sample_ids ({len(sample_ids)}) does not match embeddings rows ({n_rows})."
+                f"Length of sample_ids ({len(sample_ids)}) does not match embeddings rows ({n_rows_est})."
             )
 
-        manifest = {
-            "key": key,
-            "shape": [n_rows, n_cols],
-            "dtype": "float32",
-            "sample_ids": list(sample_ids) if sample_ids is not None else [],
-            "metadata": dict(metadata) if metadata is not None else {},
-        }
-        meta_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-        return npy_path
+        npy_fd, tmp_npy_name = tempfile.mkstemp(
+            dir=str(self.embeddings_dir),
+            prefix=f".{npy_path.name}.",
+            suffix=".tmp",
+        )
+        os.close(npy_fd)
+        tmp_npy_path = Path(tmp_npy_name)
+
+        meta_fd, tmp_meta_name = tempfile.mkstemp(
+            dir=str(self.embeddings_dir),
+            prefix=f".{meta_path.name}.",
+            suffix=".tmp",
+        )
+        tmp_meta_path = Path(tmp_meta_name)
+
+        try:
+            n_rows, n_cols = _save_npy_float32(tmp_npy_path, embeddings)
+            if sample_ids is not None and len(sample_ids) != n_rows:
+                raise ValueError(
+                    f"Length of sample_ids ({len(sample_ids)}) does not match embeddings rows ({n_rows})."
+                )
+
+            manifest = {
+                "key": key,
+                "shape": [n_rows, n_cols],
+                "dtype": "float32",
+                "sample_ids": list(sample_ids) if sample_ids is not None else [],
+                "metadata": dict(metadata) if metadata is not None else {},
+            }
+            with os.fdopen(meta_fd, "w", encoding="utf-8") as meta_handle:
+                meta_handle.write(json.dumps(manifest, indent=2, sort_keys=True))
+                meta_handle.flush()
+                os.fsync(meta_handle.fileno())
+            meta_fd = -1
+
+            os.replace(tmp_npy_path, npy_path)
+            os.replace(tmp_meta_path, meta_path)
+            return npy_path
+        except Exception:
+            if meta_fd != -1:
+                os.close(meta_fd)
+            tmp_npy_path.unlink(missing_ok=True)
+            tmp_meta_path.unlink(missing_ok=True)
+            raise
 
     def load(self, key: str, as_torch: bool = False) -> tuple[Any, dict[str, Any]]:
         """Load cached FP32 embeddings and metadata manifest for key."""
@@ -298,7 +348,9 @@ class VectorIndex:
         self._use_faiss = bool(use_faiss and faiss is not None and np is not None)
         self._faiss_index: Any = None
         self._torch_vectors: Any = None
+        self._torch_chunks: list[Any] = []
         self._np_vectors: Any = None
+        self._np_chunks: list[Any] = []
         self._py_vectors: list[list[float]] = []
         self._ids: list[str] = []
 
@@ -328,16 +380,43 @@ class VectorIndex:
         """Clear all indexed vectors and IDs."""
         self._faiss_index = None
         self._torch_vectors = None
+        self._torch_chunks = []
         self._np_vectors = None
+        self._np_chunks = []
         self._py_vectors = []
         self._ids = []
+
+    def _get_torch_vectors(self) -> Any:
+        if self._torch_vectors is None:
+            if len(self._torch_chunks) == 1:
+                self._torch_vectors = self._torch_chunks[0]
+            elif len(self._torch_chunks) > 1:
+                self._torch_vectors = torch.cat(self._torch_chunks, dim=0)
+                self._torch_chunks = [self._torch_vectors]
+        return self._torch_vectors
+
+    def _get_np_vectors(self) -> Any:
+        if self._np_vectors is None:
+            if len(self._np_chunks) == 1:
+                self._np_vectors = self._np_chunks[0]
+            elif len(self._np_chunks) > 1:
+                self._np_vectors = np.concatenate(self._np_chunks, axis=0)
+                self._np_chunks = [self._np_vectors]
+        return self._np_vectors
 
     def add(self, embeddings: Any, ids: Sequence[str] | None = None) -> None:
         """Add L2-normalized FP32 vectors [N, D] to the index."""
         start_idx = self.ntotal
+        id_list = [str(item) for item in ids] if ids is not None else None
+
+        def _validate_ids(n: int) -> None:
+            if id_list is not None and len(id_list) != n:
+                raise ValueError(f"Expected {n} ids, got {len(id_list)}.")
+
         if self._backend == "faiss":
             arr = self._as_np_fp32(embeddings)
             n, d = arr.shape
+            _validate_ids(n)
             if n == 0:
                 return
             self._validate_and_set_dim(d)
@@ -348,92 +427,108 @@ class VectorIndex:
         elif self._backend == "torch":
             tensor = self._as_torch_fp32(embeddings)
             n, d = tensor.shape
+            _validate_ids(n)
             if n == 0:
                 return
             self._validate_and_set_dim(d)
             normed = F.normalize(tensor, p=2, dim=-1, eps=1e-8)
-            self._torch_vectors = (
-                normed if self._torch_vectors is None else torch.cat([self._torch_vectors, normed], dim=0)
-            )
+            self._torch_chunks.append(normed)
+            self._torch_vectors = None
         elif self._backend == "numpy":
             arr = self._as_np_fp32(embeddings)
             n, d = arr.shape
+            _validate_ids(n)
             if n == 0:
                 return
             self._validate_and_set_dim(d)
             normed = self._l2_norm_np(arr)
-            self._np_vectors = (
-                normed if self._np_vectors is None else np.concatenate([self._np_vectors, normed], axis=0)
-            )
+            self._np_chunks.append(normed)
+            self._np_vectors = None
         else:
             rows = _to_2d_float32_list(embeddings)
             n = len(rows)
+            _validate_ids(n)
             if n == 0:
                 return
             d = len(rows[0])
             self._validate_and_set_dim(d)
             self._py_vectors.extend(_l2_normalize_rows_py(rows))
 
-        if ids is not None:
-            if len(ids) != n:
-                raise ValueError(f"Expected {n} ids, got {len(ids)}.")
-            self._ids.extend(str(item) for item in ids)
+        if id_list is not None:
+            self._ids.extend(id_list)
         else:
             self._ids.extend(str(start_idx + i) for i in range(n))
 
-    def search(self, queries: Any, k: int = 5) -> tuple[Any, Any]:
+    def search(self, queries: Any, k: int = 5, query_chunk_size: int = 1024) -> tuple[Any, Any]:
         """Search top-k nearest vectors by FP32 cosine similarity, clamping k <= ntotal."""
+        if query_chunk_size < 1:
+            raise ValueError("query_chunk_size must be >= 1.")
         want_torch = torch is not None and isinstance(queries, torch.Tensor)
-
-        if self._backend == "torch" or want_torch:
-            q_tensor = self._as_torch_fp32(queries)
-            q_count, d = q_tensor.shape
-            if self.ntotal == 0 or k <= 0:
-                return self._empty_result(q_count, want_torch)
-            self._validate_dim(d)
-            k_eff = min(int(k), self.ntotal)
-
-            if self._backend == "faiss":
-                q_np = self._l2_norm_np(q_tensor.numpy())
-                scores_np, idx_np = self._faiss_index.search(q_np, k_eff)
-                return self._format_result(scores_np, idx_np, want_torch)
-
-            q_norm = F.normalize(q_tensor, p=2, dim=-1, eps=1e-8)
-            db = (
-                self._torch_vectors
-                if self._torch_vectors is not None
-                else torch.tensor(self._py_vectors, dtype=torch.float32)
-            )
-            sims = q_norm @ db.to(device=q_norm.device, dtype=torch.float32).T
-            top_scores, top_idx = torch.topk(sims, k=k_eff, dim=-1, largest=True, sorted=True)
-            return self._format_result(top_scores, top_idx, want_torch)
 
         if self._backend == "faiss":
             q_np = self._as_np_fp32(queries)
             q_count, d = q_np.shape
-            if self.ntotal == 0 or k <= 0:
-                return self._empty_result(q_count, False)
+            if self.ntotal == 0 or k <= 0 or q_count == 0:
+                return self._empty_result(q_count, want_torch)
             self._validate_dim(d)
             k_eff = min(int(k), self.ntotal)
-            scores_np, idx_np = self._faiss_index.search(self._l2_norm_np(q_np), k_eff)
-            return self._format_result(scores_np, idx_np, False)
+            q_norm = self._l2_norm_np(q_np)
+            score_chunks: list[Any] = []
+            idx_chunks: list[Any] = []
+            for start in range(0, q_count, query_chunk_size):
+                s_c, i_c = self._faiss_index.search(q_norm[start : start + query_chunk_size], k_eff)
+                score_chunks.append(s_c)
+                idx_chunks.append(i_c)
+            scores_np = np.concatenate(score_chunks, axis=0) if len(score_chunks) > 1 else score_chunks[0]
+            idx_np = np.concatenate(idx_chunks, axis=0) if len(idx_chunks) > 1 else idx_chunks[0]
+            return self._format_result(scores_np, idx_np, want_torch)
+
+        if self._backend == "torch":
+            q_tensor = self._as_torch_fp32(queries)
+            q_count, d = q_tensor.shape
+            if self.ntotal == 0 or k <= 0 or q_count == 0:
+                return self._empty_result(q_count, want_torch)
+            self._validate_dim(d)
+            k_eff = min(int(k), self.ntotal)
+            q_norm = F.normalize(q_tensor, p=2, dim=-1, eps=1e-8)
+            db = self._get_torch_vectors().to(device=q_norm.device, dtype=torch.float32)
+            db_t = db.T
+            score_chunks_t: list[Any] = []
+            idx_chunks_t: list[Any] = []
+            for start in range(0, q_count, query_chunk_size):
+                sims = q_norm[start : start + query_chunk_size] @ db_t
+                s_c, i_c = torch.topk(sims, k=k_eff, dim=-1, largest=True, sorted=True)
+                score_chunks_t.append(s_c)
+                idx_chunks_t.append(i_c)
+            top_scores = torch.cat(score_chunks_t, dim=0) if len(score_chunks_t) > 1 else score_chunks_t[0]
+            top_idx = torch.cat(idx_chunks_t, dim=0) if len(idx_chunks_t) > 1 else idx_chunks_t[0]
+            return self._format_result(top_scores, top_idx, want_torch)
 
         if self._backend == "numpy":
             q_np = self._as_np_fp32(queries)
             q_count, d = q_np.shape
-            if self.ntotal == 0 or k <= 0:
-                return self._empty_result(q_count, False)
+            if self.ntotal == 0 or k <= 0 or q_count == 0:
+                return self._empty_result(q_count, want_torch)
             self._validate_dim(d)
             k_eff = min(int(k), self.ntotal)
-            sims = self._l2_norm_np(q_np) @ self._np_vectors.T
-            order = np.argsort(-sims, axis=-1, kind="stable")[:, :k_eff]
-            top_scores = np.take_along_axis(sims, order, axis=-1).astype(np.float32)
-            return top_scores, order.astype(np.int64)
+            q_norm = self._l2_norm_np(q_np)
+            db_t = self._get_np_vectors().T
+            score_chunks_np: list[Any] = []
+            idx_chunks_np: list[Any] = []
+            for start in range(0, q_count, query_chunk_size):
+                sims = q_norm[start : start + query_chunk_size] @ db_t
+                order = np.argsort(-sims, axis=-1, kind="stable")[:, :k_eff]
+                s_c = np.take_along_axis(sims, order, axis=-1).astype(np.float32)
+                score_chunks_np.append(s_c)
+                idx_chunks_np.append(order.astype(np.int64))
+            top_scores_np = np.concatenate(score_chunks_np, axis=0) if len(score_chunks_np) > 1 else score_chunks_np[0]
+            top_idx_np = np.concatenate(idx_chunks_np, axis=0) if len(idx_chunks_np) > 1 else idx_chunks_np[0]
+            return self._format_result(top_scores_np, top_idx_np, want_torch)
 
         q_rows = _to_2d_float32_list(queries)
         q_count = len(q_rows)
         if self.ntotal == 0 or k <= 0 or q_count == 0:
-            return self._empty_result(q_count, False)
+            return self._empty_result(q_count, want_torch)
         self._validate_dim(len(q_rows[0]))
         k_eff = min(int(k), self.ntotal)
         q_norm = _l2_normalize_rows_py(q_rows)
@@ -449,7 +544,7 @@ class VectorIndex:
             top_k = scored[:k_eff]
             all_scores.append([float(s) for s, _ in top_k])
             all_indices.append([int(i) for _, i in top_k])
-        return all_scores, all_indices
+        return self._format_result(all_scores, all_indices, want_torch)
 
     def search_ids(self, queries: Any, k: int = 5) -> tuple[Any, list[list[str]]]:
         """Search top-k nearest vectors and map returned indices to stored string IDs."""

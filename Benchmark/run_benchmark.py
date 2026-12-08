@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
+import csv
+import gc
 import json
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -25,9 +29,10 @@ from Benchmark.baselines import (
     BaselineRunner,
     sample_k_seeds,
 )
-from Sproutly.Core.hardware import detect_hardware, resolve_amp_dtype
-from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelMode
-from Sproutly.Models.text_backbone import TinySyntheticTextEncoder
+from Sproutly.Core.hardware import HardwareProfile, detect_hardware, resolve_amp_dtype
+from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelMode, SampleRecord
+from Sproutly.Data.importers import import_hf_dataset, import_image_folder, import_tabular
+from Sproutly.Models.text_backbone import TfidfSvdTextBackbone, TinySyntheticTextEncoder
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
@@ -35,23 +40,115 @@ from Sproutly.Utils.repro import load_yaml_config, seed_everything
 from Sproutly.Utils.visualize import plot_benchmark_comparison
 from Sproutly.cli import build_synthetic_smoke_dataset
 
+_DEFAULT_BENCHMARK_DATASETS: dict[str, list[str]] = {
+    "vision": ["cifar10", "eurosat", "dtd"],
+    "text": ["ag_news", "sst2", "banking77"],
+}
 
-def _load_optional_yaml(path: str | Path | None) -> dict[str, Any]:
+_DEFAULT_REAL_BACKBONES: dict[str, str] = {
+    "image_cls": "vit_small_patch14_dinov2.lvd142m",
+    "text_cls": "sentence-transformers/all-MiniLM-L6-v2",
+}
+
+REAL_DATASET_SPECS: dict[str, dict[str, Any]] = {
+    "cifar10": {
+        "hf_name": "uoft-cs/cifar10",
+        "fallback_hf_names": ["cifar10"],
+        "modality": "image",
+        "task_name": "image_cls",
+        "split": "test",
+        "image_col": "img",
+        "label_col": "label",
+    },
+    "eurosat": {
+        "hf_name": "blanchon/EuroSAT_RGB",
+        "fallback_hf_names": ["timm/eurosat-rgb", "tanganke/eurosat"],
+        "modality": "image",
+        "task_name": "image_cls",
+        "split": "train",
+        "image_col": "image",
+        "label_col": "label",
+    },
+    "dtd": {
+        "hf_name": "tanganke/dtd",
+        "fallback_hf_names": ["cansa/Describable-Textures-Dataset-DTD"],
+        "modality": "image",
+        "task_name": "image_cls",
+        "split": "test",
+        "image_col": "image",
+        "label_col": "label",
+    },
+    "ag_news": {
+        "hf_name": "fancyzhx/ag_news",
+        "fallback_hf_names": ["ag_news"],
+        "modality": "text",
+        "task_name": "text_cls",
+        "split": "test",
+        "text_col": "text",
+        "label_col": "label",
+    },
+    "sst2": {
+        "hf_name": "stanfordnlp/sst2",
+        "fallback_hf_names": [],
+        "modality": "text",
+        "task_name": "text_cls",
+        "split": "validation",
+        "text_col": "sentence",
+        "label_col": "label",
+    },
+    "banking77": {
+        "hf_name": "PolyAI/banking77",
+        "fallback_hf_names": ["mteb/banking77"],
+        "modality": "text",
+        "task_name": "text_cls",
+        "split": "test",
+        "text_col": "text",
+        "label_col": "label",
+        "candidate_label_cols": {"mteb/banking77": "label_text"},
+    },
+}
+
+
+def _load_optional_yaml(
+    path: str | Path | None,
+    *,
+    required: bool = False,
+) -> dict[str, Any]:
     if path is None:
         return {}
     p = Path(path)
     if not p.exists():
+        if required:
+            raise FileNotFoundError(f"Configuration file not found: {p}")
         return {}
+    if required:
+        return load_yaml_config(p)
     try:
         return load_yaml_config(p)
-    except Exception:
+    except Exception as exc:
+        warnings.warn(
+            f"Failed to parse optional config '{p}': {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return {}
+
+
+def _is_text_sequence(inputs: Any) -> bool:
+    return (
+        isinstance(inputs, Sequence)
+        and not isinstance(inputs, (str, bytes, bytearray))
+        and len(inputs) > 0
+        and all(isinstance(item, str) for item in inputs)
+    )
 
 
 def _move_inputs_to_device(
     inputs: torch.Tensor | Mapping[str, Any] | Sequence[Any],
     device: torch.device,
 ) -> Any:
+    if _is_text_sequence(inputs):
+        return list(inputs)
     if isinstance(inputs, torch.Tensor):
         return inputs.to(device)
     if isinstance(inputs, Mapping):
@@ -63,6 +160,8 @@ def _move_inputs_to_device(
 
 
 def _infer_batch_size(inputs: torch.Tensor | Mapping[str, Any] | Sequence[Any]) -> int:
+    if _is_text_sequence(inputs):
+        return len(inputs)
     if isinstance(inputs, torch.Tensor):
         return int(inputs.shape[0])
     if isinstance(inputs, Mapping):
@@ -80,6 +179,8 @@ def _forward_model(
     model: nn.Module,
     inputs: torch.Tensor | Mapping[str, Any] | Sequence[Any],
 ) -> Any:
+    if _is_text_sequence(inputs):
+        return model(list(inputs))
     if isinstance(inputs, torch.Tensor):
         return model(inputs)
     if isinstance(inputs, Mapping):
@@ -127,12 +228,22 @@ def measure_step_latency_and_vram(
 
     model = model.to(dev)
     dev_inputs = _move_inputs_to_device(inputs, dev)
+    if (
+        _is_text_sequence(dev_inputs)
+        and hasattr(model, "fit")
+        and not getattr(model, "_is_fitted", True)
+    ):
+        model.fit(list(dev_inputs))
     resolved_batch = int(batch_size) if batch_size is not None else _infer_batch_size(dev_inputs)
     resolved_batch = max(1, resolved_batch)
 
     amp_torch_dtype = resolve_amp_dtype(amp_dtype, dev.type)
     use_amp = is_cuda and amp_torch_dtype is not None
-    scaler = torch.amp.GradScaler("cuda", enabled=is_cuda and amp_torch_dtype == torch.float16)
+    scaler = (
+        torch.amp.GradScaler("cuda", enabled=True)
+        if is_cuda and amp_torch_dtype == torch.float16
+        else None
+    )
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable_params, lr=1e-4) if trainable_params else None
@@ -151,7 +262,7 @@ def measure_step_latency_and_vram(
             out = _forward_model(model, dev_inputs)
             loss = _extract_loss(out, loss_fn)
         if trainable_params and loss.requires_grad:
-            if scaler.is_enabled():
+            if scaler is not None:
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
@@ -174,7 +285,7 @@ def measure_step_latency_and_vram(
             out = _forward_model(model, dev_inputs)
             loss = _extract_loss(out, loss_fn)
         if trainable_params and loss.requires_grad:
-            if scaler.is_enabled():
+            if scaler is not None:
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
@@ -245,10 +356,16 @@ def _aggregate_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
         "peak_vram_mb",
     ]
     available = [c for c in metric_cols if c in raw_df.columns]
-    grouped = raw_df.groupby(["method", "k_seeds"], sort=False)[available].agg(["mean", "std"])
+    group_cols = ["dataset", "method", "k_seeds"] if "dataset" in raw_df.columns else ["method", "k_seeds"]
+    grouped = raw_df.groupby(group_cols, sort=False)[available].agg(["mean", "std"])
     flat_rows: list[dict[str, Any]] = []
-    for (method, k_seeds), row in grouped.iterrows():
-        entry: dict[str, Any] = {"method": method, "k_seeds": int(k_seeds)}
+    for keys, row in grouped.iterrows():
+        if len(group_cols) == 3:
+            ds_name, method, k_seeds = keys
+            entry: dict[str, Any] = {"dataset": ds_name, "method": method, "k_seeds": int(k_seeds)}
+        else:
+            method, k_seeds = keys
+            entry = {"method": method, "k_seeds": int(k_seeds)}
         for col in available:
             mean_val = float(row[(col, "mean")])
             std_val = float(row[(col, "std")]) if pd.notna(row[(col, "std")]) else 0.0
@@ -259,10 +376,396 @@ def _aggregate_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(flat_rows)
 
 
+def _load_benchmark_datasets(cfg_dict: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Resolve configured vision/text dataset lists from benchmark.yaml with defaults."""
+    raw_ds = cfg_dict.get("datasets")
+    if isinstance(raw_ds, Mapping):
+        vision_ds = [str(d) for d in raw_ds.get("vision", _DEFAULT_BENCHMARK_DATASETS["vision"])]
+        text_ds = [str(d) for d in raw_ds.get("text", _DEFAULT_BENCHMARK_DATASETS["text"])]
+        return {"vision": vision_ds, "text": text_ds}
+    return {
+        "vision": list(_DEFAULT_BENCHMARK_DATASETS["vision"]),
+        "text": list(_DEFAULT_BENCHMARK_DATASETS["text"]),
+    }
+
+
+def _resolve_default_backbone(
+    task_name: str,
+    *,
+    is_synthetic: bool,
+    models_cfg: Mapping[str, Any],
+) -> str:
+    """Resolve default synthetic or pretrained backbone name from Configs/models.yaml."""
+    if is_synthetic:
+        return "TinySyntheticViT" if task_name == "image_cls" else "TinySyntheticTextEncoder"
+    section = "vision" if task_name == "image_cls" else "text"
+    tier = "small" if task_name == "image_cls" else "tiny"
+    sec_map = models_cfg.get(section)
+    if isinstance(sec_map, Mapping):
+        entries = sec_map.get(tier) or sec_map.get("tiny")
+        if isinstance(entries, Sequence) and entries:
+            first = entries[0]
+            if isinstance(first, Mapping) and first.get("name"):
+                return str(first["name"])
+    return _DEFAULT_REAL_BACKBONES[task_name]
+
+
+def _infer_tabular_columns(
+    file_path: Path,
+    *,
+    task_name: str,
+    text_col: str | None,
+    label_col: str | None,
+) -> tuple[str, str]:
+    """Auto-detect text/image and label columns from the first row of a tabular file."""
+    columns: list[str] = []
+    suffix = file_path.suffix.lower()
+    try:
+        if suffix == ".csv":
+            with file_path.open("r", encoding="utf-8", newline="") as handle:
+                reader = csv.DictReader(handle)
+                if reader.fieldnames:
+                    columns = [str(c) for c in reader.fieldnames if c is not None]
+        elif suffix == ".jsonl":
+            with file_path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    stripped = line.strip()
+                    if stripped:
+                        obj = json.loads(stripped)
+                        if isinstance(obj, Mapping):
+                            columns = [str(k) for k in obj.keys()]
+                        break
+        elif suffix == ".json":
+            with file_path.open("r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, list) and data and isinstance(data[0], Mapping):
+                columns = [str(k) for k in data[0].keys()]
+    except Exception:
+        columns = []
+
+    col_set = set(columns)
+    if text_col is not None:
+        resolved_text = text_col
+    else:
+        text_candidates = (
+            ("image", "image_path", "img", "path", "uri", "file", "filename", "text")
+            if task_name == "image_cls"
+            else ("text", "sentence", "content", "document", "utterance", "query")
+        )
+        resolved_text = next((c for c in text_candidates if c in col_set), "text")
+
+    if label_col is not None:
+        resolved_label = label_col
+    else:
+        label_candidates = ("label", "labels", "target", "class", "category", "label_text", "y")
+        resolved_label = next((c for c in label_candidates if c in col_set), "label")
+
+    return resolved_text, resolved_label
+
+
+def _load_benchmark_dataset(
+    dataset_name: str,
+    *,
+    task_name: str,
+    label_mode: LabelMode,
+    max_samples: int | None,
+    seed: int,
+    cache_dir: Path | None = None,
+    split: str | None = None,
+    text_col: str | None = None,
+    label_col: str | None = None,
+) -> tuple[list[SampleRecord], dict[str, list[str]], dict[str, torch.Tensor] | None, str]:
+    """Load either synthetic smoke data or a real local/HuggingFace dataset."""
+    if dataset_name == "synthetic":
+        sample_count = int(max_samples or 60)
+        samples, _, ground_truth, synthetic_images = build_synthetic_smoke_dataset(
+            task_name="image_cls" if task_name == "image_cls" else "text_cls",
+            label_mode=label_mode,
+            num_samples=sample_count,
+            seed=seed,
+        )
+        return samples, ground_truth, synthetic_images, "synthetic"
+
+    ds_path = Path(dataset_name)
+    if ds_path.is_dir():
+        samples, ground_truth = import_image_folder(ds_path)
+    elif ds_path.is_file():
+        resolved_text_col, resolved_label_col = _infer_tabular_columns(
+            ds_path,
+            task_name=task_name,
+            text_col=text_col,
+            label_col=label_col,
+        )
+        samples, ground_truth = import_tabular(
+            ds_path,
+            text_col=resolved_text_col,
+            label_col=resolved_label_col,
+            modality="image" if task_name == "image_cls" else "text",
+            label_mode=label_mode,
+        )
+    else:
+        spec = REAL_DATASET_SPECS.get(dataset_name.lower(), {})
+        if spec and spec.get("task_name") and spec["task_name"] != task_name:
+            raise ValueError(
+                f"Dataset '{dataset_name}' belongs to task '{spec['task_name']}', "
+                f"but '--task {task_name}' was requested."
+            )
+        modality = spec.get("modality", "image" if task_name == "image_cls" else "text")
+        resolved_split = split or str(spec.get("split", "test"))
+        image_col = spec.get("image_col")
+        spec_text_col = text_col if text_col is not None else spec.get("text_col")
+        default_label_col = (
+            "label_text"
+            if dataset_name.lower() == "mteb/banking77"
+            else str(spec.get("label_col", "label"))
+        )
+        candidate_label_cols = spec.get("candidate_label_cols", {})
+        candidates = [str(spec.get("hf_name", dataset_name))] + [
+            str(n) for n in spec.get("fallback_hf_names", [])
+        ]
+
+        last_exc: Exception | None = None
+        samples, ground_truth = [], {}
+        for hf_id in candidates:
+            hf_label_col = (
+                label_col
+                if label_col is not None
+                else str(
+                    candidate_label_cols.get(
+                        hf_id,
+                        "label_text" if hf_id.lower() == "mteb/banking77" else default_label_col,
+                    )
+                )
+            )
+            safe_hf = hf_id.replace("/", "__")
+            safe_split = resolved_split.replace("/", "__")
+            hf_cache_dir = (cache_dir / f"{safe_hf}__{safe_split}") if cache_dir is not None else None
+            try:
+                samples, ground_truth = import_hf_dataset(
+                    hf_id,
+                    split=resolved_split,
+                    modality=modality,
+                    image_col=image_col,
+                    text_col=spec_text_col,
+                    label_col=hf_label_col,
+                    label_mode=label_mode,
+                    max_samples=max_samples,
+                    cache_dir=hf_cache_dir,
+                    seed=seed,
+                )
+                last_exc = None
+                break
+            except ImportError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise RuntimeError(
+                f"Failed to load dataset '{dataset_name}' from candidates {candidates}: {last_exc}"
+            ) from last_exc
+
+    labeled_samples = [s for s in samples if s.id in ground_truth and ground_truth[s.id]]
+    if max_samples is not None:
+        labeled_samples = labeled_samples[: int(max_samples)]
+    labeled_ids = {s.id for s in labeled_samples}
+    filtered_gt = {sid: list(ground_truth[sid]) for sid in labeled_ids if sid in ground_truth}
+    if not labeled_samples:
+        raise ValueError(f"Loaded dataset '{dataset_name}' contains 0 labeled samples.")
+    return labeled_samples, filtered_gt, None, dataset_name
+
+
+def _infer_vision_image_size(backbone: Any, preferred_size: int = 224) -> tuple[int, int]:
+    """Infer spatial (H, W) expected by a vision backbone, preferring 224x224 for dynamic ViTs."""
+    inner = getattr(backbone, "model", None)
+    patch_embed = getattr(inner, "patch_embed", None)
+
+    raw_ps = getattr(backbone, "patch_size", None)
+    if raw_ps is None and patch_embed is not None:
+        raw_ps = getattr(patch_embed, "patch_size", None)
+    if isinstance(raw_ps, (tuple, list)) and raw_ps:
+        patch_size = int(raw_ps[0])
+    elif raw_ps is not None:
+        patch_size = int(raw_ps)
+    else:
+        patch_size = 0
+
+    has_dynamic = bool(
+        getattr(backbone, "dynamic_img_size", False)
+        or getattr(inner, "dynamic_img_size", False)
+        or getattr(patch_embed, "dynamic_img_size", False)
+        or (patch_embed is not None and getattr(patch_embed, "strict_img_size", True) is False)
+    )
+    pref = max(1, int(preferred_size))
+    if has_dynamic and patch_size > 0 and pref % patch_size == 0:
+        return (pref, pref)
+
+    for attr in ("default_cfg", "pretrained_cfg"):
+        cfg = getattr(inner, attr, None)
+        if isinstance(cfg, Mapping):
+            inp = cfg.get("input_size")
+            if isinstance(inp, (tuple, list)) and len(inp) == 3:
+                return (int(inp[1]), int(inp[2]))
+    return (pref, pref)
+
+
+def _lookup_model_spec(
+    models_cfg: Mapping[str, Any],
+    task_name: str,
+    backbone_name: str,
+) -> dict[str, Any]:
+    """Look up model metadata (pooling, max_length, mlm_capable) in Configs/models.yaml."""
+    section = "vision" if task_name == "image_cls" else "text"
+    sec_map = models_cfg.get(section)
+    if not isinstance(sec_map, Mapping):
+        return {}
+    for entries in sec_map.values():
+        if isinstance(entries, Mapping) and entries.get("name") == backbone_name:
+            return dict(entries)
+        if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)):
+            for item in entries:
+                if isinstance(item, Mapping) and item.get("name") == backbone_name:
+                    return dict(item)
+    return {}
+
+
+def _clone_backbone_for_timing(backbone: Any) -> Any | None:
+    """Create an isolated backbone copy for timing without mutating caller weights."""
+    if backbone is None:
+        return None
+    bb_tok = getattr(backbone, "tokenizer", None)
+    bb_seg = getattr(backbone, "word_segmenter", None)
+    if hasattr(backbone, "tokenizer"):
+        backbone.tokenizer = None
+    if hasattr(backbone, "word_segmenter"):
+        backbone.word_segmenter = None
+    try:
+        return copy.deepcopy(backbone)
+    except Exception:
+        return None
+    finally:
+        if hasattr(backbone, "tokenizer"):
+            backbone.tokenizer = bb_tok
+        if hasattr(backbone, "word_segmenter"):
+            backbone.word_segmenter = bb_seg
+
+
+def _build_task_and_timing_inputs(
+    *,
+    task_name: str,
+    mode: LabelMode,
+    backbone_name: str,
+    samples: Sequence[SampleRecord],
+    synthetic_images: Mapping[str, torch.Tensor] | None,
+    hw_device: str,
+    hw_amp_dtype: str,
+    hw_batch_size: int,
+    adapt_cfg: AdaptConfig,
+    is_synthetic: bool,
+    hardware: HardwareProfile | None = None,
+    model_spec: Mapping[str, Any] | None = None,
+    preferred_image_size: int = 224,
+    preferred_max_length: int = 256,
+) -> tuple[Any, Any, Any]:
+    """Build TaskPlugin, active backbone, and dummy timing inputs for latency/VRAM measurement."""
+    spec = dict(model_spec or {})
+    batch_sz = min(max(1, hw_batch_size), max(1, len(samples)))
+    timing_bs = min(4, max(1, len(samples)))
+
+    if task_name == "image_cls":
+        if backbone_name == "TinySyntheticViT":
+            init_backbone: Any = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+            img_size = (32, 32)
+        else:
+            init_backbone = None
+            img_size = (int(preferred_image_size), int(preferred_image_size))
+
+        task = ImageClassificationTask(
+            label_mode=mode,
+            backbone=init_backbone,
+            backbone_name=backbone_name,
+            image_size=img_size,
+            batch_size=batch_sz,
+            device=hw_device,
+            amp_dtype=hw_amp_dtype,
+            synthetic_images=synthetic_images,
+            allow_synthetic_fallback=is_synthetic,
+            hardware=hardware,
+        )
+        active_backbone = task.backbone
+        if spec.get("pool_mode") and hasattr(active_backbone, "pool_mode"):
+            active_backbone.pool_mode = str(spec["pool_mode"])
+        if backbone_name != "TinySyntheticViT":
+            img_size = _infer_vision_image_size(active_backbone, preferred_size=preferred_image_size)
+            task.image_size = img_size
+        patch_size = int(getattr(active_backbone, "patch_size", 16))
+        in_chans = int(getattr(active_backbone, "in_chans", 3))
+        adapt_cfg.vision.patch_size = patch_size
+        timing_inputs: Any = torch.randn(timing_bs, in_chans, img_size[0], img_size[1])
+        return task, active_backbone, timing_inputs
+
+    if task_name == "text_cls":
+        if backbone_name == "TinySyntheticTextEncoder":
+            max_len = int(spec.get("max_length", 64))
+            init_backbone = TinySyntheticTextEncoder(vocab_size=256, embed_dim=64, max_length=max_len)
+        else:
+            init_backbone = None
+            max_len = int(spec.get("max_length", preferred_max_length))
+
+        if spec.get("mlm_capable") is False and adapt_cfg.nlp.objective.lower() == "mlm":
+            adapt_cfg.nlp.objective = "simcse"
+
+        task = TextClassificationTask(
+            label_mode=mode,
+            backbone=init_backbone,
+            backbone_name=backbone_name,
+            max_length=max_len,
+            batch_size=batch_sz,
+            device=hw_device,
+            amp_dtype=hw_amp_dtype,
+            hardware=hardware,
+        )
+        active_backbone = task.backbone
+        if spec.get("pooling") and hasattr(active_backbone, "pooling"):
+            active_backbone.pooling = str(spec["pooling"])
+        if isinstance(active_backbone, TfidfSvdTextBackbone) or backbone_name == "TfidfSvdTextBackbone":
+            sample_texts = [s.uri_or_text for s in samples[:timing_bs]] or ["sample text"]
+            if hasattr(active_backbone, "fit") and not getattr(active_backbone, "_is_fitted", False):
+                fit_texts = [s.uri_or_text for s in samples] or sample_texts
+                active_backbone.fit(fit_texts)
+            timing_inputs = sample_texts
+            return task, active_backbone, timing_inputs
+
+        vocab_size = int(getattr(active_backbone, "vocab_size", 256))
+        seq_len = min(64, int(getattr(active_backbone, "max_length", max_len)))
+        timing_inputs = {
+            "input_ids": torch.randint(0, vocab_size, (timing_bs, seq_len), dtype=torch.long),
+            "attention_mask": torch.ones((timing_bs, seq_len), dtype=torch.long),
+        }
+        return task, active_backbone, timing_inputs
+
+    raise ValueError(f"Unsupported task_name '{task_name}'. Expected 'image_cls' or 'text_cls'.")
+
+
+def _flush_benchmark_outputs(
+    *,
+    raw_rows: Sequence[Mapping[str, Any]],
+    out_dir: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Persist benchmark_raw.csv and benchmark_summary.csv incrementally."""
+    raw_df = pd.DataFrame(raw_rows)
+    summary_df = _aggregate_summary(raw_df)
+    raw_df.to_csv(out_dir / "benchmark_raw.csv", index=False)
+    summary_df.to_csv(out_dir / "benchmark_summary.csv", index=False)
+    return raw_df, summary_df
+
+
 def run_benchmark(
     *,
     task_name: str = "image_cls",
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+    dataset: str | None = None,
+    backbone_name: str | None = None,
+    dataset_split: str | None = None,
     config_path: str | Path | None = None,
     bloom_config_path: str | Path | None = None,
     adapt_config_path: str | Path | None = None,
@@ -270,199 +773,300 @@ def run_benchmark(
     random_seeds: Sequence[int] | None = None,
     baselines: Sequence[str] | None = None,
     run_ablation_study: bool = True,
-    output_dir: str | Path = "Docs/Results",
-    assets_dir: str | Path = "Assets",
+    output_dir: str | Path | None = None,
+    assets_dir: str | Path | None = None,
     smoke_test: bool = False,
     num_samples: int | None = None,
+    text_col: str | None = None,
+    label_col: str | None = None,
 ) -> dict[str, Any]:
     """Execute full B0-B8 benchmark, timing/VRAM measurement, ablation, and plotting."""
     hw = detect_hardware()
-    cfg_dict = _load_optional_yaml(config_path or (_PROJECT_ROOT / "Configs" / "benchmark.yaml"))
-    bloom_dict = _load_optional_yaml(bloom_config_path or (_PROJECT_ROOT / "Configs" / "bloom.yaml"))
-    adapt_dict = _load_optional_yaml(adapt_config_path or (_PROJECT_ROOT / "Configs" / "adapt.yaml"))
+    cfg_dict = _load_optional_yaml(
+        config_path if config_path is not None else (_PROJECT_ROOT / "Configs" / "benchmark.yaml"),
+        required=config_path is not None,
+    )
+    models_cfg = _load_optional_yaml(_PROJECT_ROOT / "Configs" / "models.yaml")
+    presets_cfg = _load_optional_yaml(_PROJECT_ROOT / "Configs" / "presets.yaml")
+    bloom_dict = _load_optional_yaml(
+        bloom_config_path if bloom_config_path is not None else (_PROJECT_ROOT / "Configs" / "bloom.yaml"),
+        required=bloom_config_path is not None,
+    )
+    adapt_dict = _load_optional_yaml(
+        adapt_config_path if adapt_config_path is not None else (_PROJECT_ROOT / "Configs" / "adapt.yaml"),
+        required=adapt_config_path is not None,
+    )
 
     bloom_cfg = BloomConfig.from_dict(bloom_dict) if bloom_dict else BloomConfig()
     adapt_cfg = AdaptConfig.from_dict(adapt_dict) if adapt_dict else AdaptConfig()
     mode = label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
 
+    presets_map = presets_cfg.get("presets", {}) if isinstance(presets_cfg, Mapping) else {}
+    preset_entry = presets_map.get(hw.recommended_preset, {}) if isinstance(presets_map, Mapping) else {}
+    preferred_image_size = int(preset_entry.get("image_size", 224))
+    preferred_max_length = int(preset_entry.get("max_length", 256))
+
+    configured_datasets = _load_benchmark_datasets(cfg_dict)
+    task_datasets = configured_datasets["vision" if task_name == "image_cls" else "text"]
+
     if smoke_test:
         k_list = list(k_seeds_list) if k_seeds_list is not None else [2]
         seed_list = list(random_seeds) if random_seeds is not None else [42]
         baseline_list = list(baselines) if baselines is not None else list(SUPPORTED_BASELINES)
-        sample_count = int(num_samples or 24)
+        sample_count: int | None = int(num_samples or 24)
         timing_cfg = {"warmup_steps": 2, "num_iters": 3}
         # Relax cluster threshold slightly on tiny smoke sets so Bloom rounds exercise clustering.
         bloom_cfg.min_cluster_size = min(bloom_cfg.min_cluster_size, 3)
         bloom_cfg.audit_sample_size = min(bloom_cfg.audit_sample_size, 6)
         bloom_cfg.max_rounds = min(bloom_cfg.max_rounds, 4)
+        target_datasets = [dataset or "synthetic"]
+        warnings.warn(
+            "Running SYNTHETIC SMOKE-TEST (--smoke-test). Results are synthetic sanity checks, "
+            "NOT real experimental benchmarks.",
+            UserWarning,
+            stacklevel=2,
+        )
+        print(
+            "[WARNING] Running SYNTHETIC SMOKE-TEST (--smoke-test): results use synthetic "
+            "data and tiny encoders and must NOT be reported as experimental benchmarks.",
+            file=sys.stderr,
+        )
     else:
         k_list = list(k_seeds_list or cfg_dict.get("k_seeds", [1, 3, 5, 10]))
         seed_list = list(random_seeds or cfg_dict.get("random_seeds", [42, 43, 44, 45, 46]))
         baseline_list = list(baselines or cfg_dict.get("baselines", list(SUPPORTED_BASELINES)))
-        sample_count = int(num_samples or 60)
+        sample_count = int(num_samples) if num_samples is not None else None
         timing_cfg = cfg_dict.get("timing", {"warmup_steps": 5, "num_iters": 20})
+        if dataset is None:
+            target_datasets = [task_datasets[0]]
+        elif dataset.strip().lower() == "all":
+            target_datasets = list(task_datasets)
+        else:
+            target_datasets = [dataset]
 
-    out_dir = Path(output_dir)
+    output_cfg = cfg_dict.get("output") if isinstance(cfg_dict.get("output"), Mapping) else {}
+    out_dir = Path(output_dir if output_dir is not None else output_cfg.get("results_dir", "Docs/Results"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    asset_dir = Path(assets_dir)
+    asset_dir = Path(assets_dir if assets_dir is not None else output_cfg.get("assets_dir", "Assets"))
     asset_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Build task + synthetic evaluation dataset (or local synthetic benchmark fixture).
-    if task_name == "image_cls":
-        samples, _, ground_truth, synthetic_images = build_synthetic_smoke_dataset(
-            task_name="image_cls",
-            label_mode=mode,
-            num_samples=sample_count,
-            seed=seed_list[0],
-        )
-        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
-        task = ImageClassificationTask(
-            label_mode=mode,
-            backbone=backbone,
-            backbone_name="TinySyntheticViT",
-            image_size=(32, 32),
-            batch_size=min(16, sample_count),
-            device=hw.device,
-            amp_dtype=hw.amp_dtype,
-            synthetic_images=synthetic_images,
-            allow_synthetic_fallback=True,
-        )
-        adapt_cfg.vision.patch_size = 8
-        timing_inputs: Any = torch.randn(4, 3, 32, 32)
-        embeddings, sample_ids = task.featurize(samples, synthetic_images=synthetic_images)
-    elif task_name == "text_cls":
-        samples, _, ground_truth, synthetic_images = build_synthetic_smoke_dataset(
-            task_name="text_cls",
-            label_mode=mode,
-            num_samples=sample_count,
-            seed=seed_list[0],
-        )
-        backbone = TinySyntheticTextEncoder(vocab_size=256, embed_dim=64, max_length=64)
-        task = TextClassificationTask(
-            label_mode=mode,
-            backbone=backbone,
-            backbone_name="TinySyntheticTextEncoder",
-            max_length=64,
-            batch_size=min(16, sample_count),
-            device=hw.device,
-            amp_dtype=hw.amp_dtype,
-        )
-        timing_inputs = {
-            "input_ids": torch.randint(0, 256, (4, 32), dtype=torch.long),
-            "attention_mask": torch.ones((4, 32), dtype=torch.long),
-        }
-        embeddings, sample_ids = task.featurize(samples)
-    else:
-        raise ValueError(f"Unsupported task_name '{task_name}'. Expected 'image_cls' or 'text_cls'.")
-
-    # 2. Measure step latency & peak VRAM (Train & Inference separated).
-    timing_metrics = measure_step_latency_and_vram(
-        backbone,
-        timing_inputs,
-        device=hw.device,
-        amp_dtype=hw.amp_dtype,
-        warmup_steps=int(timing_cfg.get("warmup_steps", 5)),
-        num_iters=int(timing_cfg.get("num_iters", 20)),
-    )
-
-    # 3. Run baselines B0-B8 across k_seeds and random_seeds.
-    runner = BaselineRunner(label_mode=mode, bloom_cfg=bloom_cfg, adapt_cfg=adapt_cfg)
     raw_rows: list[dict[str, Any]] = []
+    ablation_frames: list[pd.DataFrame] = []
+    timing_by_dataset: dict[str, dict[str, float]] = {}
+    used_backbones: list[str] = []
 
-    for k in k_list:
-        for seed in seed_list:
-            seed_everything(int(seed))
-            k_seeds_map = sample_k_seeds(sample_ids, ground_truth, k=int(k), seed=int(seed), label_mode=mode)
-            results = runner.run_all(
+    for ds_item in target_datasets:
+        is_synth_ds = smoke_test or ds_item.strip().lower() == "synthetic"
+        resolved_backbone = backbone_name or _resolve_default_backbone(
+            task_name,
+            is_synthetic=is_synth_ds,
+            models_cfg=models_cfg,
+        )
+        used_backbones.append(resolved_backbone)
+        model_spec = _lookup_model_spec(models_cfg, task_name, resolved_backbone)
+
+        samples, ground_truth, synthetic_images, ds_label = _load_benchmark_dataset(
+            "synthetic" if is_synth_ds else ds_item,
+            task_name=task_name,
+            label_mode=mode,
+            max_samples=sample_count,
+            seed=seed_list[0],
+            cache_dir=out_dir / "hf_cache" / ds_item,
+            split=dataset_split,
+            text_col=text_col,
+            label_col=label_col,
+        )
+
+        ds_adapt_cfg = copy.deepcopy(adapt_cfg).resolve_with_hardware(hw)
+        task, active_backbone, timing_inputs = _build_task_and_timing_inputs(
+            task_name=task_name,
+            mode=mode,
+            backbone_name=resolved_backbone,
+            samples=samples,
+            synthetic_images=synthetic_images,
+            hw_device=hw.device,
+            hw_amp_dtype=hw.amp_dtype,
+            hw_batch_size=hw.batch_size,
+            adapt_cfg=ds_adapt_cfg,
+            is_synthetic=is_synth_ds,
+            hardware=hw,
+            model_spec=model_spec,
+            preferred_image_size=preferred_image_size,
+            preferred_max_length=preferred_max_length,
+        )
+
+        if task_name == "image_cls" and synthetic_images is not None:
+            embeddings, sample_ids = task.featurize(samples, synthetic_images=synthetic_images)
+        else:
+            embeddings, sample_ids = task.featurize(samples)
+
+        # Measure step latency & peak VRAM on an isolated backbone copy; snapshot/restore if un-cloneable.
+        timing_backbone = _clone_backbone_for_timing(active_backbone)
+        if timing_backbone is not None:
+            try:
+                timing_metrics = measure_step_latency_and_vram(
+                    timing_backbone,
+                    timing_inputs,
+                    device=hw.device,
+                    amp_dtype=hw.amp_dtype,
+                    warmup_steps=int(timing_cfg.get("warmup_steps", 5)),
+                    num_iters=int(timing_cfg.get("num_iters", 20)),
+                )
+            finally:
+                del timing_backbone
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        else:
+            cpu_snapshot = {
+                k: v.detach().cpu().clone() for k, v in active_backbone.state_dict().items()
+            }
+            try:
+                timing_metrics = measure_step_latency_and_vram(
+                    active_backbone,
+                    timing_inputs,
+                    device=hw.device,
+                    amp_dtype=hw.amp_dtype,
+                    warmup_steps=int(timing_cfg.get("warmup_steps", 5)),
+                    num_iters=int(timing_cfg.get("num_iters", 20)),
+                )
+            finally:
+                if cpu_snapshot:
+                    active_backbone.load_state_dict(cpu_snapshot)
+                active_backbone.eval()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        timing_by_dataset[ds_label] = timing_metrics
+
+        # Run baselines B0-B8 across k_seeds and random_seeds with incremental CSV persistence.
+        runner = BaselineRunner(label_mode=mode, bloom_cfg=bloom_cfg, adapt_cfg=ds_adapt_cfg)
+        for k in k_list:
+            for seed in seed_list:
+                seed_everything(int(seed))
+                k_seeds_map = sample_k_seeds(
+                    sample_ids, ground_truth, k=int(k), seed=int(seed), label_mode=mode
+                )
+                results = runner.run_all(
+                    embeddings=embeddings,
+                    sample_ids=sample_ids,
+                    ground_truth=ground_truth,
+                    seed_labels=k_seeds_map,
+                    baselines=baseline_list,
+                    task=task,
+                    samples=samples,
+                    synthetic_images=synthetic_images,
+                    seed=int(seed),
+                    smoke_test=smoke_test,
+                )
+                for res in results:
+                    m = res["metrics"]
+                    extra = res.get("extra", {})
+                    raw_rows.append(
+                        {
+                            "dataset": ds_label,
+                            "backbone": resolved_backbone,
+                            "is_synthetic_smoke": bool(is_synth_ds),
+                            "task": task_name,
+                            "label_mode": mode.value,
+                            "method": res["method"],
+                            "k_seeds": int(k),
+                            "seed": int(seed),
+                            "accuracy": float(m["accuracy"]),
+                            "macro_f1": float(m["macro_f1"]),
+                            "micro_f1": float(m["micro_f1"]),
+                            "coverage": float(m["coverage"]),
+                            "auto_accuracy": float(m["auto_accuracy"]),
+                            "auto_count": int(m["auto_count"]),
+                            "unknown_count": int(m["unknown_count"]),
+                            "human_cost": int(res["human_cost"]),
+                            "cost_curve_auc": float(res["cost_curve_auc"]),
+                            "latency_ms": float(res["latency_ms"]),
+                            "throughput_samples_per_sec": float(res["throughput_samples_per_sec"]),
+                            "peak_vram_mb": float(max(res["peak_vram_mb"], timing_metrics["peak_vram_mb"])),
+                            "adapted": bool(extra.get("adapted", False)),
+                            "guard_passed": extra.get("guard_passed"),
+                            "not_applicable": bool(extra.get("not_applicable", False)),
+                            "error": extra.get("error"),
+                        }
+                    )
+                _flush_benchmark_outputs(raw_rows=raw_rows, out_dir=out_dir)
+
+        if run_ablation_study:
+            first_k = k_list[0]
+            first_seed = seed_list[0]
+            ablation_seeds = sample_k_seeds(
+                sample_ids, ground_truth, k=int(first_k), seed=int(first_seed), label_mode=mode
+            )
+            ds_ablation_df = run_ablation(
                 embeddings=embeddings,
                 sample_ids=sample_ids,
                 ground_truth=ground_truth,
-                seed_labels=k_seeds_map,
-                baselines=baseline_list,
+                seed_labels=ablation_seeds,
+                task_name=task_name,
+                label_mode=mode,
+                bloom_cfg=bloom_cfg,
+                adapt_cfg=ds_adapt_cfg,
+                ablation_grid=cfg_dict.get("ablation_grid"),
                 task=task,
                 samples=samples,
                 synthetic_images=synthetic_images,
-                seed=int(seed),
+                seed=int(first_seed),
+                k_seeds=int(first_k),
                 smoke_test=smoke_test,
             )
-            for res in results:
-                m = res["metrics"]
-                raw_rows.append(
-                    {
-                        "task": task_name,
-                        "label_mode": mode.value,
-                        "method": res["method"],
-                        "k_seeds": int(k),
-                        "seed": int(seed),
-                        "accuracy": float(m["accuracy"]),
-                        "macro_f1": float(m["macro_f1"]),
-                        "micro_f1": float(m["micro_f1"]),
-                        "coverage": float(m["coverage"]),
-                        "auto_accuracy": float(m["auto_accuracy"]),
-                        "auto_count": int(m["auto_count"]),
-                        "unknown_count": int(m["unknown_count"]),
-                        "human_cost": int(res["human_cost"]),
-                        "cost_curve_auc": float(res["cost_curve_auc"]),
-                        "latency_ms": float(res["latency_ms"]),
-                        "throughput_samples_per_sec": float(res["throughput_samples_per_sec"]),
-                        "peak_vram_mb": float(max(res["peak_vram_mb"], timing_metrics["peak_vram_mb"])),
-                    }
+            if not ds_ablation_df.empty:
+                ds_ablation_df.insert(0, "dataset", ds_label)
+                ablation_frames.append(ds_ablation_df)
+                pd.concat(ablation_frames, ignore_index=True).to_csv(
+                    out_dir / "ablation_results.csv", index=False
                 )
 
-    raw_df = pd.DataFrame(raw_rows)
-    summary_df = _aggregate_summary(raw_df)
+        del task, active_backbone, embeddings
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    raw_df, summary_df = _flush_benchmark_outputs(raw_rows=raw_rows, out_dir=out_dir)
+    primary_timing = timing_by_dataset[next(iter(timing_by_dataset))]
 
     raw_csv_path = out_dir / "benchmark_raw.csv"
     summary_csv_path = out_dir / "benchmark_summary.csv"
     summary_json_path = out_dir / "benchmark_summary.json"
     timing_json_path = out_dir / "timing_vram.json"
 
-    raw_df.to_csv(raw_csv_path, index=False)
-    summary_df.to_csv(summary_csv_path, index=False)
     summary_json_path.write_text(
         json.dumps(summary_df.to_dict(orient="records"), indent=2),
         encoding="utf-8",
     )
-    timing_json_path.write_text(json.dumps(timing_metrics, indent=2), encoding="utf-8")
+    timing_json_path.write_text(
+        json.dumps(
+            primary_timing if len(timing_by_dataset) == 1 else timing_by_dataset,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-    # 4. Run optional ablation study.
-    ablation_df = pd.DataFrame()
+    ablation_df = pd.concat(ablation_frames, ignore_index=True) if ablation_frames else pd.DataFrame()
     ablation_csv_path: Path | None = None
     if run_ablation_study:
-        first_k = k_list[0]
-        first_seed = seed_list[0]
-        ablation_seeds = sample_k_seeds(
-            sample_ids, ground_truth, k=int(first_k), seed=int(first_seed), label_mode=mode
-        )
-        ablation_df = run_ablation(
-            embeddings=embeddings,
-            sample_ids=sample_ids,
-            ground_truth=ground_truth,
-            seed_labels=ablation_seeds,
-            task_name=task_name,
-            label_mode=mode,
-            bloom_cfg=bloom_cfg,
-            adapt_cfg=adapt_cfg,
-            ablation_grid=cfg_dict.get("ablation_grid"),
-            task=task,
-            samples=samples,
-            synthetic_images=synthetic_images,
-            seed=int(first_seed),
-            k_seeds=int(first_k),
-            smoke_test=smoke_test,
-        )
         ablation_csv_path = out_dir / "ablation_results.csv"
         ablation_df.to_csv(ablation_csv_path, index=False)
 
-    # 5. Plot benchmark comparison chart into Assets/.
+    # Plot benchmark comparison chart into Assets/.
     plot_path = plot_benchmark_comparison(raw_df, save_path=asset_dir / "benchmark_comparison.png")
 
+    is_any_synthetic = bool(smoke_test or all(d.strip().lower() == "synthetic" for d in target_datasets))
     return {
         "hardware": hw.device,
+        "mode": "synthetic_smoke" if is_any_synthetic else "real_benchmark",
+        "is_synthetic_smoke": is_any_synthetic,
+        "dataset": target_datasets[0] if len(target_datasets) == 1 else ",".join(target_datasets),
+        "datasets": list(target_datasets),
+        "configured_datasets": configured_datasets,
+        "backbone": used_backbones[0] if len(used_backbones) == 1 else ",".join(used_backbones),
         "raw_df": raw_df,
         "summary_df": summary_df,
         "ablation_df": ablation_df,
-        "timing_vram": timing_metrics,
+        "timing_vram": primary_timing,
         "artifacts": {
             "raw_csv": str(raw_csv_path),
             "summary_csv": str(summary_csv_path),
@@ -491,10 +1095,29 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["single_label", "multi_label"],
         help="Classification label mode.",
     )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help=(
+            "Dataset name from Configs/benchmark.yaml (e.g. cifar10, eurosat, dtd, "
+            "ag_news, sst2, banking77), 'all', local file/folder path, or 'synthetic'."
+        ),
+    )
+    parser.add_argument(
+        "--backbone",
+        type=str,
+        default=None,
+        help="Backbone name (e.g. vit_small_patch14_dinov2.lvd142m, sentence-transformers/all-MiniLM-L6-v2, TinySyntheticViT).",
+    )
+    parser.add_argument("--split", type=str, default=None, help="Optional dataset split override.")
+    parser.add_argument("--text-col", type=str, default=None, help="Optional text/image column name override for tabular/HF datasets.")
+    parser.add_argument("--label-col", type=str, default=None, help="Optional label column name override for tabular/HF datasets.")
+    parser.add_argument("--max-samples", type=int, default=None, help="Optional cap on loaded dataset samples.")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast synthetic CPU smoke benchmark.")
     parser.add_argument("--no-ablation", action="store_true", help="Skip ablation sweep.")
-    parser.add_argument("--output-dir", type=str, default="Docs/Results", help="Directory for CSV/JSON outputs.")
-    parser.add_argument("--assets-dir", type=str, default="Assets", help="Directory for matplotlib plots.")
+    parser.add_argument("--output-dir", type=str, default=None, help="Directory for CSV/JSON outputs (defaults to Configs/benchmark.yaml output.results_dir).")
+    parser.add_argument("--assets-dir", type=str, default=None, help="Directory for matplotlib plots (defaults to Configs/benchmark.yaml output.assets_dir).")
     return parser
 
 
@@ -504,16 +1127,26 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     result = run_benchmark(
         task_name=args.task,
         label_mode=args.label_mode,
+        dataset=args.dataset,
+        backbone_name=args.backbone,
+        dataset_split=args.split,
         config_path=args.config,
         run_ablation_study=not args.no_ablation,
         output_dir=args.output_dir,
         assets_dir=args.assets_dir,
         smoke_test=bool(args.smoke_test),
+        num_samples=args.max_samples,
+        text_col=args.text_col,
+        label_col=args.label_col,
     )
     print(
         json.dumps(
             {
                 "hardware": result["hardware"],
+                "mode": result["mode"],
+                "is_synthetic_smoke": result["is_synthetic_smoke"],
+                "dataset": result["dataset"],
+                "backbone": result["backbone"],
                 "num_raw_rows": int(len(result["raw_df"])),
                 "num_ablation_rows": int(len(result["ablation_df"])),
                 "timing_vram": result["timing_vram"],

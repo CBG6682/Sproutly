@@ -11,7 +11,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from Sproutly.cli import run_infer_pipeline
+from Sproutly.cli import DEFAULT_DB_NAME, run_infer_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,6 +19,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Sproutly batch inference from saved prototypes.")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML or JSON config file.")
     parser.add_argument("--state-path", type=str, default=None, help="Path to saved infer_state.pt or directory.")
+    parser.add_argument(
+        "--db-name",
+        type=str,
+        default=DEFAULT_DB_NAME,
+        help="SQLite session database filename for pipeline consistency.",
+    )
     parser.add_argument(
         "--task",
         type=str,
@@ -59,6 +65,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     result = run_infer_pipeline(
         config_path=args.config,
         state_path=args.state_path,
+        db_name=args.db_name,
         task_name=args.task,
         label_mode=args.label_mode,
         data_path=args.data,

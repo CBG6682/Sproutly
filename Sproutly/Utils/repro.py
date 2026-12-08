@@ -35,6 +35,10 @@ def seed_everything(seed: int) -> None:
         if torch.cuda.is_available():
             torch.cuda.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
+        cudnn = getattr(getattr(torch, "backends", None), "cudnn", None)
+        if cudnn is not None and cudnn.is_available():
+            cudnn.deterministic = True
+            cudnn.benchmark = False
 
 
 def get_rng_state() -> dict[str, Any]:

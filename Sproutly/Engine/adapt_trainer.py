@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 from pathlib import Path
+import shutil
 from typing import Any, Mapping
 
 import torch
@@ -98,7 +100,7 @@ class LoRAAdaptTrainer:
         wrapper: nn.Module,
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler.LRScheduler,
-        scaler: torch.amp.GradScaler,
+        scaler: torch.amp.GradScaler | None,
         *,
         epoch: int,
         next_epoch: int,
@@ -106,15 +108,32 @@ class LoRAAdaptTrainer:
         step: int,
         history: dict[str, list[float]],
         amp_dtype: str,
+        trainable_only: bool = False,
     ) -> Path:
-        """Persist model, optimizer, scheduler, scaler, progress, and RNG state."""
+        """Persist model (full or trainable-only), optimizer, scheduler, scaler, progress, and RNG state."""
         ckpt_path = Path(path)
         ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        full_state = wrapper.state_dict()
+        if trainable_only:
+            trainable_names = {
+                name for name, param in wrapper.named_parameters() if param.requires_grad
+            }
+            if trainable_names:
+                model_state = {k: v for k, v in full_state.items() if k in trainable_names}
+                saved_trainable_only = True
+            else:
+                model_state = full_state
+                saved_trainable_only = False
+        else:
+            model_state = full_state
+            saved_trainable_only = False
+
         payload = {
-            "model": wrapper.state_dict(),
+            "model": model_state,
+            "trainable_only": saved_trainable_only,
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
-            "scaler": scaler.state_dict(),
+            "scaler": scaler.state_dict() if scaler is not None else None,
             "epoch": int(epoch),
             "next_epoch": int(next_epoch),
             "next_batch_idx": int(next_batch_idx),
@@ -136,15 +155,33 @@ class LoRAAdaptTrainer:
         device: str | torch.device = "cpu",
         restore_rng: bool = True,
     ) -> dict[str, Any]:
-        """Restore training states from a saved checkpoint onto target device."""
+        """Restore training states from a full or trainable-only checkpoint onto target device."""
         ckpt_path = Path(path)
         if not ckpt_path.exists():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
 
-        torch_device = torch.device(device)
-        payload = torch.load(ckpt_path, map_location=torch_device, weights_only=False)
+        _ = torch.device(device)
+        # Load tensors onto CPU so AdamW optimizer state["step"] remains on CPU on CUDA resume.
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
-        wrapper.load_state_dict(payload["model"])
+        is_trainable_only = bool(payload.get("trainable_only", False))
+        if is_trainable_only:
+            incompatible = wrapper.load_state_dict(payload["model"], strict=False)
+            if incompatible.unexpected_keys:
+                raise RuntimeError(
+                    f"Unexpected keys in trainable checkpoint: {incompatible.unexpected_keys}"
+                )
+            trainable_names = {
+                name for name, param in wrapper.named_parameters() if param.requires_grad
+            }
+            missing_trainable = [k for k in incompatible.missing_keys if k in trainable_names]
+            if missing_trainable:
+                raise RuntimeError(
+                    f"Missing trainable parameters in checkpoint: {missing_trainable}"
+                )
+        else:
+            wrapper.load_state_dict(payload["model"], strict=True)
+
         if optimizer is not None and "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
         if scheduler is not None and "scheduler" in payload:
@@ -203,7 +240,7 @@ class LoRAAdaptTrainer:
             total_steps=total_steps,
             warmup_steps=warmup_steps,
         )
-        scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+        scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
 
         history: dict[str, list[float]] = {
             "train_loss": [],
@@ -245,9 +282,9 @@ class LoRAAdaptTrainer:
 
         for epoch in range(start_epoch, max_epochs):
             optimizer.zero_grad(set_to_none=True)
-            epoch_loss_sum = 0.0
+            epoch_loss_acc: torch.Tensor | None = None
             epoch_batches = 0
-            window_loss_sum = 0.0
+            window_loss_acc: torch.Tensor | None = None
             window_batches = 0
 
             for batch_idx, raw_batch in enumerate(dataloader):
@@ -275,43 +312,72 @@ class LoRAAdaptTrainer:
                 ):
                     loss = _forward_wrapper(wrapper, batch, progress, accepts_progress)
 
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(
-                        f"Non-finite adaptation loss detected at epoch={epoch}, batch={batch_idx}: {loss.item()}."
-                    )
-
                 scaled_loss = loss / float(window_size)
-                scaler.scale(scaled_loss).backward()
+                if scaler is not None:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
 
-                raw_loss_val = float(loss.detach().item())
-                epoch_loss_sum += raw_loss_val
+                loss_detached = loss.detach()
+                epoch_loss_acc = (
+                    loss_detached if epoch_loss_acc is None else epoch_loss_acc + loss_detached
+                )
                 epoch_batches += 1
-                window_loss_sum += raw_loss_val
+                window_loss_acc = (
+                    loss_detached if window_loss_acc is None else window_loss_acc + loss_detached
+                )
                 window_batches += 1
 
                 is_step_boundary = ((batch_idx + 1) % grad_accum == 0) or (
                     batch_idx + 1 == max_batches_per_epoch
                 )
                 if is_step_boundary:
-                    scaler.unscale_(optimizer)
-                    grad_norm = torch.nn.utils.clip_grad_norm_(
-                        trainable_params,
-                        adapt_cfg.training.max_grad_norm,
+                    window_loss_val = float(
+                        (window_loss_acc / float(max(1, window_batches))).item()
                     )
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad(set_to_none=True)
-                    scheduler.step()
+                    if not math.isfinite(window_loss_val):
+                        raise FloatingPointError(
+                            f"Non-finite adaptation loss detected at epoch={epoch}, batch={batch_idx}: {window_loss_val}."
+                        )
 
-                    global_step += 1
-                    history["step_losses"].append(window_loss_sum / float(max(1, window_batches)))
+                    if scaler is not None:
+                        scaler.unscale_(optimizer)
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            trainable_params,
+                            adapt_cfg.training.max_grad_norm,
+                        )
+                        scale_before = scaler.get_scale()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        scale_after = scaler.get_scale()
+                        optimizer.zero_grad(set_to_none=True)
+                        step_applied = scale_after >= scale_before
+                    else:
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            trainable_params,
+                            adapt_cfg.training.max_grad_norm,
+                        )
+                        optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        step_applied = True
+
+                    if step_applied:
+                        scheduler.step()
+                        global_step += 1
+
+                    history["step_losses"].append(window_loss_val)
                     history["grad_norms"].append(float(grad_norm.detach().item()))
                     history["lrs"].append(float(optimizer.param_groups[0]["lr"]))
-                    window_loss_sum = 0.0
+                    window_loss_acc = None
                     window_batches = 0
 
-            if epoch_batches > 0:
-                history["train_loss"].append(epoch_loss_sum / float(epoch_batches))
+            if epoch_batches > 0 and epoch_loss_acc is not None:
+                epoch_loss_val = float((epoch_loss_acc / float(epoch_batches)).item())
+                if not math.isfinite(epoch_loss_val):
+                    raise FloatingPointError(
+                        f"Non-finite adaptation epoch loss detected at epoch={epoch}: {epoch_loss_val}."
+                    )
+                history["train_loss"].append(epoch_loss_val)
 
             if checkpoint_dir is not None:
                 ckpt_dir = Path(checkpoint_dir)
@@ -327,21 +393,12 @@ class LoRAAdaptTrainer:
                     step=global_step,
                     history=history,
                     amp_dtype=effective_amp,
+                    trainable_only=True,
                 )
-                last_ckpt_path = self.save_checkpoint(
-                    ckpt_dir / "last_checkpoint.pt",
-                    wrapper=wrapper,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    scaler=scaler,
-                    epoch=epoch,
-                    next_epoch=epoch + 1,
-                    next_batch_idx=0,
-                    step=global_step,
-                    history=history,
-                    amp_dtype=effective_amp,
-                )
-                _ = epoch_ckpt_path
+                last_ckpt_path = ckpt_dir / "last_checkpoint.pt"
+                tmp_last_path = ckpt_dir / "last_checkpoint.pt.tmp"
+                shutil.copy2(epoch_ckpt_path, tmp_last_path)
+                os.replace(tmp_last_path, last_ckpt_path)
 
             # Reset start_batch_idx after resuming the first partial epoch
             start_batch_idx = 0
