@@ -23,6 +23,7 @@ from Sproutly.Core.hardware import HardwareProfile
 from Sproutly.Core.registry import REGISTRY
 from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelAssignment, LabelMode, SampleRecord
 from Sproutly.Data import export_predictions, import_hf_dataset, import_tabular
+from Sproutly.Data.exporters import export_filtered_dataset
 from Sproutly.Engine import OracleAuditor
 from Sproutly.Models.vision_backbone import TimmVisionBackbone
 from Sproutly.Tasks import ImageClassificationTask, TaskPlugin, TextClassificationTask
@@ -901,6 +902,253 @@ class TestAdapterHub(unittest.TestCase):
                 self.assertNotIn(custom_secret, fail_res["reason"])
                 self.assertIn("[REDACTED]", fail_res["reason"])
 
+    def test_has_remote_path_and_download_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            secret_tok = "hf_dl_secret_xyz123"
+
+            offline_hub = AdapterHub(
+                repo_id="org/sproutly-weights",
+                token=secret_tok,
+                cache_dir=tmp_path / "offline_cache",
+                offline=True,
+            )
+            with self.assertRaises(ValueError):
+                offline_hub.has_remote_path("../escape")
+            with self.assertRaises(ValueError):
+                offline_hub.download_artifacts("../escape", tmp_path / "out")
+            with self.assertRaises(ValueError):
+                offline_hub.download_artifacts("runs/demo/adapter", tmp_path / "out", required_files=["../bad"])
+            self.assertFalse(offline_hub.has_remote_path("runs/demo/adapter"))
+            self.assertIsNone(offline_hub.download_artifacts("runs/demo/adapter", tmp_path / "out", missing_ok=True))
+            with self.assertRaises(FileNotFoundError):
+                offline_hub.download_artifacts("runs/demo/adapter", tmp_path / "out", missing_ok=False)
+
+            fake_api_instance = MagicMock()
+            fake_api_instance.list_repo_files.return_value = [
+                "runs/demo/image_cls/adapter/adapter_config.json",
+                "runs/demo/image_cls/adapter/adapter_model.safetensors",
+            ]
+
+            def _fake_snapshot_download(
+                repo_id: str,
+                repo_type: str,
+                token: str | None,
+                allow_patterns: list[str],
+                local_dir: str,
+            ) -> str:
+                self.assertEqual(repo_id, "org/sproutly-weights")
+                self.assertEqual(repo_type, "model")
+                self.assertEqual(token, secret_tok)
+                self.assertEqual(allow_patterns, ["runs/demo/image_cls/adapter/adapter_config.json"])
+                adapter_sub = Path(local_dir) / "runs" / "demo" / "image_cls" / "adapter"
+                adapter_sub.mkdir(parents=True, exist_ok=True)
+                (adapter_sub / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
+                return local_dir
+
+            fake_hf_mod = types.SimpleNamespace(
+                HfApi=MagicMock(return_value=fake_api_instance),
+                snapshot_download=MagicMock(side_effect=_fake_snapshot_download),
+            )
+
+            with patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}):
+                hub = AdapterHub(
+                    repo_id="org/sproutly-weights",
+                    token=secret_tok,
+                    cache_dir=tmp_path / "cache",
+                    offline=False,
+                )
+                self.assertTrue(
+                    hub.has_remote_path(
+                        "runs/demo/image_cls/adapter",
+                        required_files=["adapter_config.json"],
+                    )
+                )
+                self.assertFalse(
+                    hub.has_remote_path(
+                        "runs/demo/image_cls/adapter",
+                        required_files=["missing.bin"],
+                    )
+                )
+
+                target_dir = tmp_path / "downloaded_adapter"
+                res_dir = hub.download_artifacts(
+                    "runs/demo/image_cls/adapter",
+                    target_dir,
+                    required_files=["adapter_config.json"],
+                    allow_patterns=["adapter_config.json"],
+                )
+                self.assertEqual(res_dir, target_dir)
+                self.assertTrue((target_dir / "adapter_config.json").is_file())
+                self.assertFalse((tmp_path / "cache" / "hub_tmp").exists())
+
+                # Missing required file on remote snapshot should honor missing_ok
+                self.assertIsNone(
+                    hub.download_artifacts(
+                        "runs/demo/image_cls/adapter",
+                        tmp_path / "missing_req",
+                        required_files=["not_present.safetensors"],
+                        allow_patterns=["adapter_config.json"],
+                        missing_ok=True,
+                    )
+                )
+
+                # Remote exception must redact token
+                fake_hf_mod.snapshot_download.side_effect = RuntimeError(f"Bearer {secret_tok} rejected")
+                with self.assertRaises(FileNotFoundError) as ctx:
+                    hub.download_artifacts("runs/demo/image_cls/adapter", tmp_path / "fail_out")
+                self.assertNotIn(secret_tok, str(ctx.exception))
+                self.assertIn("[REDACTED]", str(ctx.exception))
+                self.assertFalse((tmp_path / "cache" / "hub_tmp").exists())
+
+    def test_push_and_has_filtered_dataset(self) -> None:
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            secret_tok = "hf_ds_secret_456"
+
+            # Offline checks & missing source error
+            offline_hub = AdapterHub(
+                repo_id="org/sproutly-ds",
+                token=secret_tok,
+                cache_dir=tmp_path / "cache",
+                offline=True,
+                repo_type="dataset",
+            )
+            self.assertFalse(offline_hub.has_filtered_dataset(subset="text_cls", split="train"))
+            with self.assertRaises(ValueError):
+                offline_hub.has_filtered_dataset(subset="../bad", split="train")
+            with self.assertRaises(FileNotFoundError):
+                offline_hub.push_filtered_dataset(tmp_path / "does_not_exist")
+
+            # Empty jsonl skips gracefully
+            empty_dir = tmp_path / "empty_filtered"
+            empty_dir.mkdir()
+            (empty_dir / "filtered_dataset.jsonl").write_text("", encoding="utf-8")
+            empty_res = offline_hub.push_filtered_dataset(empty_dir, subset="text_cls", split="train")
+            self.assertFalse(empty_res["pushed_remote"])
+            self.assertEqual(empty_res["num_rows"], 0)
+
+            # Text filtered dataset push + has_filtered_dataset
+            text_dir = tmp_path / "text_filtered"
+            text_dir.mkdir()
+            text_rows = [
+                {
+                    "id": "t1",
+                    "modality": "text",
+                    "uri_or_text": "hello gpu transformer",
+                    "text": "hello gpu transformer",
+                    "labels": ["tech"],
+                    "label": "tech",
+                    "status": "auto",
+                    "confidence": 0.92,
+                    "source": "bloom",
+                    "round_idx": 1,
+                }
+            ]
+            (text_dir / "filtered_dataset.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in text_rows) + "\n",
+                encoding="utf-8",
+            )
+            off_res = offline_hub.push_filtered_dataset(text_dir, subset="text_cls", split="train")
+            self.assertFalse(off_res["pushed_remote"])
+            self.assertEqual(off_res["num_rows"], 1)
+
+            # Image filtered dataset with real image file to test cast_column("image", Image())
+            img_file = tmp_path / "cat.png"
+            Image.new("RGB", (12, 12), color=(20, 40, 60)).save(img_file)
+            img_jsonl = tmp_path / "img_filtered.jsonl"
+            img_row = {
+                "id": "i1",
+                "modality": "image",
+                "uri_or_text": str(img_file),
+                "image": str(img_file),
+                "labels": ["cat"],
+                "label": "cat",
+                "status": "seed",
+                "confidence": 1.0,
+                "source": "seed",
+                "round_idx": 0,
+            }
+            img_jsonl.write_text(json.dumps(img_row) + "\n", encoding="utf-8")
+
+            fake_ds = MagicMock()
+            fake_ds.cast_column.return_value = fake_ds
+            fake_dataset_cls = MagicMock()
+            fake_dataset_cls.from_list.return_value = fake_ds
+            fake_image_cls = MagicMock(return_value="IMAGE_FEATURE")
+
+            fake_api_instance = MagicMock()
+            fake_api_instance.list_repo_files.return_value = [
+                "text_cls/train-00000-of-00001.parquet",
+            ]
+            fake_hf_mod = types.SimpleNamespace(HfApi=MagicMock(return_value=fake_api_instance))
+            fake_datasets_mod = types.SimpleNamespace(
+                Dataset=fake_dataset_cls,
+                Image=fake_image_cls,
+                get_dataset_config_names=MagicMock(return_value=["image_cls"]),
+                get_dataset_split_names=MagicMock(return_value=["train"]),
+            )
+
+            with patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod, "datasets": fake_datasets_mod}):
+                hub = AdapterHub(
+                    repo_id="org/sproutly-ds",
+                    token=secret_tok,
+                    cache_dir=tmp_path / "online_cache",
+                    offline=False,
+                    repo_type="model",
+                )
+                self.assertTrue(hub.has_filtered_dataset(subset="text_cls", split="train"))
+                self.assertFalse(hub.has_filtered_dataset(subset="missing_cls", split="train"))
+
+                # Fallback to datasets.get_dataset_config_names when file listing is empty
+                fake_api_instance.list_repo_files.return_value = []
+                self.assertTrue(hub.has_filtered_dataset(subset="image_cls", split="train"))
+                self.assertFalse(hub.has_filtered_dataset(subset="image_cls", split="validation"))
+
+                push_text_res = hub.push_filtered_dataset(
+                    text_dir,
+                    subset="text_cls",
+                    split="train",
+                    private=True,
+                    commit_message="Push text filtered",
+                )
+                self.assertTrue(push_text_res["pushed_remote"])
+                self.assertEqual(push_text_res["num_rows"], 1)
+                self.assertEqual(push_text_res["remote_url"], "https://huggingface.co/datasets/org/sproutly-ds/tree/main")
+                fake_api_instance.create_repo.assert_called_with(
+                    repo_id="org/sproutly-ds",
+                    repo_type="dataset",
+                    exist_ok=True,
+                    private=True,
+                    token=secret_tok,
+                )
+                fake_ds.cast_column.assert_not_called()
+                fake_ds.push_to_hub.assert_called_once_with(
+                    repo_id="org/sproutly-ds",
+                    config_name="text_cls",
+                    split="train",
+                    token=secret_tok,
+                    private=True,
+                    commit_message="Push text filtered",
+                )
+
+                fake_ds.push_to_hub.reset_mock()
+                push_img_res = hub.push_filtered_dataset(img_jsonl, subset="image_cls", split="train")
+                self.assertTrue(push_img_res["pushed_remote"])
+                fake_ds.cast_column.assert_called_once_with("image", "IMAGE_FEATURE")
+                fake_ds.push_to_hub.assert_called_once()
+
+                # Error redaction on push failure
+                fake_ds.push_to_hub.side_effect = RuntimeError(f"Upload failed with {secret_tok}")
+                fail_res = hub.push_filtered_dataset(text_dir, subset="text_cls", split="train", strict=False)
+                self.assertFalse(fail_res["pushed_remote"])
+                self.assertNotIn(secret_tok, fail_res["reason"])
+                self.assertIn("[REDACTED]", fail_res["reason"])
+                with self.assertRaises(RuntimeError):
+                    hub.push_filtered_dataset(text_dir, subset="text_cls", split="train", strict=True)
+
 
 class TestVisualization(unittest.TestCase):
     def test_all_four_plots_and_edge_cases(self) -> None:
@@ -1015,6 +1263,89 @@ class TestIOEdgeCases(unittest.TestCase):
             self.assertFalse((out_dir / "cat" / "missing_img.txt").exists())
             self.assertTrue((out_dir / "dog" / "valid_txt.txt").is_file())
             self.assertTrue((out_dir / "manifest.jsonl").is_file())
+
+    def test_export_filtered_dataset_single_and_multi_label(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            text_samples = [
+                SampleRecord(id="s_seed", uri_or_text="seed sample text", modality="text"),
+                SampleRecord(id="s_rev", uri_or_text="reviewed sample text", modality="text"),
+                SampleRecord(id="s_auto_hi", uri_or_text="auto high conf text", modality="text"),
+                SampleRecord(id="s_auto_lo", uri_or_text="auto low conf text", modality="text"),
+                SampleRecord(id="s_unk", uri_or_text="unknown status text", modality="text"),
+                SampleRecord(id="s_rq", uri_or_text="review queue text", modality="text"),
+                SampleRecord(id="s_empty", uri_or_text="empty label text", modality="text"),
+                SampleRecord(id="s_missing", uri_or_text="unassigned text", modality="text"),
+            ]
+            assignments = {
+                "s_seed": LabelAssignment("s_seed", ["tech", "ai"], "seed", 0, 1.0, "seed"),
+                "s_rev": LabelAssignment("s_rev", ["sports"], "human", 1, 0.95, "reviewed"),
+                "s_auto_hi": LabelAssignment("s_auto_hi", ["tech"], "bloom", 1, 0.85, "auto"),
+                "s_auto_lo": LabelAssignment("s_auto_lo", ["sports"], "bloom", 1, 0.45, "auto"),
+                "s_unk": LabelAssignment("s_unk", ["tech"], "bloom", 1, 0.90, "unknown"),
+                "s_rq": LabelAssignment("s_rq", ["sports"], "bloom", 1, 0.90, "review_queue"),
+                "s_empty": LabelAssignment("s_empty", [], "bloom", 1, 0.99, "auto"),
+            }
+
+            sl_dir = tmp_path / "single_out"
+            sl_res = export_filtered_dataset(
+                text_samples,
+                assignments,
+                sl_dir,
+                min_confidence=0.70,
+                label_mode=LabelMode.SINGLE_LABEL,
+            )
+            self.assertEqual(sl_res["total_samples"], 8)
+            self.assertEqual(sl_res["filtered_count"], 3)
+            self.assertEqual(sl_res["skipped_count"], 5)
+            self.assertEqual(sl_res["modality"], "text")
+            self.assertEqual(sl_res["classes"], ["sports", "tech"])
+            self.assertTrue(sl_res["jsonl_path"].is_file())
+            self.assertTrue(sl_res["meta_path"].is_file())
+
+            sl_rows = [
+                json.loads(line)
+                for line in sl_res["jsonl_path"].read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([r["id"] for r in sl_rows], ["s_seed", "s_rev", "s_auto_hi"])
+            self.assertEqual(sl_rows[0]["labels"], ["tech"])
+            self.assertEqual(sl_rows[0]["label"], "tech")
+            self.assertEqual(sl_rows[0]["text"], "seed sample text")
+            self.assertNotIn("image", sl_rows[0])
+
+            meta = json.loads(sl_res["meta_path"].read_text(encoding="utf-8"))
+            self.assertEqual(meta["filtered_count"], 3)
+            self.assertEqual(meta["classes"], ["sports", "tech"])
+
+            # Multi-label mode preserves all labels and joins with label_delimiter
+            ml_dir = tmp_path / "multi_out"
+            ml_res = export_filtered_dataset(
+                [text_samples[0], text_samples[2]],
+                [assignments["s_seed"], assignments["s_auto_hi"]],
+                ml_dir,
+                label_delimiter=";",
+                label_mode=LabelMode.MULTI_LABEL,
+            )
+            self.assertEqual(ml_res["classes"], ["ai", "tech"])
+            ml_rows = [
+                json.loads(line)
+                for line in ml_res["jsonl_path"].read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(ml_rows[0]["labels"], ["tech", "ai"])
+            self.assertEqual(ml_rows[0]["label"], "tech;ai")
+
+            # Image modality populates `image` instead of `text`
+            img_samples = [
+                SampleRecord(id="img_0", uri_or_text="/tmp/cat.png", modality="image"),
+            ]
+            img_assign = [LabelAssignment("img_0", ["cat"], "bloom", 1, 0.9, "auto")]
+            img_res = export_filtered_dataset(img_samples, img_assign, tmp_path / "img_out")
+            self.assertEqual(img_res["modality"], "image")
+            img_row = json.loads(img_res["jsonl_path"].read_text(encoding="utf-8").strip())
+            self.assertEqual(img_row["image"], "/tmp/cat.png")
+            self.assertNotIn("text", img_row)
 
 
 if __name__ == "__main__":

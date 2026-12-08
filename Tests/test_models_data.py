@@ -39,7 +39,7 @@ from Sproutly.Models import (
     TinySyntheticViT,
     VisionAdaptWrapper,
 )
-from Sproutly.Models.lora_adapter import _infer_target_modules
+from Sproutly.Models.lora_adapter import _ensure_peft_torchao_compat, _infer_target_modules
 from Sproutly.Models.text_backbone import _resolve_word_segmenter, _underthesea_segmenter
 
 HAS_PEFT = importlib.util.find_spec("peft") is not None
@@ -186,6 +186,148 @@ class TestModelsAndAdaptWrappers(unittest.TestCase):
                 reloaded_out = reloaded(probe)
                 self.assertTrue(torch.allclose(lora_vit(probe), reloaded_out, atol=1e-5))
                 self.assertFalse(torch.allclose(base_out, reloaded_out, atol=1e-5))
+
+    def test_lora_manager_handles_incompatible_torchao_in_peft(self) -> None:
+        torchao_err = (
+            "Found an incompatible version of torchao. Found version 0.10.0, "
+            "but only versions above 0.16.0 are supported"
+        )
+
+        def raising_torchao_available() -> bool:
+            raise ImportError(torchao_err)
+
+        def raising_unrelated_import() -> bool:
+            raise ImportError("missing unrelated optional package")
+
+        if HAS_PEFT:
+            import peft.import_utils as peft_import_utils
+
+            try:
+                importlib.import_module("peft.tuners.lora.torchao")
+            except ImportError:
+                pass
+
+            peft_modules = [
+                mod
+                for mod in list(sys.modules.values())
+                if mod is not None
+                and (
+                    getattr(mod, "__name__", "") == "peft"
+                    or getattr(mod, "__name__", "").startswith("peft.")
+                )
+                and hasattr(mod, "is_torchao_available")
+            ]
+            if peft_import_utils not in peft_modules:
+                peft_modules.append(peft_import_utils)
+
+            saved_attrs = [(mod, getattr(mod, "is_torchao_available")) for mod in peft_modules]
+            try:
+                for mod in peft_modules:
+                    setattr(mod, "is_torchao_available", raising_torchao_available)
+
+                vit = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+                with warnings.catch_warnings(record=True) as apply_warnings:
+                    warnings.simplefilter("always")
+                    lora_vit = LoRAManager.apply_lora(vit, rank=4, alpha=8)
+                self.assertTrue(
+                    any(
+                        issubclass(w.category, UserWarning) and "torchao" in str(w.message).lower()
+                        for w in apply_warnings
+                    )
+                )
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    save_dir = LoRAManager.save_adapter(lora_vit, Path(tmpdir) / "adapter")
+                    for mod in peft_modules:
+                        setattr(mod, "is_torchao_available", raising_torchao_available)
+                    fresh_vit = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+                    with warnings.catch_warnings(record=True) as load_warnings:
+                        warnings.simplefilter("always")
+                        reloaded = LoRAManager.load_adapter(fresh_vit, save_dir)
+                    self.assertIsNotNone(reloaded)
+                    self.assertTrue(
+                        any(
+                            issubclass(w.category, UserWarning)
+                            and "torchao" in str(w.message).lower()
+                            for w in load_warnings
+                        )
+                    )
+
+                setattr(peft_import_utils, "is_torchao_available", raising_unrelated_import)
+                with self.assertRaises(ImportError):
+                    _ensure_peft_torchao_compat()
+            finally:
+                for mod, orig_fn in saved_attrs:
+                    setattr(mod, "is_torchao_available", orig_fn)
+            return
+
+        fake_import_utils = types.ModuleType("peft.import_utils")
+        fake_import_utils.is_torchao_available = raising_torchao_available  # type: ignore[attr-defined]
+
+        fake_torchao = types.ModuleType("peft.tuners.lora.torchao")
+        fake_torchao.is_torchao_available = raising_torchao_available  # type: ignore[attr-defined]
+
+        class FakeLoraConfig:
+            def __init__(self, **kwargs: object) -> None:
+                self.kwargs = kwargs
+
+        class FakePeftModel:
+            @staticmethod
+            def from_pretrained(base_model: torch.nn.Module, src_dir: str) -> torch.nn.Module:
+                if fake_torchao.is_torchao_available():
+                    raise AssertionError("Expected torchao dispatch to be disabled.")
+                return base_model
+
+        def fake_get_peft_model(model: torch.nn.Module, cfg: FakeLoraConfig) -> torch.nn.Module:
+            if fake_torchao.is_torchao_available():
+                raise AssertionError("Expected torchao dispatch to be disabled.")
+            return model
+
+        fake_peft = types.ModuleType("peft")
+        fake_peft.LoraConfig = FakeLoraConfig  # type: ignore[attr-defined]
+        fake_peft.get_peft_model = fake_get_peft_model  # type: ignore[attr-defined]
+        fake_peft.PeftModel = FakePeftModel  # type: ignore[attr-defined]
+
+        patched_modules = {
+            "peft": fake_peft,
+            "peft.import_utils": fake_import_utils,
+            "peft.tuners.lora.torchao": fake_torchao,
+        }
+        with patch.dict(sys.modules, patched_modules):
+            vit = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+            with warnings.catch_warnings(record=True) as apply_warnings:
+                warnings.simplefilter("always")
+                adapted = LoRAManager.apply_lora(vit, rank=4, alpha=8)
+            self.assertIs(adapted, vit)
+            self.assertTrue(
+                any(
+                    issubclass(w.category, UserWarning) and "torchao" in str(w.message).lower()
+                    for w in apply_warnings
+                )
+            )
+            self.assertFalse(fake_import_utils.is_torchao_available())
+            self.assertFalse(fake_torchao.is_torchao_available())
+
+            fake_import_utils.is_torchao_available = raising_torchao_available  # type: ignore[attr-defined]
+            fake_torchao.is_torchao_available = raising_torchao_available  # type: ignore[attr-defined]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                adapter_dir = Path(tmpdir) / "adapter"
+                adapter_dir.mkdir(parents=True, exist_ok=True)
+                with warnings.catch_warnings(record=True) as load_warnings:
+                    warnings.simplefilter("always")
+                    loaded = LoRAManager.load_adapter(vit, adapter_dir)
+                self.assertIs(loaded, vit)
+                self.assertTrue(
+                    any(
+                        issubclass(w.category, UserWarning) and "torchao" in str(w.message).lower()
+                        for w in load_warnings
+                    )
+                )
+
+            fake_import_utils.is_torchao_available = raising_unrelated_import  # type: ignore[attr-defined]
+            with self.assertRaises(ImportError):
+                _ensure_peft_torchao_compat()
 
     def test_deberta_target_modules_and_tied_mlm_head(self) -> None:
         class MockDebertaBlock(torch.nn.Module):

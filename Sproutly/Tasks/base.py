@@ -177,9 +177,14 @@ class TaskPlugin(ABC):
         """Resolve DataLoader num_workers and pin_memory from HardwareProfile and target device."""
         explicit_hw = hardware if hardware is not None else self.hardware
         hw = explicit_hw if explicit_hw is not None else detect_hardware()
-        num_workers = 0 if (explicit_hw is None and smoke_test) else max(0, int(hw.num_workers))
         target_device = device if device is not None else hw.device
-        pin_memory = str(target_device).startswith("cuda")
+        is_cuda = str(target_device).startswith("cuda")
+        num_workers = (
+            0
+            if (explicit_hw is None and (smoke_test or not is_cuda))
+            else max(0, int(hw.num_workers))
+        )
+        pin_memory = is_cuda
         return {"num_workers": num_workers, "pin_memory": pin_memory}
 
     def _try_load_cached_embeddings(

@@ -98,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lora-rank", type=int, default=None, help="Override LoRA rank r.")
     parser.add_argument("--lora-alpha", type=int, default=None, help="Override LoRA alpha.")
     parser.add_argument("--lr", type=float, default=None, help="Override adaptation learning rate.")
+    parser.add_argument(
+        "--amp-dtype",
+        type=str,
+        default=None,
+        help="Override mixed-precision dtype (auto, fp32, fp16, bf16).",
+    )
     parser.add_argument("--hf-split", type=str, default=None, help="Hugging Face dataset split when using hf://.")
     parser.add_argument("--hf-subset", type=str, default=None, help="Hugging Face dataset config/subset when using hf://.")
     parser.add_argument("--image-col", type=str, default=None, help="Image column name for Hugging Face datasets.")
@@ -107,6 +113,58 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Stratified fraction (0.0, 1.0] to sample from hf:// dataset.",
+    )
+    parser.add_argument(
+        "--hf-repo-id",
+        type=str,
+        default=None,
+        help="Hugging Face model repo ID for loading pretrained LoRA weights.",
+    )
+    parser.add_argument(
+        "--hf-path-in-repo",
+        type=str,
+        default=None,
+        help="Subpath inside the Hugging Face model repo hosting adapter artifacts.",
+    )
+    parser.add_argument(
+        "--hf-secret-name",
+        type=str,
+        default="HF_TOKEN",
+        help="Environment/secret variable name containing the Hugging Face token.",
+    )
+    parser.add_argument(
+        "--use-pretrained-lora",
+        action="store_true",
+        help="Reuse pretrained LoRA adapter from Hugging Face Hub instead of fine-tuning when available.",
+    )
+    parser.add_argument(
+        "--hf-dataset-repo-id",
+        type=str,
+        default=None,
+        help="Hugging Face dataset repo ID hosting the filtered dataset.",
+    )
+    parser.add_argument(
+        "--hf-dataset-subset",
+        type=str,
+        default=None,
+        help="Subset/config name for the filtered dataset on Hugging Face Hub.",
+    )
+    parser.add_argument(
+        "--hf-dataset-split",
+        type=str,
+        default="train",
+        help="Split name for the filtered dataset on Hugging Face Hub.",
+    )
+    parser.add_argument(
+        "--use-filtered-dataset",
+        action="store_true",
+        help="Load filtered dataset from Hugging Face Hub instead of --data when available.",
+    )
+    parser.add_argument(
+        "--filtered-min-confidence",
+        type=float,
+        default=0.0,
+        help="Minimum confidence threshold when exporting filtered_dataset.",
     )
     return parser
 
@@ -148,11 +206,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         lora_rank=args.lora_rank,
         lora_alpha=args.lora_alpha,
         lr=args.lr,
+        amp_dtype=args.amp_dtype,
         hf_split=args.hf_split,
         hf_subset=args.hf_subset,
         image_col=args.image_col,
         max_samples=args.max_samples,
         sample_fraction=args.sample_fraction,
+        hf_repo_id=args.hf_repo_id,
+        hf_path_in_repo=args.hf_path_in_repo,
+        hf_secret_name=args.hf_secret_name,
+        use_pretrained_lora=args.use_pretrained_lora,
+        hf_dataset_repo_id=args.hf_dataset_repo_id,
+        hf_dataset_subset=args.hf_dataset_subset,
+        hf_dataset_split=args.hf_dataset_split,
+        use_filtered_dataset=args.use_filtered_dataset,
+        filtered_min_confidence=args.filtered_min_confidence,
     )
 
     if args.smoke_test:

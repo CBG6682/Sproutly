@@ -33,6 +33,7 @@ from Sproutly.cli import (
     app,
     load_assignments_from_file,
     run_export_pipeline,
+    run_hub_push_dataset_pipeline,
     run_hub_push_pipeline,
     run_infer_pipeline,
     run_train_pipeline,
@@ -782,6 +783,388 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertTrue(captured["upload_kwargs"]["private"])  # type: ignore[index]
             self.assertEqual(captured["upload_kwargs"]["commit_message"], "Upload test")  # type: ignore[index]
             self.assertIn("checkpoints/*", captured["upload_kwargs"]["ignore_patterns"])  # type: ignore[index]
+
+    def test_save_inference_state_always_persists_adapter_and_handles_unpicklable_tokenizer(self) -> None:
+        class _UnpicklableTokenizer:
+            def __deepcopy__(self, memo: object) -> object:
+                raise TypeError("cannot pickle Rust fast tokenizer")
+
+        class _PeftWithMergeAndSave(torch.nn.Module):
+            def __init__(self, base: torch.nn.Module) -> None:
+                super().__init__()
+                self.base_model = base
+                self.peft_config = {"default": {"r": 4}}
+
+            def get_base_model(self) -> torch.nn.Module:
+                return self.base_model
+
+            def merge_and_unload(self) -> torch.nn.Module:
+                return self.base_model
+
+            def save_pretrained(self, save_dir: str) -> None:
+                out = Path(save_dir)
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "adapter_config.json").write_text('{"r": 4}', encoding="utf-8")
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.base_model(x)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base = TinySyntheticViT(image_size=32)
+            tok_sentinel = _UnpicklableTokenizer()
+            seg_sentinel = _UnpicklableTokenizer()
+            base.tokenizer = tok_sentinel  # type: ignore[attr-defined]
+            base.word_segmenter = seg_sentinel  # type: ignore[attr-defined]
+            peft_mod = _PeftWithMergeAndSave(base)
+
+            emb = torch.nn.functional.normalize(torch.randn(1, 64), dim=-1)
+            assigns = {
+                "s0": LabelAssignment(
+                    sample_id="s0",
+                    labels=["cls_a"],
+                    source="seed",
+                    round_idx=0,
+                    confidence=1.0,
+                    status="seed",
+                )
+            }
+            state_dir = root / "merged_and_saved"
+            _, meta_file = save_inference_state(
+                state_dir,
+                task_name="image_cls",
+                backbone_name="TinySyntheticViT",
+                label_mode=LabelMode.SINGLE_LABEL,
+                embeddings=emb,
+                sample_ids=["s0"],
+                assignments=assigns,
+                bloom_cfg=BloomConfig(),
+                backbone=peft_mod,
+            )
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertTrue(meta["adapter_merged"])
+            self.assertEqual(meta["adapter_dir"], "adapter")
+            self.assertTrue((state_dir / "adapter" / "adapter_config.json").is_file())
+            self.assertIs(base.tokenizer, tok_sentinel)  # type: ignore[attr-defined]
+            self.assertIs(base.word_segmenter, seg_sentinel)  # type: ignore[attr-defined]
+
+    def test_pretrained_lora_reuse_and_fallback_and_filtered_dataset_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            img_dir = root / "raw_imgs"
+            for cls_name in ("cat", "dog"):
+                cdir = img_dir / cls_name
+                cdir.mkdir(parents=True, exist_ok=True)
+                for idx in range(3):
+                    color = (220, 40, 40) if cls_name == "cat" else (40, 40, 220)
+                    Image.new("RGB", (32, 32), color=color).save(cdir / f"{cls_name}_{idx}.png")
+
+            # 1) Pretrained LoRA exists on HF Hub -> loads adapter, skips task.adapt(), exports filtered_dataset.
+            class _FakePretrainedHub:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    self.repo_type = kwargs.get("repo_type", "model")
+
+                def has_remote_path(self, path_in_repo: str, *, required_files: tuple[str, ...] = ()) -> bool:
+                    return path_in_repo == "runs/demo/adapter" and "adapter_config.json" in required_files
+
+                def download_artifacts(
+                    self,
+                    path_in_repo: str,
+                    target_dir: str | Path,
+                    *,
+                    required_files: tuple[str, ...] = (),
+                    missing_ok: bool = False,
+                ) -> Path:
+                    out = Path(target_dir)
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "adapter_config.json").write_text('{"r": 4}', encoding="utf-8")
+                    return out
+
+            with (
+                patch("Sproutly.cli._has_package", return_value=True),
+                patch("Sproutly.cli.AdapterHub", _FakePretrainedHub),
+                patch("Sproutly.cli.LoRAManager.load_adapter", side_effect=lambda m, d: m) as mock_load,
+                patch.object(ImageClassificationTask, "adapt", side_effect=AssertionError("adapt must be skipped")),
+            ):
+                res = train_main(
+                    [
+                        "--task",
+                        "image_cls",
+                        "--data",
+                        str(img_dir),
+                        "--backbone",
+                        "TinySyntheticViT",
+                        "--seeds-per-class",
+                        "1",
+                        "--adapt",
+                        "--use-pretrained-lora",
+                        "--hf-repo-id",
+                        "user/model-repo",
+                        "--hf-path-in-repo",
+                        "runs/demo",
+                        "--amp-dtype",
+                        "fp32",
+                        "--filtered-min-confidence",
+                        "0.1",
+                        "--output-dir",
+                        str(root / "reused_out"),
+                    ]
+                )
+            self.assertEqual(mock_load.call_count, 1)
+            self.assertTrue(res["adapt_result"]["reused_pretrained"])
+            self.assertTrue(res["adapt_result"]["adapted"])
+            filtered_info = res["filtered_dataset"]
+            self.assertIsNotNone(filtered_info)
+            self.assertTrue(Path(filtered_info["jsonl_path"]).is_file())
+            self.assertGreater(filtered_info["filtered_count"], 0)
+
+            # 2) Pretrained LoRA missing on HF Hub -> warns and falls back to task.adapt() without redundant featurize().
+            class _MissingHub:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    pass
+
+                def has_remote_path(self, *args: object, **kwargs: object) -> bool:
+                    return False
+
+            featurize_calls = 0
+            orig_featurize = ImageClassificationTask.featurize
+
+            def _counting_featurize(
+                self_task: ImageClassificationTask, *args: object, **kwargs: object
+            ) -> tuple[torch.Tensor, list[str]]:
+                nonlocal featurize_calls
+                featurize_calls += 1
+                return orig_featurize(self_task, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                patch("Sproutly.cli._has_package", return_value=True),
+                patch("Sproutly.cli.AdapterHub", _MissingHub),
+                patch("Sproutly.Models.lora_adapter.LoRAManager.apply_lora", side_effect=lambda m, **kw: m),
+                patch.object(ImageClassificationTask, "featurize", _counting_featurize),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always")
+                fb_res = run_train_pipeline(
+                    task_name="image_cls",
+                    data_path=img_dir,
+                    backbone_name="TinySyntheticViT",
+                    seeds_per_class=1,
+                    adapt=True,
+                    use_lora=True,
+                    use_pretrained_lora=True,
+                    hf_repo_id="user/model-repo",
+                    hf_path_in_repo="runs/missing",
+                    amp_dtype="fp32",
+                    output_dir=root / "fallback_out",
+                )
+            self.assertTrue(any("pretrained lora" in str(w.message).lower() for w in caught))
+            self.assertFalse(fb_res["adapt_result"].get("reused_pretrained", False))
+            # featurize is called inside adapt() (before/after), NOT a redundant extra time in cli.py.
+            self.assertEqual(featurize_calls, 2)
+
+            # 3) use_filtered_dataset=True loads from HF dataset repo without sample_fraction, and falls back when absent.
+            filtered_samples = [
+                SampleRecord(id="flt_0", uri_or_text="alpha positive text", modality="text"),
+                SampleRecord(id="flt_1", uri_or_text="alpha second text", modality="text"),
+                SampleRecord(id="flt_2", uri_or_text="omega negative text", modality="text"),
+                SampleRecord(id="flt_3", uri_or_text="omega fourth text", modality="text"),
+            ]
+            filtered_labels = {
+                "flt_0": ["pos"],
+                "flt_1": ["pos"],
+                "flt_2": ["neg"],
+                "flt_3": ["neg"],
+            }
+
+            class _FilteredDatasetHub:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    self.repo_type = kwargs.get("repo_type")
+
+                def has_filtered_dataset(self, subset: str = "default", split: str = "train") -> bool:
+                    return self.repo_type == "dataset" and subset == "text_cls" and split == "train"
+
+            with (
+                patch("Sproutly.cli.AdapterHub", _FilteredDatasetHub),
+                patch("Sproutly.cli.import_hf_dataset", return_value=(filtered_samples, filtered_labels)) as mock_imp,
+                patch("Sproutly.cli.get_hf_token", return_value="hf_test_secret"),
+            ):
+                ds_res = train_main(
+                    [
+                        "--task",
+                        "text_cls",
+                        "--backbone",
+                        "TinySyntheticTextEncoder",
+                        "--seeds-per-class",
+                        "1",
+                        "--no-adapt",
+                        "--use-filtered-dataset",
+                        "--hf-dataset-repo-id",
+                        "user/ds-repo",
+                        "--hf-dataset-subset",
+                        "text_cls",
+                        "--hf-dataset-split",
+                        "train",
+                        "--sample-fraction",
+                        "0.25",
+                        "--output-dir",
+                        str(root / "filtered_ds_out"),
+                    ]
+                )
+            self.assertEqual(ds_res["num_samples"], 4)
+            self.assertIsNone(mock_imp.call_args.kwargs["sample_fraction"])
+            self.assertEqual(mock_imp.call_args.kwargs["token"], "hf_test_secret")
+            self.assertEqual(mock_imp.call_args.kwargs["subset"], "text_cls")
+
+            # Fallback to --data when filtered dataset is missing on HF Hub.
+            local_csv = root / "fallback_texts.csv"
+            with local_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "text", "label"])
+                writer.writerow(["t0", "alpha one", "pos"])
+                writer.writerow(["t1", "alpha two", "pos"])
+                writer.writerow(["t2", "omega one", "neg"])
+                writer.writerow(["t3", "omega two", "neg"])
+
+            class _MissingDatasetHub:
+                def __init__(self, *args: object, **kwargs: object) -> None:
+                    pass
+
+                def has_filtered_dataset(self, subset: str = "default", split: str = "train") -> bool:
+                    return False
+
+            with (
+                patch("Sproutly.cli.AdapterHub", _MissingDatasetHub),
+                warnings.catch_warnings(record=True) as ds_warn,
+            ):
+                warnings.simplefilter("always")
+                fb_ds_res = run_train_pipeline(
+                    task_name="text_cls",
+                    data_path=local_csv,
+                    backbone_name="TinySyntheticTextEncoder",
+                    seeds_per_class=1,
+                    adapt=False,
+                    use_filtered_dataset=True,
+                    hf_dataset_repo_id="user/ds-repo",
+                    output_dir=root / "filtered_fb_out",
+                )
+            self.assertTrue(any("filtered dataset" in str(w.message).lower() for w in ds_warn))
+            self.assertEqual(fb_ds_res["num_samples"], 4)
+
+    def test_hub_push_dataset_pipeline_and_eval_export_restore_samples(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            train_out = root / "train_text"
+            eval_out = root / "eval_text"
+            export_out = root / "export_text"
+            assets_dir = root / "assets"
+
+            local_csv = root / "texts.csv"
+            with local_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "text", "label"])
+                writer.writerow(["doc_0", "sproutly real alpha content", "pos"])
+                writer.writerow(["doc_1", "sproutly real alpha signal", "pos"])
+                writer.writerow(["doc_2", "sproutly real omega content", "neg"])
+                writer.writerow(["doc_3", "sproutly real omega signal", "neg"])
+
+            run_train_pipeline(
+                task_name="text_cls",
+                data_path=local_csv,
+                backbone_name="TinySyntheticTextEncoder",
+                seeds_per_class=1,
+                adapt=False,
+                output_dir=train_out,
+                assets_dir=assets_dir,
+            )
+
+            # run_export_pipeline without --data restores real uri_or_text from train_out/predictions.csv.
+            exported_csv = run_export_pipeline(
+                session_db=train_out / "session.db",
+                output_dir=export_out,
+                task_name="text_cls",
+                fmt="csv",
+            )
+            exported_text = exported_csv.read_text(encoding="utf-8")
+            self.assertIn("sproutly real alpha content", exported_text)
+
+            # run_eval_pipeline passes real content (not just sample_id) to plot_prediction_cases.
+            captured_records: list[list[dict[str, object]]] = []
+            with patch(
+                "Sproutly.cli.plot_prediction_cases",
+                side_effect=lambda recs, path: (captured_records.append(list(recs)), Path(path))[1],
+            ):
+                eval_main(
+                    [
+                        "--session-db",
+                        str(train_out / "session.db"),
+                        "--ground-truth",
+                        str(train_out / "ground_truth.json"),
+                        "--output-dir",
+                        str(eval_out),
+                        "--assets-dir",
+                        str(assets_dir),
+                        "--visualize",
+                    ]
+                )
+            self.assertEqual(len(captured_records), 1)
+            contents = {r["sample_id"]: r["content"] for r in captured_records[0]}
+            self.assertEqual(contents["doc_0"], "sproutly real alpha content")
+
+            # run_hub_push_dataset_pipeline forwards args to AdapterHub(repo_type="dataset").push_filtered_dataset.
+            captured_push: dict[str, object] = {}
+
+            class _FakeDatasetHub:
+                def __init__(self, **kwargs: object) -> None:
+                    captured_push["init"] = kwargs
+
+                def push_filtered_dataset(self, source_dir: object, **kwargs: object) -> dict[str, object]:
+                    captured_push["source_dir"] = Path(str(source_dir))
+                    captured_push["push_kwargs"] = kwargs
+                    return {
+                        "pushed_remote": True,
+                        "repo_id": "user/ds-repo",
+                        "subset": kwargs.get("subset"),
+                        "split": kwargs.get("split"),
+                        "num_rows": 4,
+                    }
+
+            with patch("Sproutly.cli.AdapterHub", _FakeDatasetHub):
+                push_res = run_hub_push_dataset_pipeline(
+                    source_dir=train_out / "filtered_dataset",
+                    repo_id="user/ds-repo",
+                    subset="text_cls",
+                    split="train",
+                    secret_name="MY_HF_SECRET",
+                    private=True,
+                    commit_message="Push filtered text",
+                )
+            self.assertTrue(push_res["pushed_remote"])
+            self.assertEqual(captured_push["init"]["repo_type"], "dataset")  # type: ignore[index]
+            self.assertEqual(captured_push["init"]["secret_name"], "MY_HF_SECRET")  # type: ignore[index]
+            self.assertEqual(captured_push["source_dir"], train_out / "filtered_dataset")
+            self.assertEqual(captured_push["push_kwargs"]["subset"], "text_cls")  # type: ignore[index]
+            self.assertTrue(captured_push["push_kwargs"]["private"])  # type: ignore[index]
+
+            # Verify CLI command `hub-push-dataset` routes to run_hub_push_dataset_pipeline.
+            with patch("Sproutly.cli.AdapterHub", _FakeDatasetHub):
+                cli_args = [
+                    "hub-push-dataset",
+                    "--source-dir",
+                    str(train_out / "filtered_dataset"),
+                    "--repo-id",
+                    "user/ds-repo",
+                    "--subset",
+                    "text_cls",
+                    "--split",
+                    "train",
+                ]
+                if HAS_TYPER:
+                    from typer.testing import CliRunner
+
+                    r_ds_push = CliRunner().invoke(app, cli_args)
+                    self.assertEqual(r_ds_push.exit_code, 0, msg=r_ds_push.output)
+                else:
+                    app(cli_args)
 
 
 if __name__ == "__main__":

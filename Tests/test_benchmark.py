@@ -35,6 +35,7 @@ from Benchmark.run_benchmark import (
     measure_step_latency_and_vram,
     run_benchmark,
 )
+from Sproutly.Core.hardware import HardwareProfile
 from Sproutly.Core.schemas import (
     AdaptConfig,
     BloomConfig,
@@ -1153,6 +1154,206 @@ class BenchmarkSuiteTests(unittest.TestCase):
             )
             self.assertFalse((cli_out / "hf_cache").exists())
             self.assertEqual(len(cli_res["raw_df"]), 2)
+
+    def test_run_benchmark_filtered_dataset_fallback_amp_dtype_and_sanitized_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            external_cache = tmp_path / "external_cache" / "hf_datasets"
+
+            img_dir = tmp_path / "filtered_imgs"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            samples: list[SampleRecord] = []
+            gt: dict[str, list[str]] = {}
+            rng = np.random.default_rng(7)
+            for idx in range(10):
+                cls_name = "cat" if idx < 5 else "dog"
+                val = 200 if idx < 5 else 50
+                arr = np.clip(val + rng.integers(-8, 9, size=(32, 32, 3)), 0, 255).astype(np.uint8)
+                p = img_dir / f"f_{idx:02d}.png"
+                Image.fromarray(arr).save(p)
+                sid = f"flt_{idx:02d}"
+                samples.append(SampleRecord(id=sid, uri_or_text=str(p), modality="image", split="train"))
+                gt[sid] = [cls_name]
+
+            # 1. Filtered dataset exists on HF -> loads directly from HF Dataset repo and applies amp_dtype="fp32".
+            out_hit = tmp_path / "OutHit"
+            assets_hit = tmp_path / "AssetsHit"
+            captured_hub_inits: list[dict[str, Any]] = []
+            captured_timing_amp: list[str] = []
+
+            class _FakeHubHit:
+                def __init__(self, **kwargs: Any) -> None:
+                    captured_hub_inits.append(kwargs)
+
+                def has_filtered_dataset(self, subset: str = "default", split: str = "train") -> bool:
+                    return subset == "image_cls" and split == "train"
+
+            real_measure = measure_step_latency_and_vram
+
+            def _spy_measure(*args: Any, **kwargs: Any) -> dict[str, float]:
+                captured_timing_amp.append(str(kwargs.get("amp_dtype")))
+                return real_measure(*args, **kwargs)
+
+            fake_hw = HardwareProfile(
+                device="cpu",
+                gpu_name=None,
+                vram_gb=0.0,
+                ram_gb=16.0,
+                cpu_count=4,
+                recommended_preset="cpu_only",
+                batch_size=16,
+                num_workers=0,
+                amp_dtype="bf16",
+            )
+            with (
+                patch("Benchmark.run_benchmark.detect_hardware", return_value=fake_hw),
+                patch("Benchmark.run_benchmark.AdapterHub", side_effect=lambda **kw: _FakeHubHit(**kw)),
+                patch("Benchmark.run_benchmark.get_hf_token", return_value="hf_test_secret_token"),
+                patch("Benchmark.run_benchmark.default_hf_cache_dir", return_value=external_cache),
+                patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)) as mock_hf_hit,
+                patch("Benchmark.run_benchmark.measure_step_latency_and_vram", side_effect=_spy_measure),
+            ):
+                res_hit = run_benchmark(
+                    task_name="image_cls",
+                    label_mode=LabelMode.SINGLE_LABEL,
+                    dataset="cifar10",
+                    backbone_name="TinySyntheticViT",
+                    k_seeds_list=[2],
+                    random_seeds=[42],
+                    baselines=["B0"],
+                    run_ablation_study=False,
+                    output_dir=out_hit,
+                    assets_dir=assets_hit,
+                    smoke_test=False,
+                    batch_size=4,
+                    image_size=32,
+                    amp_dtype="fp32",
+                    hf_dataset_repo_id="org/filtered-ds",
+                    hf_dataset_split="train",
+                    hf_secret_name="MY_HF_SECRET",
+                    use_filtered_dataset=True,
+                )
+
+            self.assertEqual(len(captured_hub_inits), 1)
+            self.assertEqual(captured_hub_inits[0]["repo_id"], "org/filtered-ds")
+            self.assertEqual(captured_hub_inits[0]["secret_name"], "MY_HF_SECRET")
+            self.assertEqual(captured_hub_inits[0]["repo_type"], "dataset")
+            mock_hf_hit.assert_called_once()
+            self.assertEqual(mock_hf_hit.call_args.args[0], "org/filtered-ds")
+            self.assertEqual(mock_hf_hit.call_args.kwargs["subset"], "image_cls")
+            self.assertEqual(mock_hf_hit.call_args.kwargs["split"], "train")
+            self.assertEqual(mock_hf_hit.call_args.kwargs["token"], "hf_test_secret_token")
+            self.assertIsNone(mock_hf_hit.call_args.kwargs["sample_fraction"])
+            self.assertEqual(captured_timing_amp, ["fp32"])
+            self.assertEqual(res_hit["raw_df"]["dataset"].tolist(), ["org/filtered-ds:image_cls"])
+
+            # 2. Filtered dataset absent on HF -> warns, falls back to original ds_item, and sanitizes slash in ds_item.
+            out_miss = tmp_path / "OutMiss"
+            assets_miss = tmp_path / "AssetsMiss"
+
+            class _FakeHubMiss:
+                def __init__(self, **kwargs: Any) -> None:
+                    self.kwargs = kwargs
+
+                def has_filtered_dataset(self, subset: str = "default", split: str = "train") -> bool:
+                    return False
+
+            with (
+                patch("Benchmark.run_benchmark.AdapterHub", side_effect=lambda **kw: _FakeHubMiss(**kw)),
+                patch("Benchmark.run_benchmark.default_hf_cache_dir", return_value=external_cache),
+                patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)) as mock_hf_miss,
+                warnings.catch_warnings(record=True) as caught_warnings,
+            ):
+                warnings.simplefilter("always")
+                res_miss = run_benchmark(
+                    task_name="image_cls",
+                    label_mode=LabelMode.SINGLE_LABEL,
+                    dataset="org/raw-dataset",
+                    backbone_name="TinySyntheticViT",
+                    k_seeds_list=[2],
+                    random_seeds=[42],
+                    baselines=["B0"],
+                    run_ablation_study=False,
+                    output_dir=out_miss,
+                    assets_dir=assets_miss,
+                    smoke_test=False,
+                    batch_size=4,
+                    image_size=32,
+                    amp_dtype="fp32",
+                    hf_dataset_repo_id="org/filtered-ds",
+                    hf_dataset_subset="custom_sub",
+                    hf_dataset_split="validation",
+                    use_filtered_dataset=True,
+                )
+
+            self.assertTrue(
+                any("falling back to 'org/raw-dataset'" in str(w.message) for w in caught_warnings)
+            )
+            mock_hf_miss.assert_called_once()
+            self.assertEqual(mock_hf_miss.call_args.args[0], "org/raw-dataset")
+            miss_cache_dir = Path(mock_hf_miss.call_args.kwargs["cache_dir"])
+            self.assertEqual(miss_cache_dir.parent.name, "org_raw-dataset")
+            self.assertEqual(res_miss["raw_df"]["dataset"].tolist(), ["org/raw-dataset"])
+
+            # 3. Verify CLI parser and main() forward the new flags.
+            parsed = build_parser().parse_args(
+                [
+                    "--smoke-test",
+                    "--amp-dtype",
+                    "fp32",
+                    "--hf-dataset-repo-id",
+                    "org/filtered-ds",
+                    "--hf-dataset-subset",
+                    "image_cls",
+                    "--hf-dataset-split",
+                    "train",
+                    "--hf-secret-name",
+                    "CUSTOM_HF_TOKEN",
+                    "--use-filtered-dataset",
+                ]
+            )
+            self.assertEqual(parsed.amp_dtype, "fp32")
+            self.assertEqual(parsed.hf_dataset_repo_id, "org/filtered-ds")
+            self.assertEqual(parsed.hf_dataset_subset, "image_cls")
+            self.assertEqual(parsed.hf_dataset_split, "train")
+            self.assertEqual(parsed.hf_secret_name, "CUSTOM_HF_TOKEN")
+            self.assertTrue(parsed.use_filtered_dataset)
+
+            cli_out = tmp_path / "CliFilteredOut"
+            cli_assets = tmp_path / "CliFilteredAssets"
+            with patch("Benchmark.run_benchmark.run_benchmark", return_value=res_hit) as mock_run_bench:
+                benchmark_main(
+                    [
+                        "--task",
+                        "image_cls",
+                        "--dataset",
+                        "cifar10",
+                        "--amp-dtype",
+                        "fp32",
+                        "--hf-dataset-repo-id",
+                        "org/filtered-ds",
+                        "--hf-dataset-subset",
+                        "image_cls",
+                        "--hf-dataset-split",
+                        "train",
+                        "--hf-secret-name",
+                        "CUSTOM_HF_TOKEN",
+                        "--use-filtered-dataset",
+                        "--no-ablation",
+                        "--output-dir",
+                        str(cli_out),
+                        "--assets-dir",
+                        str(cli_assets),
+                    ]
+                )
+            mock_run_bench.assert_called_once()
+            rb_kwargs = mock_run_bench.call_args.kwargs
+            self.assertEqual(rb_kwargs["amp_dtype"], "fp32")
+            self.assertEqual(rb_kwargs["hf_dataset_repo_id"], "org/filtered-ds")
+            self.assertEqual(rb_kwargs["hf_dataset_subset"], "image_cls")
+            self.assertEqual(rb_kwargs["hf_dataset_split"], "train")
+            self.assertEqual(rb_kwargs["hf_secret_name"], "CUSTOM_HF_TOKEN")
+            self.assertTrue(rb_kwargs["use_filtered_dataset"])
 
 
 if __name__ == "__main__":

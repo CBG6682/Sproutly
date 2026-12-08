@@ -392,7 +392,14 @@ def test_adapter_hub_traversal_guard_and_tmp_cleanup(tmp_path: Path) -> None:
         _assert_raises(ValueError, hub.exists_locally, bad_fp)
         _assert_raises(ValueError, hub.pull, bad_fp)
 
-    def _fake_snapshot_download(repo_id: str, token: str | None, allow_patterns: list[str], local_dir: str) -> str:
+    def _fake_snapshot_download(
+        repo_id: str,
+        token: str | None,
+        allow_patterns: list[str],
+        local_dir: str,
+        repo_type: str = "model",
+    ) -> str:
+        assert repo_type == "model"
         root = Path(local_dir)
         adapter_sub = root / "adapters" / "valid_fp_123"
         adapter_sub.mkdir(parents=True, exist_ok=True)
@@ -554,6 +561,59 @@ def test_detect_hardware_clamps_cuda_num_workers_to_cpu_count() -> None:
     assert hw.recommended_preset == "base"
     assert hw.cpu_count == 2
     assert hw.num_workers == 2
+
+
+def test_resolve_dataloader_kwargs_disables_workers_for_implicit_cpu() -> None:
+    try:
+        import Sproutly.Tasks.base as tasks_base_mod
+        from Sproutly.Tasks.base import TaskPlugin
+    except ImportError:
+        return
+
+    class _DummyTask(TaskPlugin):
+        task_type = TaskType.TEXT_CLS
+        name = "dummy"
+
+        def schema_info(self) -> dict[str, object]:
+            return {}
+
+        def featurize(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+        def adapt(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+        def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+        def export(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            raise NotImplementedError
+
+    cuda_hw = HardwareProfile(
+        device="cuda",
+        gpu_name="MockGPU",
+        vram_gb=8.0,
+        ram_gb=16.0,
+        cpu_count=4,
+        recommended_preset="small",
+        batch_size=8,
+        num_workers=2,
+        amp_dtype="fp16",
+    )
+    task_implicit = _DummyTask(hardware=None)
+    with patch.object(tasks_base_mod, "detect_hardware", return_value=cuda_hw):
+        assert task_implicit._resolve_dataloader_kwargs(None, device="cpu") == {
+            "num_workers": 0,
+            "pin_memory": False,
+        }
+        assert task_implicit._resolve_dataloader_kwargs(None, device="cuda") == {
+            "num_workers": 2,
+            "pin_memory": True,
+        }
+        assert task_implicit._resolve_dataloader_kwargs(cuda_hw, device="cpu") == {
+            "num_workers": 2,
+            "pin_memory": False,
+        }
 
 
 def _run_all() -> None:

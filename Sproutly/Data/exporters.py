@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
-from Sproutly.Core import LabelAssignment, REGISTRY, SampleRecord
+from Sproutly.Core import LabelAssignment, LabelMode, REGISTRY, SampleRecord
 
 
 def _normalize_assignment_map(
@@ -158,6 +158,123 @@ def export_predictions(
         return out_dir
 
     raise ValueError(f"Unsupported export format: {fmt!r}. Expected 'csv', 'jsonl', or 'folder'.")
+
+
+def export_filtered_dataset(
+    samples: Sequence[SampleRecord],
+    assignments: Mapping[str, LabelAssignment] | Sequence[LabelAssignment],
+    output_dir: str | Path,
+    *,
+    allowed_statuses: Sequence[str] = ("seed", "reviewed", "auto"),
+    min_confidence: float = 0.0,
+    label_delimiter: str = ";",
+    label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+) -> dict[str, Any]:
+    """Filter high-confidence assigned samples and export `filtered_dataset.jsonl` + `filtered_meta.json`.
+
+    Args:
+        samples: Sequence of dataset sample records.
+        assignments: Mapping or sequence of `LabelAssignment` predictions.
+        output_dir: Destination directory path.
+        allowed_statuses: Assignment statuses eligible for export.
+        min_confidence: Minimum assignment confidence score in `[0.0, 1.0]`.
+        label_delimiter: Delimiter used to serialize `label` in multi-label mode.
+        label_mode: Single-label or multi-label normalization mode.
+
+    Returns:
+        Summary dictionary containing exported paths, counts, modality, and sorted classes.
+    """
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mode = label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
+    allowed_set = {str(status) for status in allowed_statuses}
+    min_conf = float(min_confidence)
+    assignment_map = _normalize_assignment_map(assignments)
+
+    rows: list[dict[str, Any]] = []
+    class_set: set[str] = set()
+
+    for sample in samples:
+        assignment = assignment_map.get(sample.id)
+        if assignment is None:
+            continue
+        if assignment.status not in allowed_set:
+            continue
+        raw_labels = [str(lbl) for lbl in assignment.labels if str(lbl).strip()]
+        if not raw_labels:
+            continue
+        conf = float(assignment.confidence)
+        if conf < min_conf:
+            continue
+
+        if mode == LabelMode.SINGLE_LABEL:
+            labels = [raw_labels[0]]
+            label_val = raw_labels[0]
+        else:
+            labels = list(raw_labels)
+            label_val = label_delimiter.join(labels)
+
+        class_set.update(labels)
+        row: dict[str, Any] = {
+            "id": sample.id,
+            "modality": sample.modality,
+            "uri_or_text": sample.uri_or_text,
+            "labels": labels,
+            "label": label_val,
+            "status": assignment.status,
+            "confidence": conf,
+            "source": assignment.source,
+            "round_idx": int(assignment.round_idx),
+        }
+        if sample.modality == "image":
+            row["image"] = sample.uri_or_text
+        else:
+            row["text"] = sample.uri_or_text
+        rows.append(row)
+
+    kept_modalities = {str(row["modality"]) for row in rows}
+    if len(kept_modalities) == 1:
+        resolved_modality = next(iter(kept_modalities))
+    elif len(kept_modalities) > 1:
+        resolved_modality = "mixed"
+    else:
+        sample_modalities = {sample.modality for sample in samples}
+        if len(sample_modalities) == 1:
+            resolved_modality = next(iter(sample_modalities))
+        elif len(sample_modalities) > 1:
+            resolved_modality = "mixed"
+        else:
+            resolved_modality = "unknown"
+
+    classes = sorted(class_set)
+    jsonl_path = out_dir / "filtered_dataset.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    meta_path = out_dir / "filtered_meta.json"
+    meta_payload = {
+        "total_samples": len(samples),
+        "filtered_count": len(rows),
+        "skipped_count": len(samples) - len(rows),
+        "modality": resolved_modality,
+        "label_mode": mode.value,
+        "label_delimiter": label_delimiter,
+        "allowed_statuses": list(allowed_statuses),
+        "min_confidence": min_conf,
+        "classes": classes,
+    }
+    meta_path.write_text(json.dumps(meta_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "jsonl_path": jsonl_path,
+        "meta_path": meta_path,
+        "total_samples": len(samples),
+        "filtered_count": len(rows),
+        "skipped_count": len(samples) - len(rows),
+        "modality": resolved_modality,
+        "classes": classes,
+    }
 
 
 REGISTRY.register(

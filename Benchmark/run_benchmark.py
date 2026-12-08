@@ -8,12 +8,13 @@ import copy
 import csv
 import gc
 import json
+import re
 import sys
 import time
 import warnings
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 # Ensure project root is importable when invoked as `python Benchmark/run_benchmark.py`.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -43,7 +44,9 @@ from Sproutly.Models.text_backbone import TfidfSvdTextBackbone, TinySyntheticTex
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
+from Sproutly.Utils.adapter_hub import AdapterHub
 from Sproutly.Utils.repro import load_yaml_config, seed_everything
+from Sproutly.Utils.secrets import get_hf_token
 from Sproutly.Utils.visualize import plot_benchmark_comparison
 from Sproutly.cli import build_synthetic_smoke_dataset
 
@@ -482,8 +485,13 @@ def _load_benchmark_dataset(
     split: str | None = None,
     text_col: str | None = None,
     label_col: str | None = None,
+    hf_dataset_repo_id: str | None = None,
+    hf_dataset_subset: str | None = None,
+    hf_dataset_split: str = "train",
+    hf_secret_name: str = "HF_TOKEN",
+    use_filtered_dataset: bool = False,
 ) -> tuple[list[SampleRecord], dict[str, list[str]], dict[str, torch.Tensor] | None, str]:
-    """Load either synthetic smoke data or a real local/HuggingFace dataset."""
+    """Load either synthetic smoke data, an HF filtered dataset, or a real local/HF dataset."""
     if sample_fraction is not None:
         sample_fraction = float(sample_fraction)
         if not (0.0 < sample_fraction <= 1.0):
@@ -499,86 +507,149 @@ def _load_benchmark_dataset(
         )
         return samples, ground_truth, synthetic_images, "synthetic"
 
-    ds_path = Path(dataset_name)
-    is_local_source = ds_path.is_dir() or ds_path.is_file()
-    if ds_path.is_dir():
-        samples, ground_truth = import_image_folder(ds_path)
-    elif ds_path.is_file():
-        resolved_text_col, resolved_label_col = _infer_tabular_columns(
-            ds_path,
-            task_name=task_name,
-            text_col=text_col,
-            label_col=label_col,
-        )
-        samples, ground_truth = import_tabular(
-            ds_path,
-            text_col=resolved_text_col,
-            label_col=resolved_label_col,
-            modality="image" if task_name == "image_cls" else "text",
-            label_mode=label_mode,
-        )
-    else:
-        spec = REAL_DATASET_SPECS.get(dataset_name.lower(), {})
-        if spec and spec.get("task_name") and spec["task_name"] != task_name:
-            raise ValueError(
-                f"Dataset '{dataset_name}' belongs to task '{spec['task_name']}', "
-                f"but '--task {task_name}' was requested."
-            )
-        modality = spec.get("modality", "image" if task_name == "image_cls" else "text")
-        resolved_split = split or str(spec.get("split", "test"))
-        image_col = spec.get("image_col")
-        spec_text_col = text_col if text_col is not None else spec.get("text_col")
-        default_label_col = (
-            "label_text"
-            if dataset_name.lower() == "mteb/banking77"
-            else str(spec.get("label_col", "label"))
-        )
-        candidate_label_cols = spec.get("candidate_label_cols", {})
-        candidates = [str(spec.get("hf_name", dataset_name))] + [
-            str(n) for n in spec.get("fallback_hf_names", [])
-        ]
+    loaded_from_filtered = False
+    resolved_ds_label = dataset_name
+    samples: list[SampleRecord] = []
+    ground_truth: dict[str, list[str]] = {}
 
-        last_exc: Exception | None = None
-        samples, ground_truth = [], {}
-        for hf_id in candidates:
-            hf_label_col = (
-                label_col
-                if label_col is not None
-                else str(
-                    candidate_label_cols.get(
-                        hf_id,
-                        "label_text" if hf_id.lower() == "mteb/banking77" else default_label_col,
-                    )
-                )
+    if use_filtered_dataset:
+        if hf_dataset_repo_id and hf_dataset_repo_id.strip():
+            clean_repo = hf_dataset_repo_id.strip()
+            resolved_subset = (
+                hf_dataset_subset.strip()
+                if isinstance(hf_dataset_subset, str) and hf_dataset_subset.strip()
+                else task_name
             )
-            safe_hf = hf_id.replace("/", "__")
-            safe_split = resolved_split.replace("/", "__")
-            hf_cache_dir = (cache_dir / f"{safe_hf}__{safe_split}") if cache_dir is not None else None
-            try:
+            resolved_hf_split = (
+                hf_dataset_split.strip()
+                if isinstance(hf_dataset_split, str) and hf_dataset_split.strip()
+                else "train"
+            )
+            hub = AdapterHub(
+                repo_id=clean_repo,
+                secret_name=hf_secret_name,
+                repo_type="dataset",
+            )
+            if hub.has_filtered_dataset(subset=resolved_subset, split=resolved_hf_split):
+                token = get_hf_token(secret_name=hf_secret_name)
+                modality: Literal["image", "text"] = "image" if task_name == "image_cls" else "text"
+                safe_repo = re.sub(r"[^A-Za-z0-9_.-]+", "_", clean_repo)
+                base_cache = cache_dir.parent if cache_dir is not None else default_hf_cache_dir("hf_datasets")
+                filtered_cache_dir = base_cache / f"{safe_repo}__{resolved_subset}__{resolved_hf_split}"
                 samples, ground_truth = import_hf_dataset(
-                    hf_id,
-                    split=resolved_split,
+                    clean_repo,
+                    split=resolved_hf_split,
+                    subset=resolved_subset,
+                    text_col="text" if modality == "text" else None,
+                    image_col="image" if modality == "image" else None,
+                    label_col="label",
+                    id_col="id",
                     modality=modality,
-                    image_col=image_col,
-                    text_col=spec_text_col,
-                    label_col=hf_label_col,
                     label_mode=label_mode,
                     max_samples=max_samples,
-                    sample_fraction=sample_fraction,
-                    cache_dir=hf_cache_dir,
+                    sample_fraction=None,
+                    cache_dir=filtered_cache_dir,
                     seed=seed,
                     stratified=True,
+                    token=token,
                 )
-                last_exc = None
-                break
-            except ImportError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-        if last_exc is not None:
-            raise RuntimeError(
-                f"Failed to load dataset '{dataset_name}' from candidates {candidates}: {last_exc}"
-            ) from last_exc
+                loaded_from_filtered = True
+                resolved_ds_label = f"{clean_repo}:{resolved_subset}"
+            else:
+                warnings.warn(
+                    f"Filtered dataset '{clean_repo}' (subset={resolved_subset}, split={resolved_hf_split}) "
+                    f"was not found on Hugging Face Hub; falling back to '{dataset_name}'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        else:
+            warnings.warn(
+                f"use_filtered_dataset=True requires hf_dataset_repo_id; falling back to '{dataset_name}'.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    ds_path = Path(dataset_name)
+    is_local_source = (not loaded_from_filtered) and (ds_path.is_dir() or ds_path.is_file())
+    if not loaded_from_filtered:
+        if ds_path.is_dir():
+            samples, ground_truth = import_image_folder(ds_path)
+        elif ds_path.is_file():
+            resolved_text_col, resolved_label_col = _infer_tabular_columns(
+                ds_path,
+                task_name=task_name,
+                text_col=text_col,
+                label_col=label_col,
+            )
+            samples, ground_truth = import_tabular(
+                ds_path,
+                text_col=resolved_text_col,
+                label_col=resolved_label_col,
+                modality="image" if task_name == "image_cls" else "text",
+                label_mode=label_mode,
+            )
+        else:
+            spec = REAL_DATASET_SPECS.get(dataset_name.lower(), {})
+            if spec and spec.get("task_name") and spec["task_name"] != task_name:
+                raise ValueError(
+                    f"Dataset '{dataset_name}' belongs to task '{spec['task_name']}', "
+                    f"but '--task {task_name}' was requested."
+                )
+            modality = spec.get("modality", "image" if task_name == "image_cls" else "text")
+            resolved_split = split or str(spec.get("split", "test"))
+            image_col = spec.get("image_col")
+            spec_text_col = text_col if text_col is not None else spec.get("text_col")
+            default_label_col = (
+                "label_text"
+                if dataset_name.lower() == "mteb/banking77"
+                else str(spec.get("label_col", "label"))
+            )
+            candidate_label_cols = spec.get("candidate_label_cols", {})
+            candidates = [str(spec.get("hf_name", dataset_name))] + [
+                str(n) for n in spec.get("fallback_hf_names", [])
+            ]
+
+            last_exc: Exception | None = None
+            samples, ground_truth = [], {}
+            for hf_id in candidates:
+                hf_label_col = (
+                    label_col
+                    if label_col is not None
+                    else str(
+                        candidate_label_cols.get(
+                            hf_id,
+                            "label_text" if hf_id.lower() == "mteb/banking77" else default_label_col,
+                        )
+                    )
+                )
+                safe_hf = hf_id.replace("/", "__")
+                safe_split = resolved_split.replace("/", "__")
+                hf_cache_dir = (cache_dir / f"{safe_hf}__{safe_split}") if cache_dir is not None else None
+                try:
+                    samples, ground_truth = import_hf_dataset(
+                        hf_id,
+                        split=resolved_split,
+                        modality=modality,
+                        image_col=image_col,
+                        text_col=spec_text_col,
+                        label_col=hf_label_col,
+                        label_mode=label_mode,
+                        max_samples=max_samples,
+                        sample_fraction=sample_fraction,
+                        cache_dir=hf_cache_dir,
+                        seed=seed,
+                        stratified=True,
+                    )
+                    last_exc = None
+                    break
+                except ImportError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+            if last_exc is not None:
+                raise RuntimeError(
+                    f"Failed to load dataset '{dataset_name}' from candidates {candidates}: {last_exc}"
+                ) from last_exc
 
     labeled_samples = [s for s in samples if s.id in ground_truth and ground_truth[s.id]]
     if is_local_source and sample_fraction is not None and labeled_samples:
@@ -600,7 +671,7 @@ def _load_benchmark_dataset(
     filtered_gt = {sid: list(ground_truth[sid]) for sid in labeled_ids if sid in ground_truth}
     if not labeled_samples:
         raise ValueError(f"Loaded dataset '{dataset_name}' contains 0 labeled samples.")
-    return labeled_samples, filtered_gt, None, dataset_name
+    return labeled_samples, filtered_gt, None, resolved_ds_label
 
 
 def _infer_vision_image_size(backbone: Any, preferred_size: int = 224) -> tuple[int, int]:
@@ -814,6 +885,12 @@ def run_benchmark(
     lora_rank: int | None = None,
     text_col: str | None = None,
     label_col: str | None = None,
+    amp_dtype: str | None = None,
+    hf_dataset_repo_id: str | None = None,
+    hf_dataset_subset: str | None = None,
+    hf_dataset_split: str = "train",
+    hf_secret_name: str = "HF_TOKEN",
+    use_filtered_dataset: bool = False,
 ) -> dict[str, Any]:
     """Execute full B0-B8 benchmark, timing/VRAM measurement, ablation, and plotting."""
     hw = detect_hardware()
@@ -835,6 +912,12 @@ def run_benchmark(
 
     bloom_cfg = BloomConfig.from_dict(bloom_dict) if bloom_dict else BloomConfig()
     adapt_cfg = AdaptConfig.from_dict(adapt_dict) if adapt_dict else AdaptConfig()
+    resolved_amp_override = (
+        amp_dtype.strip() if isinstance(amp_dtype, str) and amp_dtype.strip() else None
+    )
+    if resolved_amp_override is not None:
+        hw_for_run = replace(hw_for_run, amp_dtype=resolved_amp_override)
+        adapt_cfg.training.amp_dtype = resolved_amp_override
     mode = label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
 
     presets_map = presets_cfg.get("presets", {}) if isinstance(presets_cfg, Mapping) else {}
@@ -905,6 +988,7 @@ def run_benchmark(
         used_backbones.append(resolved_backbone)
         model_spec = _lookup_model_spec(models_cfg, task_name, resolved_backbone)
 
+        safe_ds_item = re.sub(r"[^A-Za-z0-9_.-]+", "_", ds_item)
         samples, ground_truth, synthetic_images, ds_label = _load_benchmark_dataset(
             "synthetic" if is_synth_ds else ds_item,
             task_name=task_name,
@@ -912,10 +996,15 @@ def run_benchmark(
             max_samples=sample_count,
             seed=seed_list[0],
             sample_fraction=sample_fraction,
-            cache_dir=default_hf_cache_dir("hf_datasets") / ds_item,
+            cache_dir=default_hf_cache_dir("hf_datasets") / safe_ds_item,
             split=dataset_split,
             text_col=text_col,
             label_col=label_col,
+            hf_dataset_repo_id=hf_dataset_repo_id,
+            hf_dataset_subset=hf_dataset_subset,
+            hf_dataset_split=hf_dataset_split,
+            hf_secret_name=hf_secret_name,
+            use_filtered_dataset=bool(use_filtered_dataset) and not is_synth_ds,
         )
 
         ds_adapt_cfg = copy.deepcopy(adapt_cfg).resolve_with_hardware(hw_for_run)
@@ -955,8 +1044,8 @@ def run_benchmark(
                 timing_metrics = measure_step_latency_and_vram(
                     timing_backbone,
                     timing_inputs,
-                    device=hw.device,
-                    amp_dtype=hw.amp_dtype,
+                    device=hw_for_run.device,
+                    amp_dtype=hw_for_run.amp_dtype,
                     warmup_steps=int(timing_cfg.get("warmup_steps", 5)),
                     num_iters=int(timing_cfg.get("num_iters", 20)),
                 )
@@ -972,8 +1061,8 @@ def run_benchmark(
                 timing_metrics = measure_step_latency_and_vram(
                     active_backbone,
                     timing_inputs,
-                    device=hw.device,
-                    amp_dtype=hw.amp_dtype,
+                    device=hw_for_run.device,
+                    amp_dtype=hw_for_run.amp_dtype,
                     warmup_steps=int(timing_cfg.get("warmup_steps", 5)),
                     num_iters=int(timing_cfg.get("num_iters", 20)),
                 )
@@ -1187,6 +1276,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-length", type=int, default=None, help="Override text sequence max length.")
     parser.add_argument("--adapt-epochs", type=int, default=None, help="Override LoRA adaptation epochs.")
     parser.add_argument("--lora-rank", type=int, default=None, help="Override LoRA rank.")
+    parser.add_argument("--amp-dtype", type=str, default=None, help="Optional AMP dtype override (e.g. auto, fp32, fp16, bf16).")
+    parser.add_argument("--hf-dataset-repo-id", type=str, default=None, help="Optional Hugging Face Dataset repo ID for filtered datasets.")
+    parser.add_argument("--hf-dataset-subset", type=str, default=None, help="Optional subset/config name inside the HF Dataset repo (defaults to task name).")
+    parser.add_argument("--hf-dataset-split", type=str, default="train", help="Dataset split inside the HF Dataset repo (default: train).")
+    parser.add_argument("--hf-secret-name", type=str, default="HF_TOKEN", help="Environment/Colab secret name for Hugging Face token.")
+    parser.add_argument("--use-filtered-dataset", action="store_true", help="Load pre-filtered dataset from HF Dataset repo when available.")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast synthetic CPU smoke benchmark.")
     parser.add_argument("--no-ablation", action="store_true", help="Skip ablation sweep.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory for CSV/JSON outputs (defaults to Configs/benchmark.yaml output.results_dir).")
@@ -1220,6 +1315,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         lora_rank=args.lora_rank,
         text_col=args.text_col,
         label_col=args.label_col,
+        amp_dtype=args.amp_dtype,
+        hf_dataset_repo_id=args.hf_dataset_repo_id,
+        hf_dataset_subset=args.hf_dataset_subset,
+        hf_dataset_split=args.hf_dataset_split,
+        hf_secret_name=args.hf_secret_name,
+        use_filtered_dataset=bool(args.use_filtered_dataset),
     )
     print(
         json.dumps(

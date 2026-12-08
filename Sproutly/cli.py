@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import copy
 import csv
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -21,6 +22,7 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import numpy as np
 import torch
 
+from Sproutly.Core.cache import compute_dataset_hash
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware, resolve_amp_dtype
 from Sproutly.Core.schemas import (
     AdaptConfig,
@@ -32,7 +34,7 @@ from Sproutly.Core.schemas import (
     TaskType,
 )
 from Sproutly.Core.session import SessionStore
-from Sproutly.Data.exporters import export_predictions
+from Sproutly.Data.exporters import export_filtered_dataset, export_predictions
 from Sproutly.Data.importers import (
     default_hf_cache_dir,
     import_hf_dataset,
@@ -52,6 +54,7 @@ from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
 from Sproutly.Utils.adapter_hub import AdapterHub
 from Sproutly.Utils.repro import load_yaml_config, seed_everything
+from Sproutly.Utils.secrets import get_hf_token
 from Sproutly.Utils.visualize import (
     plot_embedding_projection,
     plot_prediction_cases,
@@ -828,6 +831,235 @@ def _build_prediction_records(
     return records
 
 
+def _restore_samples_from_output_dir(
+    session_db_path: Path | None,
+    sample_ids: Sequence[str],
+    default_modality: Literal["image", "text"] = "text",
+) -> list[SampleRecord]:
+    """Restore real uri_or_text and modality from exported predictions next to session_db_path."""
+    restored: dict[str, tuple[str, Literal["image", "text"], str]] = {}
+    if session_db_path is not None:
+        db_path = Path(session_db_path)
+        if db_path.is_file() and db_path.suffix.lower() in {".csv", ".jsonl"}:
+            candidates = [db_path]
+        else:
+            base_dir = db_path if db_path.is_dir() else db_path.parent
+            candidates = [
+                cand
+                for cand in (base_dir / "predictions.jsonl", base_dir / "predictions.csv")
+                if cand.is_file()
+            ]
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+        for cand in candidates:
+            rows: list[Mapping[str, Any]] = []
+            try:
+                if cand.suffix.lower() == ".jsonl":
+                    with cand.open("r", encoding="utf-8") as handle:
+                        for line in handle:
+                            if line.strip():
+                                rows.append(json.loads(line))
+                elif cand.suffix.lower() == ".csv":
+                    with cand.open("r", encoding="utf-8", newline="") as handle:
+                        rows.extend(csv.DictReader(handle))
+            except Exception:
+                continue
+            for row in rows:
+                sid = str(row.get("sample_id") or row.get("id") or "").strip()
+                if not sid or sid in restored:
+                    continue
+                raw_uri = row.get("uri_or_text")
+                uri = str(raw_uri) if raw_uri is not None and str(raw_uri) != "" else sid
+                raw_mod = str(row.get("modality") or default_modality).strip().lower()
+                mod: Literal["image", "text"] = "image" if raw_mod == "image" else "text"
+                split_val = str(row.get("split") or "train")
+                restored[sid] = (uri, mod, split_val)
+            if restored:
+                break
+
+    samples: list[SampleRecord] = []
+    for sid in sample_ids:
+        if sid in restored:
+            uri, mod, split_val = restored[sid]
+            samples.append(SampleRecord(id=sid, uri_or_text=uri, modality=mod, split=split_val))
+        else:
+            samples.append(SampleRecord(id=sid, uri_or_text=sid, modality=default_modality))
+    return samples
+
+
+def _load_filtered_hf_dataset(
+    task_name: Literal["image_cls", "text_cls"],
+    repo_id: str,
+    *,
+    subset: str | None = None,
+    split: str = "train",
+    secret_name: str = "HF_TOKEN",
+    label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+    seeds_path: str | Path | None = None,
+    seeds_per_class: int | None = None,
+    seed: int = 42,
+    max_samples: int | None = None,
+) -> tuple[list[SampleRecord], dict[str, list[str]], dict[str, list[str]]] | None:
+    """Load an already-filtered dataset from an HF Dataset repo if present."""
+    clean_repo = repo_id.strip()
+    if not clean_repo:
+        return None
+    resolved_subset = subset.strip() if isinstance(subset, str) and subset.strip() else task_name
+    resolved_split = split.strip() if isinstance(split, str) and split.strip() else "train"
+
+    hub = AdapterHub(
+        repo_id=clean_repo,
+        secret_name=secret_name,
+        repo_type="dataset",
+    )
+    if not hub.has_filtered_dataset(subset=resolved_subset, split=resolved_split):
+        return None
+
+    token = get_hf_token(secret_name=secret_name)
+    modality: Literal["image", "text"] = "image" if task_name == "image_cls" else "text"
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", clean_repo)
+    cache_dir = default_hf_cache_dir("hf_datasets") / safe_name
+
+    # Preserve every filtered row unless max_samples is explicitly bounded.
+    samples, file_labels = import_hf_dataset(
+        clean_repo,
+        split=resolved_split,
+        subset=resolved_subset,
+        text_col="text" if modality == "text" else None,
+        image_col="image" if modality == "image" else None,
+        label_col="label",
+        id_col="id",
+        modality=modality,
+        label_mode=label_mode,
+        max_samples=max_samples,
+        sample_fraction=None,
+        cache_dir=cache_dir,
+        seed=seed,
+        stratified=True,
+        token=token,
+    )
+    if seeds_path is not None:
+        seed_labels = _load_label_mapping(seeds_path, label_mode=label_mode)
+        ground_truth = dict(file_labels)
+    elif seeds_per_class is not None:
+        seed_labels = _sample_k_seeds_per_class(file_labels, k=seeds_per_class, seed=seed)
+        ground_truth = dict(file_labels)
+    elif 0 < len(file_labels) < len(samples):
+        seed_labels = dict(file_labels)
+        ground_truth = {}
+    else:
+        seed_labels = {}
+        ground_truth = dict(file_labels)
+    return samples, seed_labels, ground_truth
+
+
+def _try_load_pretrained_lora_from_hub(
+    task: ImageClassificationTask | TextClassificationTask,
+    *,
+    out_dir: str | Path,
+    hf_repo_id: str,
+    hf_path_in_repo: str | None,
+    hf_secret_name: str,
+    samples: Sequence[SampleRecord],
+) -> dict[str, Any] | None:
+    """Check HF Hub for an existing LoRA adapter and load it onto task.backbone when found."""
+    clean_repo = hf_repo_id.strip()
+    if not clean_repo:
+        return None
+
+    raw_subpath = (hf_path_in_repo or "weights").strip().strip("/")
+    if raw_subpath in ("", "."):
+        candidates = ["adapter", "."]
+    elif raw_subpath == "adapter" or raw_subpath.endswith("/adapter"):
+        candidates = [raw_subpath]
+    else:
+        candidates = [f"{raw_subpath}/adapter", raw_subpath]
+
+    hub = AdapterHub(
+        repo_id=clean_repo,
+        secret_name=hf_secret_name,
+        repo_type="model",
+    )
+    adapter_dir = Path(out_dir) / "adapter"
+
+    for subpath in candidates:
+        if not hub.has_remote_path(subpath, required_files=("adapter_config.json",)):
+            continue
+        downloaded = hub.download_artifacts(
+            subpath,
+            adapter_dir,
+            required_files=("adapter_config.json",),
+            missing_ok=True,
+        )
+        if downloaded is None:
+            continue
+
+        with torch.inference_mode(False):
+            task.backbone = LoRAManager.load_adapter(task.backbone, downloaded)
+        ds_hash = compute_dataset_hash(samples)
+        cfg_file = downloaded / "adapter_config.json"
+        cfg_bytes = cfg_file.read_bytes() if cfg_file.is_file() else b""
+        fp_hash = hashlib.sha256(
+            f"{clean_repo}\x00{subpath}\x00{task.backbone_name}\x00{ds_hash}\x00".encode("utf-8")
+            + cfg_bytes
+        ).hexdigest()[:24]
+        task._adapter_fingerprint = fp_hash
+        return {
+            "adapted": True,
+            "reused_pretrained": True,
+            "rolled_back": False,
+            "adapter_path": str(downloaded),
+            "fingerprint": fp_hash,
+            "reason": "Loaded pretrained LoRA adapter from Hugging Face Hub.",
+        }
+
+    warnings.warn(
+        f"Pretrained LoRA adapter was not found on Hugging Face Hub repo '{clean_repo}' "
+        f"(checked {candidates}); falling back to LoRA fine-tuning.",
+        UserWarning,
+        stacklevel=2,
+    )
+    return None
+
+
+def _deepcopy_backbone_safely(backbone: torch.nn.Module) -> torch.nn.Module:
+    """Deep-copy a backbone while temporarily detaching non-picklable tokenizer/segmenter hooks."""
+    targets: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _collect(obj: Any) -> None:
+        if obj is None or id(obj) in seen_ids:
+            return
+        seen_ids.add(id(obj))
+        targets.append(obj)
+
+    _collect(backbone)
+    base_attr = getattr(backbone, "base_model", None)
+    _collect(base_attr)
+    _collect(getattr(base_attr, "model", None))
+    if hasattr(backbone, "get_base_model"):
+        try:
+            _collect(backbone.get_base_model())
+        except Exception:
+            pass
+
+    detached: list[tuple[Any, str, Any]] = []
+    for obj in targets:
+        obj_dict = getattr(obj, "__dict__", None)
+        if not isinstance(obj_dict, dict):
+            continue
+        for attr_name in ("tokenizer", "word_segmenter"):
+            if attr_name in obj_dict:
+                detached.append((obj, attr_name, obj_dict[attr_name]))
+                setattr(obj, attr_name, None)
+
+    try:
+        return copy.deepcopy(backbone)
+    finally:
+        for obj, attr_name, orig_val in detached:
+            setattr(obj, attr_name, orig_val)
+
+
 def save_inference_state(
     output_dir: str | Path,
     *,
@@ -872,7 +1104,7 @@ def save_inference_state(
         saved_backbone = backbone
         if is_peft and hasattr(backbone, "merge_and_unload"):
             try:
-                copied = copy.deepcopy(backbone)
+                copied = _deepcopy_backbone_safely(backbone)
                 merged = copied.merge_and_unload()
                 if isinstance(merged, torch.nn.Module):
                     saved_backbone = merged
@@ -880,13 +1112,13 @@ def save_inference_state(
             except Exception:
                 saved_backbone = backbone
 
-        if is_peft and not adapter_merged and (
+        if is_peft and (
             hasattr(backbone, "save_pretrained")
             or hasattr(getattr(backbone, "backbone", None), "save_pretrained")
         ):
             LoRAManager.save_adapter(backbone, out / "adapter")
             adapter_dir = "adapter"
-            if hasattr(backbone, "get_base_model"):
+            if not adapter_merged and hasattr(backbone, "get_base_model"):
                 try:
                     base_mod = backbone.get_base_model()
                     if isinstance(base_mod, torch.nn.Module):
@@ -991,11 +1223,21 @@ def run_train_pipeline(
     lora_rank: int | None = None,
     lora_alpha: int | None = None,
     lr: float | None = None,
+    amp_dtype: str | None = None,
     hf_split: str | None = None,
     hf_subset: str | None = None,
     image_col: str | None = None,
     max_samples: int | None = None,
     sample_fraction: float | None = None,
+    hf_repo_id: str | None = None,
+    hf_path_in_repo: str | None = None,
+    hf_secret_name: str = "HF_TOKEN",
+    use_pretrained_lora: bool = False,
+    hf_dataset_repo_id: str | None = None,
+    hf_dataset_subset: str | None = None,
+    hf_dataset_split: str = "train",
+    use_filtered_dataset: bool = False,
+    filtered_min_confidence: float = 0.0,
 ) -> dict[str, Any]:
     """Execute end-to-end training: DataLoader -> Adapt -> Checkpoint -> Featurize -> Bloom -> Export."""
     seed_everything(seed)
@@ -1027,6 +1269,8 @@ def run_train_pipeline(
         adapt_cfg.lora.alpha = max(1, int(lora_alpha))
     if lr is not None:
         adapt_cfg.training.lr = float(lr)
+    if amp_dtype is not None and str(amp_dtype).strip():
+        adapt_cfg.training.amp_dtype = str(amp_dtype).strip()
 
     synthetic_images: dict[str, torch.Tensor] | None = None
     if smoke_test:
@@ -1045,22 +1289,56 @@ def run_train_pipeline(
         )
         allow_synth_fallback = True
     else:
-        samples, seed_labels, ground_truth = _load_dataset_for_task(
-            task_name,
-            data_path,
-            label_mode=label_mode,
-            seeds_path=seeds_path,
-            seeds_per_class=seeds_per_class,
-            seed=seed,
-            text_col=text_col,
-            label_col=label_col,
-            id_col=id_col,
-            hf_split=hf_split,
-            hf_subset=hf_subset,
-            image_col=image_col,
-            max_samples=max_samples,
-            sample_fraction=sample_fraction,
-        )
+        loaded_from_filtered = False
+        if use_filtered_dataset:
+            if hf_dataset_repo_id and hf_dataset_repo_id.strip():
+                filtered_loaded = _load_filtered_hf_dataset(
+                    task_name,
+                    hf_dataset_repo_id.strip(),
+                    subset=hf_dataset_subset,
+                    split=hf_dataset_split,
+                    secret_name=hf_secret_name,
+                    label_mode=label_mode,
+                    seeds_path=seeds_path,
+                    seeds_per_class=seeds_per_class,
+                    seed=seed,
+                    max_samples=max_samples,
+                )
+                if filtered_loaded is not None:
+                    samples, seed_labels, ground_truth = filtered_loaded
+                    loaded_from_filtered = True
+                else:
+                    warnings.warn(
+                        f"Filtered dataset '{hf_dataset_repo_id.strip()}' "
+                        f"(subset={hf_dataset_subset or task_name}, split={hf_dataset_split}) "
+                        "was not found on Hugging Face Hub; falling back to --data.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            else:
+                warnings.warn(
+                    "use_filtered_dataset=True requires hf_dataset_repo_id; falling back to --data.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        if not loaded_from_filtered:
+            samples, seed_labels, ground_truth = _load_dataset_for_task(
+                task_name,
+                data_path,
+                label_mode=label_mode,
+                seeds_path=seeds_path,
+                seeds_per_class=seeds_per_class,
+                seed=seed,
+                text_col=text_col,
+                label_col=label_col,
+                id_col=id_col,
+                hf_split=hf_split,
+                hf_subset=hf_subset,
+                image_col=image_col,
+                max_samples=max_samples,
+                sample_fraction=sample_fraction,
+            )
         effective_backbone = backbone_name or _resolve_default_backbone(
             task_name, smoke_test=False
         )
@@ -1082,11 +1360,13 @@ def run_train_pipeline(
 
     if smoke_test:
         task_hw = None
-    elif batch_size is not None:
-        # Keep explicit CLI batch_size from being clamped down by hardware preset defaults.
-        task_hw = replace(hw_profile, batch_size=max(1, int(batch_size)))
     else:
         task_hw = hw_profile
+        if batch_size is not None:
+            # Keep explicit CLI batch_size from being clamped down by hardware preset defaults.
+            task_hw = replace(task_hw, batch_size=max(1, int(batch_size)))
+        if amp_dtype is not None and str(amp_dtype).strip():
+            task_hw = replace(task_hw, amp_dtype=adapt_cfg.training.amp_dtype)
 
     task = _create_task_plugin(
         task_name,
@@ -1116,34 +1396,61 @@ def run_train_pipeline(
         )
     actual_use_lora = bool(use_lora and has_peft)
     if adapt:
-        adapt_result = task.adapt(
-            samples,
-            adapt_cfg=adapt_cfg,
-            seed_labels=seed_labels or None,
-            hardware=task_hw,
-            use_lora=actual_use_lora,
-            checkpoint_dir=ckpt_dir,
-            smoke_test=smoke_test,
-        )
-        ckpt_path = (adapt_result.get("train_result") or {}).get("checkpoint_path")
-        if ckpt_path and Path(ckpt_path).exists():
-            # Verify saved checkpoint payload contains full resume state without mutating rollback state
-            payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-            required_keys = {"model", "optimizer", "scheduler", "rng_state"}
-            has_keys = required_keys.issubset(payload.keys())
-            all_finite = all(
-                torch.isfinite(v).all().item()
-                for v in payload.get("model", {}).values()
-                if isinstance(v, torch.Tensor)
+        if not smoke_test and actual_use_lora and use_pretrained_lora:
+            if hf_repo_id and hf_repo_id.strip():
+                adapt_result = _try_load_pretrained_lora_from_hub(
+                    task,
+                    out_dir=out_dir,
+                    hf_repo_id=hf_repo_id.strip(),
+                    hf_path_in_repo=hf_path_in_repo,
+                    hf_secret_name=hf_secret_name,
+                    samples=samples,
+                )
+            else:
+                warnings.warn(
+                    "use_pretrained_lora=True requires hf_repo_id; falling back to LoRA fine-tuning.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if adapt_result is None:
+            adapt_result = task.adapt(
+                samples,
+                adapt_cfg=adapt_cfg,
+                seed_labels=seed_labels or None,
+                hardware=task_hw,
+                use_lora=actual_use_lora,
+                checkpoint_dir=ckpt_dir,
+                smoke_test=smoke_test,
             )
-            adapt_result["checkpoint_verified"] = bool(has_keys and all_finite)
+            ckpt_path = (adapt_result.get("train_result") or {}).get("checkpoint_path")
+            if ckpt_path and Path(ckpt_path).exists():
+                # Verify saved checkpoint payload contains full resume state without mutating rollback state
+                payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+                required_keys = {"model", "optimizer", "scheduler", "rng_state"}
+                has_keys = required_keys.issubset(payload.keys())
+                all_finite = all(
+                    torch.isfinite(v).all().item()
+                    for v in payload.get("model", {}).values()
+                    if isinstance(v, torch.Tensor)
+                )
+                adapt_result["checkpoint_verified"] = bool(has_keys and all_finite)
 
-    embeddings, sample_ids = task.featurize(samples, use_cache=False)
+    if (
+        adapt_result is not None
+        and isinstance(adapt_result.get("after_embeddings"), torch.Tensor)
+        and isinstance(adapt_result.get("sample_ids"), (list, tuple))
+        and len(adapt_result["sample_ids"]) == len(samples)
+    ):
+        embeddings = adapt_result["after_embeddings"]
+        sample_ids = list(adapt_result["sample_ids"])
+    else:
+        embeddings, sample_ids = task.featurize(samples, use_cache=False)
     if not torch.isfinite(embeddings).all():
         raise ValueError("Extracted embeddings contain NaN or Inf values.")
 
     propose_result: dict[str, Any] = {}
     exported_path: Path | None = None
+    filtered_summary: dict[str, Any] | None = None
     session_db_path = out_dir / safe_db_name
 
     if run_bloom:
@@ -1193,6 +1500,13 @@ def run_train_pipeline(
             assignments=assignments,
             bloom_cfg=bloom_cfg,
             backbone=task.backbone if isinstance(task.backbone, torch.nn.Module) else None,
+        )
+        filtered_summary = export_filtered_dataset(
+            samples,
+            assignments,
+            out_dir / "filtered_dataset",
+            min_confidence=filtered_min_confidence,
+            label_mode=label_mode,
         )
     else:
         assignments = {}
@@ -1255,6 +1569,7 @@ def run_train_pipeline(
         "session_db": str(session_db_path) if run_bloom else None,
         "infer_state": str(state_path) if run_bloom else None,
         "infer_meta": str(meta_path) if run_bloom else None,
+        "filtered_dataset": filtered_summary,
         "plots": plot_paths,
     }
 
@@ -1407,10 +1722,17 @@ def run_eval_pipeline(
         if ground_truth_path is None:
             raise ValueError("--ground-truth is required unless --smoke-test is set.")
         ground_truth = _load_label_mapping(ground_truth_path, label_mode=label_mode)
-        samples = [
-            SampleRecord(id=sid, uri_or_text=sid, modality="text")
-            for sid in sorted(set(assignments.keys()) | set(ground_truth.keys()))
-        ]
+        all_sample_ids = sorted(set(assignments.keys()) | set(ground_truth.keys()))
+        restore_source = (
+            resolved_db_path
+            if resolved_db_path is not None
+            else (Path(predictions_path) if predictions_path is not None else None)
+        )
+        samples = _restore_samples_from_output_dir(
+            restore_source,
+            all_sample_ids,
+            default_modality="text",
+        )
 
         if embeddings_path is not None:
             emb_file = Path(embeddings_path)
@@ -1772,11 +2094,41 @@ def run_export_pipeline(
         samples, _, _ = _load_dataset_for_task(task_name, data_path)
     else:
         modality: Literal["image", "text"] = "image" if task_name == "image_cls" else "text"
-        samples = [
-            SampleRecord(id=sid, uri_or_text=sid, modality=modality)
-            for sid in sorted(assignments.keys())
-        ]
+        samples = _restore_samples_from_output_dir(
+            resolved_db_path,
+            sorted(assignments.keys()),
+            default_modality=modality,
+        )
     return export_predictions(samples, assignments, output_dir, fmt=fmt)
+
+
+def run_hub_push_dataset_pipeline(
+    *,
+    source_dir: str | Path,
+    repo_id: str,
+    subset: str = "default",
+    split: str = "train",
+    secret_name: str = "HF_TOKEN",
+    token: str | None = None,
+    private: bool = False,
+    commit_message: str | None = None,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Push an exported filtered dataset from source_dir to a Hugging Face Dataset repo."""
+    hub = AdapterHub(
+        repo_id=repo_id,
+        token=token,
+        secret_name=secret_name,
+        repo_type="dataset",
+    )
+    return hub.push_filtered_dataset(
+        source_dir,
+        subset=subset,
+        split=split,
+        commit_message=commit_message,
+        private=private,
+        strict=strict,
+    )
 
 
 def run_hub_push_pipeline(
@@ -1849,6 +2201,7 @@ def cmd_adapt(
     lora_rank: int | None = None,
     lora_alpha: int | None = None,
     lr: float | None = None,
+    amp_dtype: str | None = None,
     hf_split: str | None = None,
     hf_subset: str | None = None,
     image_col: str | None = None,
@@ -1877,6 +2230,7 @@ def cmd_adapt(
         lora_rank=lora_rank,
         lora_alpha=lora_alpha,
         lr=lr,
+        amp_dtype=amp_dtype,
         hf_split=hf_split,
         hf_subset=hf_subset,
         image_col=image_col,
@@ -1917,6 +2271,7 @@ def cmd_bloom(
     lora_rank: int | None = None,
     lora_alpha: int | None = None,
     lr: float | None = None,
+    amp_dtype: str | None = None,
     hf_split: str | None = None,
     hf_subset: str | None = None,
     image_col: str | None = None,
@@ -1951,6 +2306,7 @@ def cmd_bloom(
         lora_rank=lora_rank,
         lora_alpha=lora_alpha,
         lr=lr,
+        amp_dtype=amp_dtype,
         hf_split=hf_split,
         hf_subset=hf_subset,
         image_col=image_col,
@@ -1995,6 +2351,39 @@ def cmd_hub_push(
     print(
         f"Hub push | pushed={result.get('pushed_remote')} repo={result.get('repo_id')} "
         f"path={result.get('path_in_repo')} url={result.get('remote_url')} reason={result.get('reason')}"
+    )
+
+
+@app.command("hub-push-dataset")
+def cmd_hub_push_dataset(
+    source_dir: str = "Outputs/train_image_cls/filtered_dataset",
+    repo_id: str = "",
+    subset: str = "default",
+    split: str = "train",
+    secret_name: str = "HF_TOKEN",
+    token: str | None = None,
+    private: bool = False,
+    commit_message: str | None = None,
+    strict: bool = False,
+) -> None:
+    """Upload exported filtered dataset from source_dir to a Hugging Face Dataset repo."""
+    if not repo_id.strip():
+        raise ValueError("--repo-id is required for hub-push-dataset.")
+    result = run_hub_push_dataset_pipeline(
+        source_dir=source_dir,
+        repo_id=repo_id,
+        subset=subset,
+        split=split,
+        secret_name=secret_name,
+        token=token,
+        private=private,
+        commit_message=commit_message,
+        strict=strict,
+    )
+    print(
+        f"Hub push dataset | pushed={result.get('pushed_remote')} repo={result.get('repo_id')} "
+        f"subset={result.get('subset')} split={result.get('split')} rows={result.get('num_rows')} "
+        f"url={result.get('remote_url')} reason={result.get('reason')}"
     )
 
 

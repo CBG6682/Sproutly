@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +130,39 @@ def _infer_target_modules(model: nn.Module) -> list[str]:
     return resolved_fallback if resolved_fallback else candidates
 
 
+def _ensure_peft_torchao_compat() -> None:
+    """Disable peft's optional torchao dispatch when an incompatible torchao version is installed."""
+    try:
+        import peft.import_utils as peft_import_utils
+    except Exception:
+        return
+
+    is_torchao_fn = getattr(peft_import_utils, "is_torchao_available", None)
+    if not callable(is_torchao_fn):
+        return
+
+    try:
+        is_torchao_fn()
+    except ImportError as exc:
+        if "torchao" not in str(exc).lower():
+            raise
+        warnings.warn(
+            "Incompatible torchao version detected by peft; disabling optional peft torchao dispatch.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+        def _disabled_torchao() -> bool:
+            return False
+
+        peft_import_utils.is_torchao_available = _disabled_torchao
+        for module in list(sys.modules.values()):
+            mod_name = getattr(module, "__name__", "")
+            if module is not None and (mod_name == "peft" or mod_name.startswith("peft.")):
+                if hasattr(module, "is_torchao_available"):
+                    setattr(module, "is_torchao_available", _disabled_torchao)
+
+
 class LoRAManager:
     """Stateless utility wrapper around ``peft`` for LoRA injection and I/O."""
 
@@ -158,6 +193,7 @@ class LoRAManager:
             raise ImportError(
                 "peft is required for LoRAManager. Install with `pip install peft`."
             ) from exc
+        _ensure_peft_torchao_compat()
 
         resolved_targets = (
             list(target_modules) if target_modules is not None else _infer_target_modules(model)
@@ -200,6 +236,7 @@ class LoRAManager:
             raise ImportError(
                 "peft is required for LoRAManager. Install with `pip install peft`."
             ) from exc
+        _ensure_peft_torchao_compat()
 
         return PeftModel.from_pretrained(base_model, str(src_dir))
 
