@@ -33,6 +33,7 @@ from Sproutly.cli import (
     app,
     load_assignments_from_file,
     run_export_pipeline,
+    run_hub_push_pipeline,
     run_infer_pipeline,
     run_train_pipeline,
     save_inference_state,
@@ -612,6 +613,175 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertEqual(len(captured_seeds), 1)
             self.assertIsInstance(captured_seeds[0], dict)
             self.assertGreater(len(captured_seeds[0]), 0)  # type: ignore[arg-type]
+
+    def test_train_and_infer_hyperparameter_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            train_out = root / "train_override"
+            infer_out = root / "infer_override"
+
+            captured_adapt_cfg: list[object] = []
+            captured_train_bs: list[int] = []
+            orig_adapt = ImageClassificationTask.adapt
+
+            def _spy_adapt(self_task: ImageClassificationTask, *args: object, **kwargs: object) -> dict[str, object]:
+                captured_adapt_cfg.append(kwargs.get("adapt_cfg"))
+                captured_train_bs.append(int(self_task.batch_size))
+                return orig_adapt(self_task, *args, **kwargs)  # type: ignore[arg-type]
+
+            with patch.object(ImageClassificationTask, "adapt", _spy_adapt):
+                train_res = train_main(
+                    [
+                        "--task",
+                        "image_cls",
+                        "--smoke-test",
+                        "--output-dir",
+                        str(train_out),
+                        "--batch-size",
+                        "4",
+                        "--image-size",
+                        "32",
+                        "--adapt-epochs",
+                        "1",
+                        "--lora-rank",
+                        "4",
+                        "--lora-alpha",
+                        "8",
+                        "--lr",
+                        "0.0002",
+                    ]
+                )
+
+            self.assertEqual(train_res["task"], "image_cls")
+            self.assertEqual(captured_train_bs, [4])
+            adapt_cfg = captured_adapt_cfg[0]
+            self.assertEqual(adapt_cfg.training.batch_size, 4)  # type: ignore[attr-defined]
+            self.assertEqual(adapt_cfg.training.epochs, 1)  # type: ignore[attr-defined]
+            self.assertEqual(adapt_cfg.lora.rank, 4)  # type: ignore[attr-defined]
+            self.assertEqual(adapt_cfg.lora.alpha, 8)  # type: ignore[attr-defined]
+            self.assertAlmostEqual(adapt_cfg.training.lr, 0.0002)  # type: ignore[attr-defined]
+
+            infer_res = infer_main(
+                [
+                    "--task",
+                    "image_cls",
+                    "--smoke-test",
+                    "--output-dir",
+                    str(infer_out),
+                    "--batch-size",
+                    "4",
+                    "--image-size",
+                    "32",
+                    "--amp-dtype",
+                    "fp32",
+                ]
+            )
+            self.assertEqual(infer_res["task"], "image_cls")
+            self.assertGreater(infer_res["num_samples"], 0)
+
+    def test_hf_uri_dataset_load_and_ground_truth_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            img_paths: list[Path] = []
+            for idx in range(4):
+                p = root / f"img_{idx}.png"
+                Image.new("RGB", (32, 32), color=(idx * 40, 20, 60)).save(p)
+                img_paths.append(p)
+
+            fake_samples = [
+                SampleRecord(id=f"hf_{i}", uri_or_text=str(img_paths[i]), modality="image")
+                for i in range(4)
+            ]
+            fake_labels = {
+                "hf_0": ["cat"],
+                "hf_1": ["cat"],
+                "hf_2": ["dog"],
+                "hf_3": ["dog"],
+            }
+
+            with patch("Sproutly.cli.import_hf_dataset", return_value=(fake_samples, fake_labels)) as mock_imp:
+                res = train_main(
+                    [
+                        "--task",
+                        "image_cls",
+                        "--data",
+                        "hf://uoft-cs/cifar10",
+                        "--backbone",
+                        "TinySyntheticViT",
+                        "--seeds-per-class",
+                        "1",
+                        "--no-adapt",
+                        "--sample-fraction",
+                        "0.5",
+                        "--batch-size",
+                        "2",
+                        "--output-dir",
+                        str(root / "hf_out"),
+                    ]
+                )
+
+            self.assertEqual(res["num_samples"], 4)
+            mock_imp.assert_called_once()
+            _, imp_kwargs = mock_imp.call_args
+            self.assertEqual(mock_imp.call_args.args[0], "uoft-cs/cifar10")
+            self.assertEqual(imp_kwargs["image_col"], "img")
+            self.assertEqual(imp_kwargs["sample_fraction"], 0.5)
+            gt_file = root / "hf_out" / "ground_truth.json"
+            self.assertTrue(gt_file.exists())
+            saved_gt = json.loads(gt_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_gt, fake_labels)
+
+    def test_run_hub_push_pipeline_forwards_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = Path(tmpdir) / "weights_out"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            captured: dict[str, object] = {}
+
+            class _FakeHub:
+                def __init__(
+                    self,
+                    repo_id: str | None = None,
+                    token: str | None = None,
+                    cache_dir: object = None,
+                    offline: bool = False,
+                    secret_name: str = "HF_TOKEN",
+                    repo_type: str = "model",
+                ) -> None:
+                    captured["init"] = {
+                        "repo_id": repo_id,
+                        "token": token,
+                        "secret_name": secret_name,
+                        "repo_type": repo_type,
+                    }
+
+                def upload_artifacts(self, source_dir: object, **kwargs: object) -> dict[str, object]:
+                    captured["source_dir"] = Path(str(source_dir))
+                    captured["upload_kwargs"] = kwargs
+                    return {"pushed_remote": True, "repo_id": "user/repo", "path_in_repo": kwargs.get("path_in_repo")}
+
+            with patch("Sproutly.cli.AdapterHub", _FakeHub):
+                out = run_hub_push_pipeline(
+                    source_dir=src_dir,
+                    repo_id="user/repo",
+                    path_in_repo="runs/demo",
+                    secret_name="MY_SECRET",
+                    private=True,
+                    commit_message="Upload test",
+                    include_checkpoints=False,
+                )
+
+            self.assertTrue(out["pushed_remote"])
+            self.assertEqual(captured["init"], {
+                "repo_id": "user/repo",
+                "token": None,
+                "secret_name": "MY_SECRET",
+                "repo_type": "model",
+            })
+            self.assertEqual(captured["source_dir"], src_dir)
+            self.assertEqual(captured["upload_kwargs"]["path_in_repo"], "runs/demo")  # type: ignore[index]
+            self.assertTrue(captured["upload_kwargs"]["private"])  # type: ignore[index]
+            self.assertEqual(captured["upload_kwargs"]["commit_message"], "Upload test")  # type: ignore[index]
+            self.assertIn("checkpoints/*", captured["upload_kwargs"]["ignore_patterns"])  # type: ignore[index]
 
 
 if __name__ == "__main__":

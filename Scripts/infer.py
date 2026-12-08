@@ -39,7 +39,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override classification label mode.",
     )
-    parser.add_argument("--data", type=str, default=None, help="Input dataset path (ImageFolder, CSV, or JSONL).")
+    parser.add_argument(
+        "--data",
+        type=str,
+        default=None,
+        help="Input dataset path (ImageFolder, CSV, JSONL, or hf://<repo_id>).",
+    )
     parser.add_argument("--output-dir", type=str, default="Outputs/infer", help="Directory for exported predictions.")
     parser.add_argument("--assets-dir", type=str, default="Assets", help="Directory for optional inference plots.")
     parser.add_argument(
@@ -56,6 +61,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42, help="Random seed.")
     parser.add_argument("--text-col", type=str, default="text", help="Text/URI column for tabular inputs.")
     parser.add_argument("--id-col", type=str, default="id", help="Sample ID column for tabular inputs.")
+    parser.add_argument("--image-size", type=int, default=None, help="Override vision input image size (square).")
+    parser.add_argument("--max-length", type=int, default=None, help="Override text tokenizer max_length.")
+    parser.add_argument("--amp-dtype", type=str, default=None, help="Override inference AMP dtype (fp32, bf16, fp16).")
+    parser.add_argument("--hf-split", type=str, default=None, help="Hugging Face dataset split when using hf://.")
+    parser.add_argument("--hf-subset", type=str, default=None, help="Hugging Face dataset config/subset when using hf://.")
+    parser.add_argument("--image-col", type=str, default=None, help="Image column name for Hugging Face datasets.")
+    parser.add_argument("--max-samples", type=int, default=None, help="Maximum samples to load from hf:// dataset.")
+    parser.add_argument(
+        "--sample-fraction",
+        type=float,
+        default=None,
+        help="Stratified fraction (0.0, 1.0] to sample from hf:// dataset.",
+    )
     return parser
 
 
@@ -79,6 +97,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         seed=args.seed,
         text_col=args.text_col,
         id_col=args.id_col,
+        image_size=args.image_size,
+        max_length=args.max_length,
+        amp_dtype=args.amp_dtype,
+        hf_split=args.hf_split,
+        hf_subset=args.hf_subset,
+        image_col=args.image_col,
+        max_samples=args.max_samples,
+        sample_fraction=args.sample_fraction,
     )
     print(
         f"[infer] task={result['task']} samples={result['num_samples']} "

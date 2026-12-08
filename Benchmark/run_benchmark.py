@@ -11,6 +11,7 @@ import json
 import sys
 import time
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -31,7 +32,13 @@ from Benchmark.baselines import (
 )
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware, resolve_amp_dtype
 from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelMode, SampleRecord
-from Sproutly.Data.importers import import_hf_dataset, import_image_folder, import_tabular
+from Sproutly.Data.importers import (
+    _select_sample_indices,
+    default_hf_cache_dir,
+    import_hf_dataset,
+    import_image_folder,
+    import_tabular,
+)
 from Sproutly.Models.text_backbone import TfidfSvdTextBackbone, TinySyntheticTextEncoder
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
@@ -470,12 +477,18 @@ def _load_benchmark_dataset(
     label_mode: LabelMode,
     max_samples: int | None,
     seed: int,
+    sample_fraction: float | None = None,
     cache_dir: Path | None = None,
     split: str | None = None,
     text_col: str | None = None,
     label_col: str | None = None,
 ) -> tuple[list[SampleRecord], dict[str, list[str]], dict[str, torch.Tensor] | None, str]:
     """Load either synthetic smoke data or a real local/HuggingFace dataset."""
+    if sample_fraction is not None:
+        sample_fraction = float(sample_fraction)
+        if not (0.0 < sample_fraction <= 1.0):
+            raise ValueError(f"sample_fraction must be in (0.0, 1.0], got {sample_fraction}.")
+
     if dataset_name == "synthetic":
         sample_count = int(max_samples or 60)
         samples, _, ground_truth, synthetic_images = build_synthetic_smoke_dataset(
@@ -487,6 +500,7 @@ def _load_benchmark_dataset(
         return samples, ground_truth, synthetic_images, "synthetic"
 
     ds_path = Path(dataset_name)
+    is_local_source = ds_path.is_dir() or ds_path.is_file()
     if ds_path.is_dir():
         samples, ground_truth = import_image_folder(ds_path)
     elif ds_path.is_file():
@@ -550,8 +564,10 @@ def _load_benchmark_dataset(
                     label_col=hf_label_col,
                     label_mode=label_mode,
                     max_samples=max_samples,
+                    sample_fraction=sample_fraction,
                     cache_dir=hf_cache_dir,
                     seed=seed,
+                    stratified=True,
                 )
                 last_exc = None
                 break
@@ -565,6 +581,19 @@ def _load_benchmark_dataset(
             ) from last_exc
 
     labeled_samples = [s for s in samples if s.id in ground_truth and ground_truth[s.id]]
+    if is_local_source and sample_fraction is not None and labeled_samples:
+        frac_cap = max(1, int(round(len(labeled_samples) * sample_fraction)))
+        effective_cap = min(int(max_samples), frac_cap) if max_samples is not None else frac_cap
+        if effective_cap < len(labeled_samples):
+            raw_labels = [ground_truth[s.id] for s in labeled_samples]
+            selected_indices = _select_sample_indices(
+                len(labeled_samples),
+                effective_cap,
+                raw_labels=raw_labels,
+                seed=seed,
+                stratified=True,
+            )
+            labeled_samples = [labeled_samples[i] for i in selected_indices]
     if max_samples is not None:
         labeled_samples = labeled_samples[: int(max_samples)]
     labeled_ids = {s.id for s in labeled_samples}
@@ -777,11 +806,18 @@ def run_benchmark(
     assets_dir: str | Path | None = None,
     smoke_test: bool = False,
     num_samples: int | None = None,
+    sample_fraction: float | None = None,
+    batch_size: int | None = None,
+    image_size: int | None = None,
+    max_length: int | None = None,
+    adapt_epochs: int | None = None,
+    lora_rank: int | None = None,
     text_col: str | None = None,
     label_col: str | None = None,
 ) -> dict[str, Any]:
     """Execute full B0-B8 benchmark, timing/VRAM measurement, ablation, and plotting."""
     hw = detect_hardware()
+    hw_for_run = replace(hw, batch_size=int(batch_size)) if batch_size is not None else hw
     cfg_dict = _load_optional_yaml(
         config_path if config_path is not None else (_PROJECT_ROOT / "Configs" / "benchmark.yaml"),
         required=config_path is not None,
@@ -803,8 +839,12 @@ def run_benchmark(
 
     presets_map = presets_cfg.get("presets", {}) if isinstance(presets_cfg, Mapping) else {}
     preset_entry = presets_map.get(hw.recommended_preset, {}) if isinstance(presets_map, Mapping) else {}
-    preferred_image_size = int(preset_entry.get("image_size", 224))
-    preferred_max_length = int(preset_entry.get("max_length", 256))
+    preferred_image_size = (
+        int(image_size) if image_size is not None else int(preset_entry.get("image_size", 224))
+    )
+    preferred_max_length = (
+        int(max_length) if max_length is not None else int(preset_entry.get("max_length", 256))
+    )
 
     configured_datasets = _load_benchmark_datasets(cfg_dict)
     task_datasets = configured_datasets["vision" if task_name == "image_cls" else "text"]
@@ -871,25 +911,33 @@ def run_benchmark(
             label_mode=mode,
             max_samples=sample_count,
             seed=seed_list[0],
-            cache_dir=out_dir / "hf_cache" / ds_item,
+            sample_fraction=sample_fraction,
+            cache_dir=default_hf_cache_dir("hf_datasets") / ds_item,
             split=dataset_split,
             text_col=text_col,
             label_col=label_col,
         )
 
-        ds_adapt_cfg = copy.deepcopy(adapt_cfg).resolve_with_hardware(hw)
+        ds_adapt_cfg = copy.deepcopy(adapt_cfg).resolve_with_hardware(hw_for_run)
+        if batch_size is not None:
+            ds_adapt_cfg.training.batch_size = int(batch_size)
+        if adapt_epochs is not None:
+            ds_adapt_cfg.training.epochs = int(adapt_epochs)
+        if lora_rank is not None:
+            ds_adapt_cfg.lora.rank = int(lora_rank)
+
         task, active_backbone, timing_inputs = _build_task_and_timing_inputs(
             task_name=task_name,
             mode=mode,
             backbone_name=resolved_backbone,
             samples=samples,
             synthetic_images=synthetic_images,
-            hw_device=hw.device,
-            hw_amp_dtype=hw.amp_dtype,
-            hw_batch_size=hw.batch_size,
+            hw_device=hw_for_run.device,
+            hw_amp_dtype=hw_for_run.amp_dtype,
+            hw_batch_size=hw_for_run.batch_size,
             adapt_cfg=ds_adapt_cfg,
             is_synthetic=is_synth_ds,
-            hardware=hw,
+            hardware=hw_for_run,
             model_spec=model_spec,
             preferred_image_size=preferred_image_size,
             preferred_max_length=preferred_max_length,
@@ -1078,6 +1126,22 @@ def run_benchmark(
     }
 
 
+def _parse_csv_ints(raw: str | None) -> list[int] | None:
+    """Parse a comma-separated list of integers into a list, or None if unset."""
+    if raw is None or not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return [int(p) for p in parts] if parts else None
+
+
+def _parse_csv_strs(raw: str | None) -> list[str] | None:
+    """Parse a comma-separated list of strings into a list, or None if unset."""
+    if raw is None or not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    return parts or None
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Sproutly B0-B8 benchmark and ablation.")
     parser.add_argument("--config", type=str, default=None, help="Path to benchmark.yaml.")
@@ -1114,6 +1178,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--text-col", type=str, default=None, help="Optional text/image column name override for tabular/HF datasets.")
     parser.add_argument("--label-col", type=str, default=None, help="Optional label column name override for tabular/HF datasets.")
     parser.add_argument("--max-samples", type=int, default=None, help="Optional cap on loaded dataset samples.")
+    parser.add_argument("--sample-fraction", type=float, default=None, help="Optional stratified fraction of dataset samples in (0.0, 1.0].")
+    parser.add_argument("--random-seeds", type=str, default=None, help="Comma-separated random seeds (e.g. '42' or '42,43').")
+    parser.add_argument("--k-seeds", type=str, default=None, help="Comma-separated k-seed values (e.g. '1,3,5,10').")
+    parser.add_argument("--baselines", type=str, default=None, help="Comma-separated baseline IDs (e.g. 'B0,B1,B7,B8').")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override inference/adapt batch size.")
+    parser.add_argument("--image-size", type=int, default=None, help="Override vision input image size.")
+    parser.add_argument("--max-length", type=int, default=None, help="Override text sequence max length.")
+    parser.add_argument("--adapt-epochs", type=int, default=None, help="Override LoRA adaptation epochs.")
+    parser.add_argument("--lora-rank", type=int, default=None, help="Override LoRA rank.")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast synthetic CPU smoke benchmark.")
     parser.add_argument("--no-ablation", action="store_true", help="Skip ablation sweep.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory for CSV/JSON outputs (defaults to Configs/benchmark.yaml output.results_dir).")
@@ -1131,11 +1204,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         backbone_name=args.backbone,
         dataset_split=args.split,
         config_path=args.config,
+        k_seeds_list=_parse_csv_ints(args.k_seeds),
+        random_seeds=_parse_csv_ints(args.random_seeds),
+        baselines=_parse_csv_strs(args.baselines),
         run_ablation_study=not args.no_ablation,
         output_dir=args.output_dir,
         assets_dir=args.assets_dir,
         smoke_test=bool(args.smoke_test),
         num_samples=args.max_samples,
+        sample_fraction=args.sample_fraction,
+        batch_size=args.batch_size,
+        image_size=args.image_size,
+        max_length=args.max_length,
+        adapt_epochs=args.adapt_epochs,
+        lora_rank=args.lora_rank,
         text_col=args.text_col,
         label_col=args.label_col,
     )

@@ -533,6 +533,29 @@ def test_resolve_amp_dtype_bf16_fallback_and_visualize_edge_cases(tmp_path: Path
     assert saved.is_file()
 
 
+def test_detect_hardware_clamps_cuda_num_workers_to_cpu_count() -> None:
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        get_device_properties=lambda idx: types.SimpleNamespace(
+            name="Tesla T4",
+            total_memory=int(15.0 * (1024**3)),
+        ),
+        is_bf16_supported=lambda: False,
+    )
+    fake_torch = types.SimpleNamespace(cuda=fake_cuda)
+    with (
+        patch.object(hardware_mod, "torch", fake_torch),
+        patch.object(hardware_mod.os, "cpu_count", return_value=2),
+        patch.object(hardware_mod, "_detect_ram_gb", return_value=12.7),
+    ):
+        hw = detect_hardware()
+
+    assert hw.device == "cuda"
+    assert hw.recommended_preset == "base"
+    assert hw.cpu_count == 2
+    assert hw.num_workers == 2
+
+
 def _run_all() -> None:
     tests = [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
     for test_fn in tests:

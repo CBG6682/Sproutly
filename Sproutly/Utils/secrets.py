@@ -15,21 +15,32 @@ def _clean_token(value: str | None) -> str | None:
     return stripped if stripped else None
 
 
-def get_hf_token(explicit_token: str | None = None, interactive: bool = False) -> str | None:
+def get_hf_token(
+    explicit_token: str | None = None,
+    interactive: bool = False,
+    secret_name: str = "HF_TOKEN",
+) -> str | None:
     """Resolve a Hugging Face token without logging or persisting it."""
     token = _clean_token(explicit_token)
     if token is not None:
         return token
 
-    token = _clean_token(os.environ.get("HF_TOKEN"))
+    resolved_name = secret_name.strip() if isinstance(secret_name, str) and secret_name.strip() else "HF_TOKEN"
+
+    token = _clean_token(os.environ.get(resolved_name))
     if token is not None:
         return token
+
+    if resolved_name != "HF_TOKEN":
+        token = _clean_token(os.environ.get("HF_TOKEN"))
+        if token is not None:
+            return token
 
     # Colab secrets lookup
     try:
         from google.colab import userdata  # type: ignore[import-not-found]
 
-        token = _clean_token(userdata.get("HF_TOKEN"))
+        token = _clean_token(userdata.get(resolved_name))
         if token is not None:
             return token
     except Exception:
@@ -39,7 +50,7 @@ def get_hf_token(explicit_token: str | None = None, interactive: bool = False) -
     try:
         from kaggle_secrets import UserSecretsClient  # type: ignore[import-not-found]
 
-        token = _clean_token(UserSecretsClient().get_secret("HF_TOKEN"))
+        token = _clean_token(UserSecretsClient().get_secret(resolved_name))
         if token is not None:
             return token
     except Exception:
@@ -71,7 +82,11 @@ def get_hf_token(explicit_token: str | None = None, interactive: bool = False) -
     return None
 
 
-def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
+def redact_secrets(
+    text: str,
+    extra_secrets: Sequence[str] = (),
+    secret_names: Sequence[str] = ("HF_TOKEN",),
+) -> str:
     """Mask Hugging Face tokens and explicit secret strings in loggable text."""
     if not text:
         return text
@@ -79,9 +94,12 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     redacted = _HF_TOKEN_PATTERN.sub("[REDACTED]", text)
 
     candidates: list[str] = []
-    env_token = _clean_token(os.environ.get("HF_TOKEN"))
-    if env_token is not None:
-        candidates.append(env_token)
+    for name in secret_names:
+        clean_name = name.strip() if isinstance(name, str) else ""
+        if clean_name:
+            env_token = _clean_token(os.environ.get(clean_name))
+            if env_token is not None:
+                candidates.append(env_token)
 
     for secret in extra_secrets:
         cleaned = _clean_token(secret)

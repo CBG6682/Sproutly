@@ -166,8 +166,10 @@ def detect_hardware(presets_cfg: dict[str, Any] | None = None) -> HardwareProfil
     if device == "cpu":
         amp_dtype = "fp32"
         num_workers = min(num_workers, max(0, cpu_count - 1))
-    elif amp_dtype.lower() in ("bf16", "bfloat16") and not bf16_supported:
-        amp_dtype = "fp16"
+    else:
+        num_workers = min(num_workers, max(0, cpu_count))
+        if amp_dtype.lower() in ("bf16", "bfloat16") and not bf16_supported:
+            amp_dtype = "fp16"
 
     return HardwareProfile(
         device=device,

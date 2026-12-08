@@ -6,8 +6,10 @@ import io
 import itertools
 import json
 import math
+import os
 import random
 import re
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -286,6 +288,15 @@ def import_tabular(
 # HuggingFace Dataset Importer
 
 
+def default_hf_cache_dir(subdir: str = "hf_datasets") -> Path:
+    """Return and create the out-of-repo cache directory for HuggingFace datasets."""
+    env_root = os.environ.get("SPROUTLY_CACHE_DIR", "").strip()
+    root = Path(env_root).expanduser() if env_root else Path.home() / ".cache" / "sproutly"
+    target = root / subdir if subdir else root
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def _stratify_key(raw_val: Any) -> str:
     """Convert a raw label value into a deterministic stratum key."""
     if _is_missing_or_unknown(raw_val):
@@ -405,6 +416,7 @@ def import_hf_dataset(
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
     delimiter: str = ";",
     max_samples: int | None = None,
+    sample_fraction: float | None = None,
     cache_dir: str | Path | None = None,
     seed: int | None = 42,
     stratified: bool = True,
@@ -424,9 +436,10 @@ def import_hf_dataset(
         label_mode: Single-label or multi-label parsing mode.
         delimiter: Delimiter for multi-label strings.
         max_samples: Optional cap on imported rows; uses stratified/seeded sampling when smaller than dataset size.
+        sample_fraction: Optional fraction in `(0.0, 1.0]` of dataset rows to import (combined with `max_samples` via `min`).
         cache_dir: Optional directory for HF cache or saving PIL images when needed.
-        seed: Random seed for stratified/shuffled sampling when `max_samples` is applied.
-        stratified: Whether to preserve class proportions when subsampling to `max_samples`.
+        seed: Random seed for stratified/shuffled sampling when `max_samples` or `sample_fraction` is applied.
+        stratified: Whether to preserve class proportions when subsampling.
         **load_kwargs: Extra keyword arguments forwarded to `datasets.load_dataset`.
 
     Returns:
@@ -438,6 +451,13 @@ def import_hf_dataset(
             raise ValueError(f"max_samples must be non-negative or None, got {max_samples}")
         if max_samples == 0:
             return [], {}
+
+    if sample_fraction is not None:
+        sample_fraction = float(sample_fraction)
+        if not (0.0 < sample_fraction <= 1.0):
+            raise ValueError(
+                f"sample_fraction must be in (0.0, 1.0] or None, got {sample_fraction}"
+            )
 
     hf_kwargs = dict(load_kwargs)
     resolved_subset = subset if subset is not None else hf_kwargs.get("name")
@@ -484,36 +504,48 @@ def import_hf_dataset(
         image_out_dir = _build_hf_image_dir(cache_dir, dataset_or_name, resolved_subset, split)
 
     indexed_rows: Iterable[tuple[int, Mapping[str, Any]]]
-    if max_samples is not None:
-        if hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__"):
-            total = len(dataset)
-            if total > max_samples:
-                raw_labels: Sequence[Any] | None = None
-                if stratified and label_col:
-                    if hasattr(dataset, "column_names"):
-                        if label_col in dataset.column_names:
-                            raw_labels = list(dataset[label_col])
-                    else:
-                        raw_labels = [row.get(label_col) for row in dataset]
-                selected_indices = _select_sample_indices(
-                    total=total,
-                    max_samples=max_samples,
-                    raw_labels=raw_labels,
-                    seed=seed,
-                    stratified=stratified,
-                )
-                if hasattr(dataset, "select"):
-                    indexed_rows = zip(selected_indices, dataset.select(selected_indices))
+    has_len = hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__")
+    if has_len:
+        total = len(dataset)
+        effective_max = max_samples
+        if sample_fraction is not None and total > 0:
+            frac_samples = max(1, int(round(total * sample_fraction)))
+            effective_max = min(max_samples, frac_samples) if max_samples is not None else frac_samples
+
+        if effective_max is not None and total > effective_max:
+            raw_labels: Sequence[Any] | None = None
+            if stratified and label_col:
+                if hasattr(dataset, "column_names"):
+                    if label_col in dataset.column_names:
+                        raw_labels = list(dataset[label_col])
                 else:
-                    indexed_rows = ((orig_idx, dataset[orig_idx]) for orig_idx in selected_indices)
+                    raw_labels = [row.get(label_col) for row in dataset]
+            selected_indices = _select_sample_indices(
+                total=total,
+                max_samples=effective_max,
+                raw_labels=raw_labels,
+                seed=seed,
+                stratified=stratified,
+            )
+            if hasattr(dataset, "select"):
+                indexed_rows = zip(selected_indices, dataset.select(selected_indices))
             else:
-                indexed_rows = enumerate(dataset)
+                indexed_rows = ((orig_idx, dataset[orig_idx]) for orig_idx in selected_indices)
         else:
+            indexed_rows = enumerate(dataset)
+    else:
+        if sample_fraction is not None and max_samples is None:
+            warnings.warn(
+                "sample_fraction is ignored for streaming datasets without __len__ when max_samples is not set.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if max_samples is not None:
             if hasattr(dataset, "shuffle") and seed is not None:
                 dataset = dataset.shuffle(seed=seed, buffer_size=max(1000, max_samples * 5))
             indexed_rows = itertools.islice(enumerate(dataset), max_samples)
-    else:
-        indexed_rows = enumerate(dataset)
+        else:
+            indexed_rows = enumerate(dataset)
 
     samples: list[SampleRecord] = []
     labels_map: dict[str, list[str]] = {}

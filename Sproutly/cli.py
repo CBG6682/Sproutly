@@ -14,6 +14,7 @@ import random
 import re
 import sqlite3
 import warnings
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -32,7 +33,13 @@ from Sproutly.Core.schemas import (
 )
 from Sproutly.Core.session import SessionStore
 from Sproutly.Data.exporters import export_predictions
-from Sproutly.Data.importers import import_image_folder, import_tabular, parse_labels
+from Sproutly.Data.importers import (
+    default_hf_cache_dir,
+    import_hf_dataset,
+    import_image_folder,
+    import_tabular,
+    parse_labels,
+)
 from Sproutly.Engine.bloom_loop import PrototypeBank
 from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictions
 from Sproutly.Engine.oracle import InteractiveCallbackAuditor, OracleAuditor
@@ -43,6 +50,7 @@ from Sproutly.Modules.bloom_ops import (
 )
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
+from Sproutly.Utils.adapter_hub import AdapterHub
 from Sproutly.Utils.repro import load_yaml_config, seed_everything
 from Sproutly.Utils.visualize import (
     plot_embedding_projection,
@@ -498,6 +506,18 @@ def _sample_k_seeds_per_class(
     return sampled
 
 
+_HF_DATASET_DEFAULTS: dict[str, dict[str, Any]] = {
+    "uoft-cs/cifar10": {"repo_id": "uoft-cs/cifar10", "split": "train", "image_col": "img", "label_col": "label"},
+    "cifar10": {"repo_id": "uoft-cs/cifar10", "split": "train", "image_col": "img", "label_col": "label"},
+    "fancyzhx/ag_news": {"repo_id": "fancyzhx/ag_news", "split": "train", "text_col": "text", "label_col": "label"},
+    "ag_news": {"repo_id": "fancyzhx/ag_news", "split": "train", "text_col": "text", "label_col": "label"},
+    "stanfordnlp/sst2": {"repo_id": "stanfordnlp/sst2", "split": "train", "text_col": "sentence", "label_col": "label"},
+    "sst2": {"repo_id": "stanfordnlp/sst2", "split": "train", "text_col": "sentence", "label_col": "label"},
+    "blanchon/EuroSAT_RGB": {"repo_id": "blanchon/EuroSAT_RGB", "split": "train", "image_col": "image", "label_col": "label"},
+    "tanganke/dtd": {"repo_id": "tanganke/dtd", "split": "train", "image_col": "image", "label_col": "label"},
+}
+
+
 def _load_dataset_for_task(
     task_name: Literal["image_cls", "text_cls"],
     data_path: str | Path | None,
@@ -509,25 +529,75 @@ def _load_dataset_for_task(
     text_col: str = "text",
     label_col: str | None = "label",
     id_col: str | None = "id",
+    hf_split: str | None = None,
+    hf_subset: str | None = None,
+    image_col: str | None = None,
+    max_samples: int | None = None,
+    sample_fraction: float | None = None,
 ) -> tuple[list[SampleRecord], dict[str, list[str]], dict[str, list[str]]]:
     if data_path is None:
         raise ValueError("--data is required unless --smoke-test is specified.")
-    path = Path(data_path)
-    if not path.exists():
-        raise FileNotFoundError(f"Dataset path not found: {path}")
 
-    if path.is_dir():
-        samples, file_labels = import_image_folder(path)
-    else:
+    raw_data = str(data_path).strip()
+    if raw_data.lower().startswith("hf://"):
+        hf_name = raw_data[5:].strip().strip("/")
+        if not hf_name:
+            raise ValueError("Empty Hugging Face dataset identifier after 'hf://'.")
+        preset = _HF_DATASET_DEFAULTS.get(hf_name, {})
+        repo_id = str(preset.get("repo_id", hf_name))
+        resolved_split = hf_split or str(preset.get("split", "train"))
+        resolved_subset = hf_subset if hf_subset is not None else preset.get("subset")
         modality: Literal["image", "text"] = "image" if task_name == "image_cls" else "text"
-        samples, file_labels = import_tabular(
-            path,
-            text_col=text_col,
-            label_col=label_col,
+        resolved_text_col = (
+            None
+            if modality == "image"
+            else (text_col if text_col != "text" else str(preset.get("text_col", text_col)))
+        )
+        resolved_image_col = (
+            (image_col or preset.get("image_col") or "image")
+            if modality == "image"
+            else None
+        )
+        resolved_label_col = (
+            None
+            if label_col is None
+            else (label_col if label_col != "label" else str(preset.get("label_col", label_col)))
+        )
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", repo_id)
+        cache_dir = default_hf_cache_dir("hf_datasets") / safe_name
+        samples, file_labels = import_hf_dataset(
+            repo_id,
+            split=resolved_split,
+            subset=resolved_subset,
+            text_col=resolved_text_col,
+            image_col=resolved_image_col,
+            label_col=resolved_label_col,
             id_col=id_col,
             modality=modality,
             label_mode=label_mode,
+            max_samples=max_samples,
+            sample_fraction=sample_fraction,
+            cache_dir=cache_dir,
+            seed=seed,
+            stratified=True,
         )
+    else:
+        path = Path(data_path)
+        if not path.exists():
+            raise FileNotFoundError(f"Dataset path not found: {path}")
+
+        if path.is_dir():
+            samples, file_labels = import_image_folder(path)
+        else:
+            modality = "image" if task_name == "image_cls" else "text"
+            samples, file_labels = import_tabular(
+                path,
+                text_col=text_col,
+                label_col=label_col,
+                id_col=id_col,
+                modality=modality,
+                label_mode=label_mode,
+            )
 
     if seeds_path is not None:
         seed_labels = _load_label_mapping(seeds_path, label_mode=label_mode)
@@ -597,13 +667,17 @@ def _resolve_default_backbone(
 def _infer_initial_image_size(
     backbone_name: str,
     model_spec: Mapping[str, Any] | None = None,
+    image_size: int | None = None,
 ) -> tuple[int, int]:
     """Infer initial (H, W) for a vision backbone before model instantiation."""
-    if backbone_name == "TinySyntheticViT":
+    if image_size is not None:
+        base_size = max(1, int(image_size))
+    elif backbone_name == "TinySyntheticViT":
         return (32, 32)
-    spec_size = (model_spec or {}).get("image_size")
-    base_size = int(spec_size[0] if isinstance(spec_size, (tuple, list)) else spec_size) if spec_size else 224
-    base_size = max(1, base_size)
+    else:
+        spec_size = (model_spec or {}).get("image_size")
+        base_size = int(spec_size[0] if isinstance(spec_size, (tuple, list)) else spec_size) if spec_size else 224
+        base_size = max(1, base_size)
 
     raw_ps = (model_spec or {}).get("patch_size")
     patch_size = int(raw_ps) if raw_ps else 0
@@ -661,8 +735,11 @@ def _infer_vision_image_size(backbone: Any, preferred_size: int = 224) -> tuple[
 def _infer_text_max_length(
     backbone_name: str,
     model_spec: Mapping[str, Any] | None = None,
+    max_length: int | None = None,
 ) -> int:
     """Infer token max_length for a text backbone."""
+    if max_length is not None:
+        return max(1, int(max_length))
     if backbone_name == "TinySyntheticTextEncoder":
         return 64
     raw_len = (model_spec or {}).get("max_length")
@@ -679,6 +756,8 @@ def _create_task_plugin(
     device: str,
     amp_dtype: str,
     batch_size: int,
+    image_size: int | None = None,
+    max_length: int | None = None,
     synthetic_images: Mapping[str, torch.Tensor] | None = None,
     allow_synthetic_fallback: bool = False,
     hardware: HardwareProfile | None = None,
@@ -690,11 +769,15 @@ def _create_task_plugin(
     )
     model_spec = _lookup_model_spec(task_name, resolved_backbone)
     if task_name == "image_cls":
-        image_size = _infer_initial_image_size(resolved_backbone, model_spec)
+        resolved_image_size = _infer_initial_image_size(
+            resolved_backbone,
+            model_spec,
+            image_size=image_size,
+        )
         return ImageClassificationTask(
             label_mode=label_mode,
             backbone_name=resolved_backbone,
-            image_size=image_size,
+            image_size=resolved_image_size,
             batch_size=batch_size,
             device=device,
             amp_dtype=amp_dtype,
@@ -703,11 +786,15 @@ def _create_task_plugin(
             allow_synthetic_fallback=allow_synthetic_fallback,
             hardware=hardware,
         )
-    max_length = _infer_text_max_length(resolved_backbone, model_spec)
+    resolved_max_length = _infer_text_max_length(
+        resolved_backbone,
+        model_spec,
+        max_length=max_length,
+    )
     return TextClassificationTask(
         label_mode=label_mode,
         backbone_name=resolved_backbone,
-        max_length=max_length,
+        max_length=resolved_max_length,
         batch_size=batch_size,
         device=device,
         amp_dtype=amp_dtype,
@@ -897,6 +984,18 @@ def run_train_pipeline(
     text_col: str = "text",
     label_col: str | None = "label",
     id_col: str | None = "id",
+    batch_size: int | None = None,
+    image_size: int | None = None,
+    max_length: int | None = None,
+    adapt_epochs: int | None = None,
+    lora_rank: int | None = None,
+    lora_alpha: int | None = None,
+    lr: float | None = None,
+    hf_split: str | None = None,
+    hf_subset: str | None = None,
+    image_col: str | None = None,
+    max_samples: int | None = None,
+    sample_fraction: float | None = None,
 ) -> dict[str, Any]:
     """Execute end-to-end training: DataLoader -> Adapt -> Checkpoint -> Featurize -> Bloom -> Export."""
     seed_everything(seed)
@@ -918,6 +1017,16 @@ def run_train_pipeline(
         max_rounds=max_rounds,
         seed=seed,
     )
+    if batch_size is not None:
+        adapt_cfg.training.batch_size = max(1, int(batch_size))
+    if adapt_epochs is not None:
+        adapt_cfg.training.epochs = max(1, int(adapt_epochs))
+    if lora_rank is not None:
+        adapt_cfg.lora.rank = max(1, int(lora_rank))
+    if lora_alpha is not None:
+        adapt_cfg.lora.alpha = max(1, int(lora_alpha))
+    if lr is not None:
+        adapt_cfg.training.lr = float(lr)
 
     synthetic_images: dict[str, torch.Tensor] | None = None
     if smoke_test:
@@ -929,7 +1038,11 @@ def run_train_pipeline(
         effective_backbone = backbone_name or (
             "TinySyntheticViT" if task_name == "image_cls" else "TinySyntheticTextEncoder"
         )
-        effective_batch_size = min(6, len(samples))
+        effective_batch_size = (
+            min(max(1, int(batch_size)), len(samples))
+            if batch_size is not None
+            else min(6, len(samples))
+        )
         allow_synth_fallback = True
     else:
         samples, seed_labels, ground_truth = _load_dataset_for_task(
@@ -942,6 +1055,11 @@ def run_train_pipeline(
             text_col=text_col,
             label_col=label_col,
             id_col=id_col,
+            hf_split=hf_split,
+            hf_subset=hf_subset,
+            image_col=image_col,
+            max_samples=max_samples,
+            sample_fraction=sample_fraction,
         )
         effective_backbone = backbone_name or _resolve_default_backbone(
             task_name, smoke_test=False
@@ -949,7 +1067,27 @@ def run_train_pipeline(
         effective_batch_size = adapt_cfg.training.batch_size
         allow_synth_fallback = False
 
-    task_hw = None if smoke_test else hw_profile
+    model_spec = _lookup_model_spec(task_name, effective_backbone)
+    if (
+        task_name == "text_cls"
+        and model_spec.get("mlm_capable") is False
+        and adapt_cfg.nlp.objective.lower() == "mlm"
+    ):
+        adapt_cfg.nlp.objective = "simcse"
+
+    if ground_truth:
+        gt_path = out_dir / "ground_truth.json"
+        with gt_path.open("w", encoding="utf-8") as handle:
+            json.dump(ground_truth, handle, indent=2)
+
+    if smoke_test:
+        task_hw = None
+    elif batch_size is not None:
+        # Keep explicit CLI batch_size from being clamped down by hardware preset defaults.
+        task_hw = replace(hw_profile, batch_size=max(1, int(batch_size)))
+    else:
+        task_hw = hw_profile
+
     task = _create_task_plugin(
         task_name,
         label_mode=label_mode,
@@ -957,12 +1095,15 @@ def run_train_pipeline(
         device=resolved_device,
         amp_dtype=adapt_cfg.training.amp_dtype,
         batch_size=effective_batch_size,
+        image_size=image_size,
+        max_length=max_length,
         synthetic_images=synthetic_images,
         allow_synthetic_fallback=allow_synth_fallback,
         hardware=task_hw,
     )
     if not smoke_test and task_name == "image_cls" and effective_backbone != "TinySyntheticViT":
-        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=task.image_size[0])
+        preferred_sz = max(1, int(image_size)) if image_size is not None else task.image_size[0]
+        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=preferred_sz)
 
     adapt_result: dict[str, Any] | None = None
     has_peft = _has_package("peft")
@@ -1356,6 +1497,14 @@ def run_infer_pipeline(
     seed: int = 42,
     text_col: str = "text",
     id_col: str | None = "id",
+    image_size: int | None = None,
+    max_length: int | None = None,
+    amp_dtype: str | None = None,
+    hf_split: str | None = None,
+    hf_subset: str | None = None,
+    image_col: str | None = None,
+    max_samples: int | None = None,
+    sample_fraction: float | None = None,
 ) -> dict[str, Any]:
     """Run @torch.inference_mode() batch prediction from saved prototypes and backbone."""
     seed_everything(seed)
@@ -1366,6 +1515,7 @@ def run_infer_pipeline(
 
     cfg_dict = load_config_dict(config_path)
     bloom_cfg, adapt_cfg = _parse_configs(cfg_dict, seed=seed)
+    resolved_amp_dtype = amp_dtype or adapt_cfg.training.amp_dtype
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1424,9 +1574,15 @@ def run_infer_pipeline(
             eff_task,
             data_path,
             label_mode=eff_mode,
+            seed=seed,
             text_col=text_col,
             label_col=None,
             id_col=id_col,
+            hf_split=hf_split,
+            hf_subset=hf_subset,
+            image_col=image_col,
+            max_samples=max_samples,
+            sample_fraction=sample_fraction,
         )
 
     task = _create_task_plugin(
@@ -1434,8 +1590,10 @@ def run_infer_pipeline(
         label_mode=eff_mode,
         backbone_name=meta.get("backbone_name"),
         device=resolved_device,
-        amp_dtype=adapt_cfg.training.amp_dtype,
+        amp_dtype=resolved_amp_dtype,
         batch_size=batch_size,
+        image_size=image_size,
+        max_length=max_length,
         synthetic_images=synthetic_images,
         allow_synthetic_fallback=smoke_test,
     )
@@ -1463,9 +1621,10 @@ def run_infer_pipeline(
         task.backbone.eval()
 
     if not smoke_test and eff_task == "image_cls" and task.backbone_name != "TinySyntheticViT":
-        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=task.image_size[0])
+        preferred_sz = max(1, int(image_size)) if image_size is not None else task.image_size[0]
+        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=preferred_sz)
 
-    amp_torch_dtype = resolve_amp_dtype(adapt_cfg.training.amp_dtype, resolved_device)
+    amp_torch_dtype = resolve_amp_dtype(resolved_amp_dtype, resolved_device)
     amp_ctx = (
         torch.amp.autocast(
             device_type="cuda" if resolved_device.startswith("cuda") else "cpu",
@@ -1620,6 +1779,37 @@ def run_export_pipeline(
     return export_predictions(samples, assignments, output_dir, fmt=fmt)
 
 
+def run_hub_push_pipeline(
+    *,
+    source_dir: str | Path,
+    repo_id: str,
+    path_in_repo: str = "weights",
+    secret_name: str = "HF_TOKEN",
+    token: str | None = None,
+    repo_type: str = "model",
+    private: bool = False,
+    commit_message: str | None = None,
+    include_checkpoints: bool = False,
+    strict: bool = False,
+) -> dict[str, Any]:
+    """Push generated adapter weights, inference state, and metrics to Hugging Face Hub."""
+    hub = AdapterHub(
+        repo_id=repo_id,
+        token=token,
+        secret_name=secret_name,
+        repo_type=repo_type,
+    )
+    ignore_patterns = None if include_checkpoints else ["checkpoints/*", "checkpoints/**"]
+    return hub.upload_artifacts(
+        source_dir,
+        path_in_repo=path_in_repo,
+        commit_message=commit_message,
+        private=private,
+        ignore_patterns=ignore_patterns,
+        strict=strict,
+    )
+
+
 # ---------------------------------------------------------------------------
 # CLI Commands (Typer or fallback argparse)
 # ---------------------------------------------------------------------------
@@ -1652,6 +1842,18 @@ def cmd_adapt(
     visualize: bool = False,
     seed: int = 42,
     device: str = "auto",
+    batch_size: int | None = None,
+    image_size: int | None = None,
+    max_length: int | None = None,
+    adapt_epochs: int | None = None,
+    lora_rank: int | None = None,
+    lora_alpha: int | None = None,
+    lr: float | None = None,
+    hf_split: str | None = None,
+    hf_subset: str | None = None,
+    image_col: str | None = None,
+    max_samples: int | None = None,
+    sample_fraction: float | None = None,
 ) -> None:
     """Run unsupervised domain adaptation (SimMIM/MAE or MLM/SimCSE/TSDAE) with AdaptGuard."""
     result = run_train_pipeline(
@@ -1668,6 +1870,18 @@ def cmd_adapt(
         visualize=visualize,
         seed=seed,
         device=device,
+        batch_size=batch_size,
+        image_size=image_size,
+        max_length=max_length,
+        adapt_epochs=adapt_epochs,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lr=lr,
+        hf_split=hf_split,
+        hf_subset=hf_subset,
+        image_col=image_col,
+        max_samples=max_samples,
+        sample_fraction=sample_fraction,
     )
     adapt_res = result.get("adapt_result") or {}
     print(
@@ -1696,6 +1910,18 @@ def cmd_bloom(
     visualize: bool = False,
     seed: int = 42,
     device: str = "auto",
+    batch_size: int | None = None,
+    image_size: int | None = None,
+    max_length: int | None = None,
+    adapt_epochs: int | None = None,
+    lora_rank: int | None = None,
+    lora_alpha: int | None = None,
+    lr: float | None = None,
+    hf_split: str | None = None,
+    hf_subset: str | None = None,
+    image_col: str | None = None,
+    max_samples: int | None = None,
+    sample_fraction: float | None = None,
 ) -> None:
     """Run iterative Bloom expansion and export labeled outputs."""
     result = run_train_pipeline(
@@ -1718,11 +1944,57 @@ def cmd_bloom(
         visualize=visualize,
         seed=seed,
         device=device,
+        batch_size=batch_size,
+        image_size=image_size,
+        max_length=max_length,
+        adapt_epochs=adapt_epochs,
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        lr=lr,
+        hf_split=hf_split,
+        hf_subset=hf_subset,
+        image_col=image_col,
+        max_samples=max_samples,
+        sample_fraction=sample_fraction,
     )
     bloom_res = result.get("bloom_result") or {}
     print(
         f"Bloom completed | task={task} coverage={bloom_res.get('coverage', 0.0):.3f} "
         f"exported={result.get('exported_path')}"
+    )
+
+
+@app.command("hub-push")
+def cmd_hub_push(
+    source_dir: str = "Outputs/train_image_cls",
+    repo_id: str = "",
+    path_in_repo: str = "weights",
+    secret_name: str = "HF_TOKEN",
+    token: str | None = None,
+    repo_type: str = "model",
+    private: bool = False,
+    commit_message: str | None = None,
+    include_checkpoints: bool = False,
+    strict: bool = False,
+) -> None:
+    """Upload generated weights and artifacts from source_dir to Hugging Face Hub."""
+    if not repo_id.strip():
+        raise ValueError("--repo-id is required for hub-push.")
+    result = run_hub_push_pipeline(
+        source_dir=source_dir,
+        repo_id=repo_id,
+        path_in_repo=path_in_repo,
+        secret_name=secret_name,
+        token=token,
+        repo_type=repo_type,
+        private=private,
+        commit_message=commit_message,
+        include_checkpoints=include_checkpoints,
+        strict=strict,
+    )
+    print(
+        f"Hub push | pushed={result.get('pushed_remote')} repo={result.get('repo_id')} "
+        f"path={result.get('path_in_repo')} url={result.get('remote_url')} reason={result.get('reason')}"
     )
 
 

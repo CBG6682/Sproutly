@@ -33,6 +33,7 @@ from Sproutly.Utils import (
     plot_prediction_cases,
     plot_training_curves,
 )
+from Sproutly.Utils.secrets import get_hf_token, redact_secrets
 
 
 def _make_synthetic_image_samples(n_per_class: int = 4) -> tuple[list[SampleRecord], dict[str, torch.Tensor], dict[str, list[str]]]:
@@ -801,6 +802,104 @@ class TestAdapterHub(unittest.TestCase):
                 res = hub.push(src_adapter, fp)
                 self.assertTrue(res["pushed_remote"])
                 fake_api_instance.upload_folder.assert_called_once()
+
+    def test_custom_secret_name_lookup_and_redaction(self) -> None:
+        custom_env_tok = "tok_custom_env_xyz789"
+        with patch.dict("os.environ", {"MY_CUSTOM_HF_TOKEN": custom_env_tok, "HF_TOKEN": ""}, clear=False):
+            resolved = get_hf_token(secret_name="MY_CUSTOM_HF_TOKEN")
+            self.assertEqual(resolved, custom_env_tok)
+            redacted = redact_secrets(
+                f"Bearer {custom_env_tok} failed",
+                secret_names=("MY_CUSTOM_HF_TOKEN", "HF_TOKEN"),
+            )
+            self.assertEqual(redacted, "Bearer [REDACTED] failed")
+
+        fake_userdata = types.SimpleNamespace(
+            get=MagicMock(side_effect=lambda k: "hf_colab_custom_123" if k == "MY_CUSTOM_HF_TOKEN" else None)
+        )
+        fake_google = types.SimpleNamespace(colab=types.SimpleNamespace(userdata=fake_userdata))
+        fake_colab_pkg = types.SimpleNamespace(userdata=fake_userdata)
+        with (
+            patch.dict("os.environ", {"MY_CUSTOM_HF_TOKEN": "", "HF_TOKEN": ""}, clear=False),
+            patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab_pkg}),
+        ):
+            self.assertEqual(get_hf_token(secret_name="MY_CUSTOM_HF_TOKEN"), "hf_colab_custom_123")
+            fake_userdata.get.assert_called_once_with("MY_CUSTOM_HF_TOKEN")
+
+        fake_client = MagicMock()
+        fake_client.get_secret.side_effect = lambda k: "hf_kaggle_custom_456" if k == "MY_CUSTOM_HF_TOKEN" else None
+        fake_kaggle_mod = types.SimpleNamespace(UserSecretsClient=MagicMock(return_value=fake_client))
+        with (
+            patch.dict("os.environ", {"MY_CUSTOM_HF_TOKEN": "", "HF_TOKEN": ""}, clear=False),
+            patch.dict(sys.modules, {"google": None, "google.colab": None, "kaggle_secrets": fake_kaggle_mod}),
+        ):
+            self.assertEqual(get_hf_token(secret_name="MY_CUSTOM_HF_TOKEN"), "hf_kaggle_custom_456")
+            fake_client.get_secret.assert_called_once_with("MY_CUSTOM_HF_TOKEN")
+
+    def test_upload_artifacts_custom_secret_filters_and_traversal_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            artifacts_dir = tmp_path / "run_out"
+            artifacts_dir.mkdir()
+            (artifacts_dir / "infer_state.pt").write_bytes(b"pt")
+            (artifacts_dir / "metrics.json").write_text("{}", encoding="utf-8")
+
+            custom_secret = "custom_secret_abc987"
+            fake_api_instance = MagicMock()
+            fake_hf_mod = types.SimpleNamespace(HfApi=MagicMock(return_value=fake_api_instance))
+
+            with (
+                patch.dict("os.environ", {"CUSTOM_TOKEN": custom_secret, "HF_TOKEN": ""}, clear=False),
+                patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}),
+            ):
+                hub = AdapterHub(
+                    repo_id="org/sproutly-weights",
+                    cache_dir=tmp_path / "cache",
+                    offline=False,
+                    secret_name="CUSTOM_TOKEN",
+                )
+
+                with self.assertRaises(ValueError):
+                    hub.upload_artifacts(artifacts_dir, path_in_repo="../escape")
+                with self.assertRaises(ValueError):
+                    hub.upload_artifacts(artifacts_dir, path_in_repo="/abs/path")
+                with self.assertRaises(ValueError):
+                    hub.upload_artifacts(artifacts_dir, path_in_repo="bad\\path")
+
+                res = hub.upload_artifacts(
+                    artifacts_dir,
+                    path_in_repo="runs/demo/image_cls/",
+                    commit_message="Upload demo weights",
+                    private=True,
+                    ignore_patterns=["checkpoints/*"],
+                )
+                self.assertTrue(res["pushed_remote"])
+                self.assertEqual(res["path_in_repo"], "runs/demo/image_cls")
+                self.assertEqual(
+                    res["remote_url"],
+                    "https://huggingface.co/org/sproutly-weights/tree/main/runs/demo/image_cls",
+                )
+                fake_api_instance.create_repo.assert_called_once_with(
+                    repo_id="org/sproutly-weights",
+                    repo_type="model",
+                    exist_ok=True,
+                    private=True,
+                    token=custom_secret,
+                )
+                upload_call = fake_api_instance.upload_folder.call_args.kwargs
+                self.assertEqual(upload_call["path_in_repo"], "runs/demo/image_cls")
+                self.assertEqual(upload_call["commit_message"], "Upload demo weights")
+                self.assertIn("*.db", upload_call["ignore_patterns"])
+                self.assertIn(".env*", upload_call["ignore_patterns"])
+                self.assertIn("checkpoints/*", upload_call["ignore_patterns"])
+
+                fake_api_instance.upload_folder.side_effect = RuntimeError(
+                    f"Auth error with {custom_secret}"
+                )
+                fail_res = hub.upload_artifacts(artifacts_dir, path_in_repo="weights", strict=False)
+                self.assertFalse(fail_res["pushed_remote"])
+                self.assertNotIn(custom_secret, fail_res["reason"])
+                self.assertIn("[REDACTED]", fail_res["reason"])
 
 
 class TestVisualization(unittest.TestCase):

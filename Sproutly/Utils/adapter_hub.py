@@ -6,9 +6,10 @@ import json
 import logging
 import os
 import shutil
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 from Sproutly.Utils.secrets import get_hf_token, redact_secrets
 
@@ -16,6 +17,43 @@ if TYPE_CHECKING:
     from Sproutly.Core.schemas import AdapterFingerprint
 
 LOGGER = logging.getLogger(__name__)
+
+_SAFE_UPLOAD_IGNORE_PATTERNS: tuple[str, ...] = (
+    "*.db",
+    "*.db-wal",
+    "*.db-shm",
+    "*.sqlite*",
+    "*.tmp",
+    "*secret*",
+    ".env*",
+    "__pycache__/*",
+)
+
+
+def _normalize_repo_subpath(path_in_repo: str) -> str:
+    """Validate and normalize a repository subpath, rejecting traversal attempts."""
+    raw = path_in_repo.strip() if isinstance(path_in_repo, str) else ""
+    if raw.startswith("/") or "\\" in raw or "\x00" in raw:
+        raise ValueError(
+            f"Invalid path_in_repo '{path_in_repo}': absolute paths, backslashes, and null bytes are not allowed."
+        )
+    clean_path = raw.strip("/") or "."
+    if any(part == ".." for part in clean_path.split("/")):
+        raise ValueError(
+            f"Invalid path_in_repo '{path_in_repo}': path traversal ('..') is not allowed."
+        )
+    return clean_path
+
+
+def _build_remote_url(repo_id: str, repo_type: str, clean_path: str) -> str:
+    """Construct a Hugging Face Hub web URL for a pushed directory."""
+    prefix = ""
+    if repo_type == "dataset":
+        prefix = "datasets/"
+    elif repo_type == "space":
+        prefix = "spaces/"
+    base = f"https://huggingface.co/{prefix}{repo_id}/tree/main"
+    return base if clean_path == "." else f"{base}/{clean_path}"
 
 
 def _resolve_cache_dir(cache_dir: str | Path | None) -> Path:
@@ -44,17 +82,25 @@ class AdapterHub:
         token: str | None = None,
         cache_dir: str | Path | None = None,
         offline: bool = False,
+        secret_name: str = "HF_TOKEN",
+        repo_type: str = "model",
     ) -> None:
         self.repo_id = repo_id.strip() if isinstance(repo_id, str) and repo_id.strip() else None
         self.offline = offline
-        self._token = None if offline else get_hf_token(explicit_token=token, interactive=False)
+        self.secret_name = secret_name.strip() if isinstance(secret_name, str) and secret_name.strip() else "HF_TOKEN"
+        self.repo_type = repo_type.strip() if isinstance(repo_type, str) and repo_type.strip() else "model"
+        self._token = (
+            None
+            if offline
+            else get_hf_token(explicit_token=token, interactive=False, secret_name=self.secret_name)
+        )
         self.cache_dir = _resolve_cache_dir(cache_dir)
         self.adapters_dir = self.cache_dir / "adapters"
         self.adapters_dir.mkdir(parents=True, exist_ok=True)
 
     def _redact(self, text: str) -> str:
         secrets = (self._token,) if self._token else ()
-        return redact_secrets(text, extra_secrets=secrets)
+        return redact_secrets(text, extra_secrets=secrets, secret_names=(self.secret_name, "HF_TOKEN"))
 
     def local_adapter_dir(self, fingerprint: AdapterFingerprint | str) -> Path:
         """Return the local cache directory path for a given fingerprint."""
@@ -106,7 +152,7 @@ class AdapterHub:
             from huggingface_hub import HfApi  # type: ignore[import-untyped]
 
             api = HfApi(token=self._token)
-            files = api.list_repo_files(repo_id=self.repo_id, token=self._token)
+            files = api.list_repo_files(repo_id=self.repo_id, repo_type=self.repo_type, token=self._token)
             return any(f.startswith(prefix) for f in files)
         except Exception as exc:
             LOGGER.warning("Remote fingerprint lookup failed: %s", self._redact(str(exc)))
@@ -238,6 +284,7 @@ class AdapterHub:
             downloaded_root = Path(
                 snapshot_download(
                     repo_id=self.repo_id,
+                    repo_type=self.repo_type,
                     token=self._token,
                     allow_patterns=[allow_pattern],
                     local_dir=str(tmp_dir),
@@ -324,11 +371,18 @@ class AdapterHub:
             from huggingface_hub import HfApi  # type: ignore[import-untyped]
 
             api = HfApi(token=self._token)
-            api.create_repo(repo_id=self.repo_id, exist_ok=True, private=private, token=self._token)
+            api.create_repo(
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                exist_ok=True,
+                private=private,
+                token=self._token,
+            )
             api.upload_folder(
                 folder_path=str(local_dir),
                 path_in_repo=f"adapters/{fp_id}",
                 repo_id=self.repo_id,
+                repo_type=self.repo_type,
                 token=self._token,
                 commit_message=commit_message or f"Add Sproutly adapter {fp_id}",
             )
@@ -337,7 +391,7 @@ class AdapterHub:
                 "local_path": local_dir,
                 "model_card_path": card_path,
                 "pushed_remote": True,
-                "remote_url": f"https://huggingface.co/{self.repo_id}/tree/main/adapters/{fp_id}",
+                "remote_url": _build_remote_url(self.repo_id, self.repo_type, f"adapters/{fp_id}"),
                 "reason": None,
             }
         except Exception as exc:
@@ -350,6 +404,102 @@ class AdapterHub:
                 "local_path": local_dir,
                 "model_card_path": card_path,
                 "pushed_remote": False,
+                "remote_url": None,
+                "reason": reason,
+            }
+
+    def upload_artifacts(
+        self,
+        source_dir: str | Path,
+        *,
+        path_in_repo: str = "weights",
+        commit_message: str | None = None,
+        private: bool = False,
+        allow_patterns: Sequence[str] | None = None,
+        ignore_patterns: Sequence[str] | None = None,
+        strict: bool = False,
+    ) -> dict[str, Any]:
+        """Upload generated weights and artifact files from source_dir to Hugging Face Hub."""
+        src = Path(source_dir)
+        if not src.is_dir():
+            raise FileNotFoundError(f"Artifact directory does not exist: {src}")
+
+        clean_path = _normalize_repo_subpath(path_in_repo)
+
+        if self.offline or not self.repo_id:
+            reason = "Offline mode or no repo_id configured; remote upload skipped."
+            if strict:
+                raise RuntimeError(reason)
+            return {
+                "pushed_remote": False,
+                "repo_id": self.repo_id,
+                "path_in_repo": clean_path,
+                "source_dir": src,
+                "remote_url": None,
+                "reason": reason,
+            }
+
+        if not self._token:
+            reason = f"Missing HF token (secret '{self.secret_name}'); remote upload skipped."
+            if strict:
+                raise RuntimeError(reason)
+            return {
+                "pushed_remote": False,
+                "repo_id": self.repo_id,
+                "path_in_repo": clean_path,
+                "source_dir": src,
+                "remote_url": None,
+                "reason": reason,
+            }
+
+        merged_ignore = list(_SAFE_UPLOAD_IGNORE_PATTERNS)
+        if ignore_patterns:
+            for pat in ignore_patterns:
+                if pat not in merged_ignore:
+                    merged_ignore.append(pat)
+
+        try:
+            from huggingface_hub import HfApi  # type: ignore[import-untyped]
+
+            api = HfApi(token=self._token)
+            api.create_repo(
+                repo_id=self.repo_id,
+                repo_type=self.repo_type,
+                exist_ok=True,
+                private=private,
+                token=self._token,
+            )
+            upload_kwargs: dict[str, Any] = {
+                "folder_path": str(src),
+                "path_in_repo": clean_path,
+                "repo_id": self.repo_id,
+                "repo_type": self.repo_type,
+                "token": self._token,
+                "commit_message": commit_message or f"Upload Sproutly artifacts ({src.name})",
+                "ignore_patterns": merged_ignore,
+            }
+            if allow_patterns is not None:
+                upload_kwargs["allow_patterns"] = list(allow_patterns)
+
+            api.upload_folder(**upload_kwargs)
+            return {
+                "pushed_remote": True,
+                "repo_id": self.repo_id,
+                "path_in_repo": clean_path,
+                "source_dir": src,
+                "remote_url": _build_remote_url(self.repo_id, self.repo_type, clean_path),
+                "reason": None,
+            }
+        except Exception as exc:
+            reason = self._redact(f"Artifact upload failed: {exc}")
+            LOGGER.warning(reason)
+            if strict:
+                raise RuntimeError(reason) from exc
+            return {
+                "pushed_remote": False,
+                "repo_id": self.repo_id,
+                "path_in_repo": clean_path,
+                "source_dir": src,
                 "remote_url": None,
                 "reason": reason,
             }

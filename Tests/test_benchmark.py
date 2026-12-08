@@ -30,6 +30,8 @@ from Benchmark.run_benchmark import (
     _infer_vision_image_size,
     _load_benchmark_dataset,
     _load_optional_yaml,
+    build_parser,
+    main as benchmark_main,
     measure_step_latency_and_vram,
     run_benchmark,
 )
@@ -1012,6 +1014,145 @@ class BenchmarkSuiteTests(unittest.TestCase):
         )
         b7_res = next(r for r in all_res if r["method"] == "B7")
         self.assertGreaterEqual(len(b7_res["extra"]["cost_curve_costs"]), len(b7_res["rounds"]) + 1)
+
+    def test_run_benchmark_sample_fraction_cli_flags_and_out_of_repo_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            out_dir = tmp_path / "OutResults"
+            assets_dir = tmp_path / "OutAssets"
+            external_cache = tmp_path / "external_cache" / "hf_datasets"
+
+            img_dir = tmp_path / "fake_cifar_imgs"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            samples: list[SampleRecord] = []
+            gt: dict[str, list[str]] = {}
+            rng = np.random.default_rng(123)
+            for idx in range(12):
+                cls_name = "airplane" if idx < 6 else "ship"
+                val = 210 if idx < 6 else 40
+                arr = np.clip(val + rng.integers(-10, 11, size=(32, 32, 3)), 0, 255).astype(np.uint8)
+                p = img_dir / f"img_{idx:02d}.png"
+                Image.fromarray(arr).save(p)
+                sid = f"c_{idx:02d}"
+                samples.append(SampleRecord(id=sid, uri_or_text=str(p), modality="image", split="test"))
+                gt[sid] = [cls_name]
+
+            with (
+                patch("Benchmark.run_benchmark.default_hf_cache_dir", return_value=external_cache) as mock_cache_dir,
+                patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)) as mock_hf,
+            ):
+                res = run_benchmark(
+                    task_name="image_cls",
+                    label_mode=LabelMode.SINGLE_LABEL,
+                    dataset="cifar10",
+                    backbone_name="TinySyntheticViT",
+                    k_seeds_list=[2],
+                    random_seeds=[42],
+                    baselines=["B0", "B1"],
+                    run_ablation_study=False,
+                    output_dir=out_dir,
+                    assets_dir=assets_dir,
+                    smoke_test=False,
+                    sample_fraction=0.55,
+                    batch_size=4,
+                    image_size=32,
+                    adapt_epochs=1,
+                    lora_rank=4,
+                )
+
+            mock_cache_dir.assert_called_with("hf_datasets")
+            mock_hf.assert_called_once()
+            hf_kwargs = mock_hf.call_args.kwargs
+            self.assertAlmostEqual(float(hf_kwargs["sample_fraction"]), 0.55, places=6)
+            self.assertTrue(bool(hf_kwargs["stratified"]))
+            self.assertTrue(str(hf_kwargs["cache_dir"]).startswith(str(external_cache)))
+            self.assertFalse((out_dir / "hf_cache").exists())
+            self.assertEqual(len(res["raw_df"]), 2)
+
+            # Verify local tabular stratified sampling with sample_fraction.
+            csv_path = tmp_path / "local_frac.csv"
+            rows = ["sentence,target"]
+            for i in range(20):
+                rows.append(f"sample text {i},{'pos' if i % 2 == 0 else 'neg'}")
+            csv_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            frac_samples, frac_gt, _, _ = _load_benchmark_dataset(
+                str(csv_path),
+                task_name="text_cls",
+                label_mode=LabelMode.SINGLE_LABEL,
+                max_samples=None,
+                seed=42,
+                sample_fraction=0.55,
+            )
+            self.assertEqual(len(frac_samples), 11)
+            self.assertEqual({v[0] for v in frac_gt.values()}, {"pos", "neg"})
+
+            # Verify CLI parser and main() forward new flags properly.
+            cli_out = tmp_path / "CliOut"
+            cli_assets = tmp_path / "CliAssets"
+            parsed = build_parser().parse_args(
+                [
+                    "--smoke-test",
+                    "--sample-fraction",
+                    "0.55",
+                    "--random-seeds",
+                    "42",
+                    "--k-seeds",
+                    "2",
+                    "--baselines",
+                    "B0,B1",
+                    "--batch-size",
+                    "4",
+                    "--image-size",
+                    "32",
+                    "--max-length",
+                    "64",
+                    "--adapt-epochs",
+                    "1",
+                    "--lora-rank",
+                    "4",
+                    "--no-ablation",
+                    "--output-dir",
+                    str(cli_out),
+                    "--assets-dir",
+                    str(cli_assets),
+                ]
+            )
+            self.assertAlmostEqual(parsed.sample_fraction, 0.55, places=6)
+            self.assertEqual(parsed.random_seeds, "42")
+            self.assertEqual(parsed.k_seeds, "2")
+            self.assertEqual(parsed.baselines, "B0,B1")
+            self.assertEqual(parsed.batch_size, 4)
+            self.assertEqual(parsed.image_size, 32)
+            self.assertEqual(parsed.max_length, 64)
+            self.assertEqual(parsed.adapt_epochs, 1)
+            self.assertEqual(parsed.lora_rank, 4)
+
+            cli_res = benchmark_main(
+                [
+                    "--smoke-test",
+                    "--random-seeds",
+                    "42",
+                    "--k-seeds",
+                    "2",
+                    "--baselines",
+                    "B0,B1",
+                    "--batch-size",
+                    "4",
+                    "--image-size",
+                    "32",
+                    "--adapt-epochs",
+                    "1",
+                    "--lora-rank",
+                    "4",
+                    "--no-ablation",
+                    "--output-dir",
+                    str(cli_out),
+                    "--assets-dir",
+                    str(cli_assets),
+                ]
+            )
+            self.assertFalse((cli_out / "hf_cache").exists())
+            self.assertEqual(len(cli_res["raw_df"]), 2)
 
 
 if __name__ == "__main__":

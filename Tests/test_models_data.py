@@ -149,6 +149,7 @@ class TestModelsAndAdaptWrappers(unittest.TestCase):
     @unittest.skipUnless(HAS_PEFT, "peft is not installed")
     def test_lora_manager_apply_save_load_and_grad(self) -> None:
         vit = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        base_state = {k: v.detach().clone() for k, v in vit.state_dict().items()}
         lora_vit = LoRAManager.apply_lora(vit, rank=4, alpha=8)
         wrapper = VisionAdaptWrapper(lora_vit, objective="simmim")
         out = wrapper(torch.randn(2, 3, 32, 32))
@@ -164,17 +165,27 @@ class TestModelsAndAdaptWrappers(unittest.TestCase):
             self.assertIsNotNone(grad)
             self.assertTrue(torch.isfinite(grad).all().item())
 
+        with torch.no_grad():
+            for n, p in lora_vit.named_parameters():
+                if "lora_B" in n:
+                    p.add_(0.05)
+
         with tempfile.TemporaryDirectory() as tmpdir:
             save_dir = LoRAManager.save_adapter(lora_vit, Path(tmpdir) / "adapter")
-            reloaded = LoRAManager.load_adapter(
-                TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64),
-                save_dir,
-            )
-            reloaded.eval()
+            fresh_vit = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+            fresh_vit.load_state_dict(base_state)
+            fresh_vit.eval()
             probe = torch.randn(1, 3, 32, 32)
+            with torch.inference_mode():
+                base_out = fresh_vit(probe)
+
+            reloaded = LoRAManager.load_adapter(fresh_vit, save_dir)
+            reloaded.eval()
             lora_vit.eval()
             with torch.inference_mode():
-                self.assertTrue(torch.allclose(lora_vit(probe), reloaded(probe), atol=1e-5))
+                reloaded_out = reloaded(probe)
+                self.assertTrue(torch.allclose(lora_vit(probe), reloaded_out, atol=1e-5))
+                self.assertFalse(torch.allclose(base_out, reloaded_out, atol=1e-5))
 
     def test_deberta_target_modules_and_tied_mlm_head(self) -> None:
         class MockDebertaBlock(torch.nn.Module):
