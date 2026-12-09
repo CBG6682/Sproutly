@@ -498,6 +498,8 @@ def import_hf_dataset(
             class_names = label_feature.names
         elif hasattr(label_feature, "feature") and hasattr(label_feature.feature, "names"):
             class_names = label_feature.feature.names
+        elif isinstance(label_feature, (list, tuple)) and label_feature and hasattr(label_feature[0], "names"):
+            class_names = list(label_feature[0].names)
 
     image_out_dir: Path | None = None
     if resolved_modality == "image" and cache_dir is not None:

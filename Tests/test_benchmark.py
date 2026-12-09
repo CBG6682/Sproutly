@@ -27,9 +27,12 @@ from Benchmark.baselines import (
 )
 from Benchmark.run_benchmark import (
     REAL_DATASET_SPECS,
+    _infer_dataset_label_mode,
     _infer_vision_image_size,
     _load_benchmark_dataset,
+    _load_benchmark_datasets,
     _load_optional_yaml,
+    _resolve_target_datasets,
     build_parser,
     main as benchmark_main,
     measure_step_latency_and_vram,
@@ -1679,6 +1682,177 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertEqual(vram_by_method["B4"], 0.0)
             self.assertEqual(vram_by_method["B7"], 120.0)
             self.assertEqual(vram_by_method["B8"], 340.0)
+
+    def test_multilabel_specs_yaml_and_cli_label_mode_inference(self) -> None:
+        cfg_dict = _load_optional_yaml(Path("Configs/benchmark.yaml"))
+        self.assertEqual(cfg_dict.get("multilabel_datasets"), ["amazon_planet", "go_emotions"])
+        ds_cfg = _load_benchmark_datasets(cfg_dict)
+        self.assertEqual(ds_cfg["multilabel"], ["amazon_planet", "go_emotions"])
+
+        amazon = REAL_DATASET_SPECS["amazon_planet"]
+        self.assertEqual(amazon["hf_name"], "timm/amazon-from-space")
+        self.assertEqual(amazon["subset"], "default")
+        self.assertEqual(amazon["split"], "validation")
+        self.assertEqual(amazon["task_name"], "image_cls")
+        self.assertEqual(amazon["label_mode"], "multi_label")
+        self.assertEqual(amazon["image_col"], "image")
+        self.assertEqual(amazon["label_col"], "labels")
+
+        go_emo = REAL_DATASET_SPECS["go_emotions"]
+        self.assertEqual(go_emo["hf_name"], "google-research-datasets/go_emotions")
+        self.assertEqual(go_emo["subset"], "simplified")
+        self.assertEqual(go_emo["split"], "test")
+        self.assertEqual(go_emo["task_name"], "text_cls")
+        self.assertEqual(go_emo["label_mode"], "multi_label")
+        self.assertEqual(go_emo["text_col"], "text")
+        self.assertEqual(go_emo["label_col"], "labels")
+
+        parser = build_parser()
+        args = parser.parse_args([])
+        self.assertIsNone(args.label_mode)
+        self.assertIsNone(args.dataset_subset)
+
+        self.assertEqual(_infer_dataset_label_mode("amazon_planet", None), LabelMode.MULTI_LABEL)
+        self.assertEqual(_infer_dataset_label_mode("go_emotions", None), LabelMode.MULTI_LABEL)
+        self.assertEqual(_infer_dataset_label_mode("cifar10", None), LabelMode.SINGLE_LABEL)
+        self.assertEqual(_infer_dataset_label_mode("go_emotions", "single_label"), LabelMode.SINGLE_LABEL)
+
+        self.assertEqual(
+            _resolve_target_datasets(
+                task_name="image_cls",
+                dataset="all",
+                dataset_subset="cifar10,dtd",
+                configured_datasets=ds_cfg,
+            ),
+            ["cifar10", "dtd"],
+        )
+        self.assertEqual(
+            _resolve_target_datasets(
+                task_name="image_cls",
+                dataset=None,
+                dataset_subset="multilabel",
+                configured_datasets=ds_cfg,
+            ),
+            ["amazon_planet"],
+        )
+        self.assertEqual(
+            _resolve_target_datasets(
+                task_name="text_cls",
+                dataset=None,
+                dataset_subset="multilabel",
+                configured_datasets=ds_cfg,
+            ),
+            ["go_emotions"],
+        )
+
+    def test_go_emotions_auto_multilabel_and_zero_shot_classes_propagation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            classes = ["admiration", "joy", "gratitude"]
+            samples = [
+                SampleRecord(
+                    id=f"ge_{i}",
+                    uri_or_text=f"Sample emotion text {i} {classes[i % 3]}",
+                    modality="text",
+                    split="test",
+                )
+                for i in range(18)
+            ]
+            gt = {
+                s.id: [classes[i % 3], classes[(i + 1) % 3]] if i % 2 == 0 else [classes[i % 3]]
+                for i, s in enumerate(samples)
+            }
+
+            class _FakeTextTask:
+                task_type = TaskType.TEXT_CLS
+
+                def featurize(self, recs: list[SampleRecord], use_cache: bool = True):
+                    torch.manual_seed(7)
+                    embs = torch.randn(len(recs), 16)
+                    return embs, [r.id for r in recs]
+
+                def compute_zero_shot_scores(self, embs, target_classes, backbone_names=None):
+                    torch.manual_seed(11)
+                    n = len(embs[0]) if isinstance(embs, list) else embs.shape[0]
+                    return torch.randn(n, len(target_classes)), torch.randn(len(target_classes), 16)
+
+            fake_hw = HardwareProfile(
+                device="cpu",
+                gpu_name=None,
+                vram_gb=0.0,
+                ram_gb=8.0,
+                cpu_count=2,
+                recommended_preset="cpu_only",
+                batch_size=8,
+                num_workers=0,
+                amp_dtype="fp32",
+            )
+
+            with (
+                patch("Benchmark.run_benchmark.detect_hardware", return_value=fake_hw),
+                patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)) as mock_hf,
+                patch(
+                    "Benchmark.run_benchmark._build_task_and_timing_inputs",
+                    return_value=(_FakeTextTask(), torch.nn.Linear(4, 4), torch.randn(2, 4)),
+                ),
+                patch(
+                    "Benchmark.run_benchmark.measure_step_latency_and_vram",
+                    return_value={
+                        "train_latency_ms": 1.0,
+                        "infer_latency_ms": 1.0,
+                        "train_peak_vram_mb": 0.0,
+                        "infer_peak_vram_mb": 0.0,
+                        "peak_vram_mb": 0.0,
+                    },
+                ),
+            ):
+                res = benchmark_main(
+                    [
+                        "--task",
+                        "text_cls",
+                        "--dataset-subset",
+                        "go_emotions",
+                        "--baselines",
+                        "B0,B4,B7",
+                        "--k-seeds",
+                        "1",
+                        "--random-seeds",
+                        "42",
+                        "--no-ablation",
+                        "--output-dir",
+                        str(tmp_path / "out"),
+                        "--assets-dir",
+                        str(tmp_path / "assets"),
+                    ]
+                )
+
+            mock_hf.assert_called_once()
+            hf_kwargs = mock_hf.call_args.kwargs
+            self.assertEqual(hf_kwargs["subset"], "simplified")
+            self.assertEqual(hf_kwargs["split"], "test")
+            self.assertEqual(hf_kwargs["text_col"], "text")
+            self.assertEqual(hf_kwargs["label_col"], "labels")
+            self.assertEqual(hf_kwargs["label_mode"], LabelMode.MULTI_LABEL)
+            self.assertTrue((res["raw_df"]["label_mode"] == "multi_label").all())
+
+            # Verify BaselineRunner.run_all handles zero_shot_classes in reordered order.
+            runner = BaselineRunner(label_mode=LabelMode.MULTI_LABEL)
+            embs = torch.randn(len(samples), 16)
+            sids = [s.id for s in samples]
+            seeds = sample_k_seeds(sids, gt, k=1, seed=42, label_mode=LabelMode.MULTI_LABEL)
+            zs_reordered = ["gratitude", "admiration", "joy"]
+            zs_scores = torch.randn(len(samples), len(zs_reordered))
+            out = runner.run_all(
+                embeddings=embs,
+                sample_ids=sids,
+                ground_truth=gt,
+                seed_labels=seeds,
+                baselines=("B4", "B7"),
+                zero_shot_scores=zs_scores,
+                zero_shot_classes=zs_reordered,
+                seed=42,
+            )
+            self.assertEqual(len(out), 2)
 
 
 if __name__ == "__main__":

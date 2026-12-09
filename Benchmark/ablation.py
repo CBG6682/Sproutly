@@ -81,6 +81,7 @@ def _evaluate_bloom_variant(
     anchor_seeds: bool = True,
     allow_unknown: bool = True,
     zero_shot_scores: torch.Tensor | None = None,
+    zero_shot_classes: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run one Bloom configuration variant and summarize its metrics."""
     sample_id_list = list(sample_ids)
@@ -116,6 +117,7 @@ def _evaluate_bloom_variant(
         auditor=auditor,
         label_mode=label_mode,
         zero_shot_scores=zero_shot_scores,
+        zero_shot_classes=zero_shot_classes,
     )
 
     if not allow_unknown:
@@ -168,6 +170,7 @@ def run_ablation(
     ablation_grid: Mapping[str, Sequence[Any]] | None = None,
     ensemble_embeddings: Sequence[torch.Tensor] | None = None,
     zero_shot_scores: torch.Tensor | None = None,
+    zero_shot_classes: Sequence[str] | None = None,
     seed: int = 42,
     k_seeds: int = 3,
     smoke_test: bool = False,
@@ -389,6 +392,7 @@ def run_ablation(
                 seed=seed,
                 k_seeds=k_seeds,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
         )
 
@@ -408,6 +412,7 @@ def run_ablation(
                 seed=seed,
                 k_seeds=k_seeds,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
         )
 
@@ -427,6 +432,7 @@ def run_ablation(
                 seed=seed,
                 k_seeds=k_seeds,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
         )
 
@@ -446,6 +452,7 @@ def run_ablation(
                 seed=seed,
                 k_seeds=k_seeds,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
         )
 

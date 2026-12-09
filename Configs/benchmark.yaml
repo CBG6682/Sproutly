@@ -6,6 +6,10 @@ datasets:
   vision: ["cifar10", "eurosat", "dtd"]
   text: ["ag_news", "sst2", "banking77"]
 
+multilabel_datasets:
+  - "amazon_planet"
+  - "go_emotions"
+
 timing:
   warmup_steps: 5
   num_iters: 20

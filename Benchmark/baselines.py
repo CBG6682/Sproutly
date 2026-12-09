@@ -462,6 +462,7 @@ def _run_bloom_with_trajectory(
     auditor: OracleAuditor,
     label_mode: LabelMode,
     zero_shot_scores: torch.Tensor | None = None,
+    zero_shot_classes: Sequence[str] | None = None,
 ) -> tuple[dict[str, LabelAssignment], list[Any], list[int], list[float]]:
     """Run BloomEngine.run and record per-round (human_cost, accuracy) trajectory."""
     sample_id_list = list(sample_ids)
@@ -483,6 +484,7 @@ def _run_bloom_with_trajectory(
         auditor=auditor,
         session=None,
         zero_shot_scores=zero_shot_scores,
+        zero_shot_classes=zero_shot_classes,
         on_round_end=_on_round_end,
     )
     return run_res["assignments"], run_res["rounds"], step_costs, step_accs
@@ -513,6 +515,7 @@ class BaselineRunner:
         class_embeddings: torch.Tensor | None = None,
         zero_shot_embeddings: torch.Tensor | None = None,
         zero_shot_scores: torch.Tensor | None = None,
+        zero_shot_classes: Sequence[str] | None = None,
         ensemble_embeddings: Sequence[torch.Tensor] | None = None,
         ensemble_backbone_names: Sequence[str] | None = None,
         seed: int = 42,
@@ -585,6 +588,7 @@ class BaselineRunner:
                 task=task,
                 class_embeddings=class_embeddings,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
         elif method_key == "B5":
             assignments, step_costs, step_accs = self._run_b5_active_learning(
@@ -607,6 +611,7 @@ class BaselineRunner:
                 auditor=auditor,
                 label_mode=self.label_mode,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
             cost_curve_costs.extend(step_costs)
             cost_curve_accs.extend(step_accs)
@@ -621,6 +626,7 @@ class BaselineRunner:
                 auditor=auditor,
                 cfg=cfg,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
             )
             cost_curve_costs.extend(step_costs)
             cost_curve_accs.extend(step_accs)
@@ -676,6 +682,7 @@ class BaselineRunner:
         class_embeddings: torch.Tensor | None = None,
         zero_shot_embeddings: torch.Tensor | None = None,
         zero_shot_scores: torch.Tensor | None = None,
+        zero_shot_classes: Sequence[str] | None = None,
         ensemble_embeddings: Sequence[torch.Tensor] | None = None,
         ensemble_backbone_names: Sequence[str] | None = None,
         seed: int = 42,
@@ -691,6 +698,11 @@ class BaselineRunner:
                 if (method_key == "B7" and zero_shot_embeddings is not None)
                 else zero_shot_scores
             )
+            zs_classes_for_method = (
+                None
+                if (method_key == "B7" and zero_shot_embeddings is not None)
+                else zero_shot_classes
+            )
             results.append(
                 self.run_baseline(
                     method,
@@ -704,6 +716,7 @@ class BaselineRunner:
                     class_embeddings=class_embeddings,
                     zero_shot_embeddings=zero_shot_embeddings,
                     zero_shot_scores=zs_for_method,
+                    zero_shot_classes=zs_classes_for_method,
                     ensemble_embeddings=ensemble_embeddings,
                     ensemble_backbone_names=ensemble_backbone_names,
                     seed=seed,
@@ -881,6 +894,7 @@ class BaselineRunner:
         task: Any | None = None,
         class_embeddings: torch.Tensor | None = None,
         zero_shot_scores: torch.Tensor | None = None,
+        zero_shot_classes: Sequence[str] | None = None,
     ) -> tuple[dict[str, LabelAssignment], dict[str, Any]]:
         if not classes:
             return {
@@ -896,12 +910,25 @@ class BaselineRunner:
             }, {"not_applicable": True, "reason": "No target classes available for zero-shot."}
 
         scores: torch.Tensor | None = None
-        if (
-            zero_shot_scores is not None
-            and zero_shot_scores.ndim == 2
-            and zero_shot_scores.shape == (len(sample_ids), len(classes))
-        ):
-            scores = zero_shot_scores.detach().cpu().float()
+        if zero_shot_scores is not None and zero_shot_scores.ndim == 2:
+            raw_zs = zero_shot_scores.detach().cpu().float()
+            if zero_shot_classes is not None and raw_zs.shape == (len(sample_ids), len(zero_shot_classes)):
+                if list(zero_shot_classes) == list(classes):
+                    scores = raw_zs
+                else:
+                    zs_idx = {str(c): idx for idx, c in enumerate(zero_shot_classes)}
+                    matched = [zs_idx[str(c)] for c in classes if str(c) in zs_idx]
+                    if len(matched) == len(classes):
+                        scores = raw_zs[:, matched]
+                    elif matched:
+                        aligned = torch.full((len(sample_ids), len(classes)), float(raw_zs.min().item()), dtype=torch.float32)
+                        for col_idx, cls_name in enumerate(classes):
+                            src_idx = zs_idx.get(str(cls_name))
+                            if src_idx is not None:
+                                aligned[:, col_idx] = raw_zs[:, src_idx]
+                        scores = aligned
+            elif zero_shot_classes is None and raw_zs.shape == (len(sample_ids), len(classes)):
+                scores = raw_zs
 
         proto_emb: torch.Tensor | None = None
         if scores is None:
@@ -1166,6 +1193,7 @@ class BaselineRunner:
         auditor: OracleAuditor,
         cfg: BloomConfig,
         zero_shot_scores: torch.Tensor | None = None,
+        zero_shot_classes: Sequence[str] | None = None,
     ) -> tuple[dict[str, LabelAssignment], list[Any], dict[str, Any], list[int], list[float]]:
         """Run B8 Sproutly Multi-Backbone Ensemble via BloomEngine."""
         backbone_list = list(ensemble_backbone_names or [])
@@ -1202,5 +1230,6 @@ class BaselineRunner:
             auditor=auditor,
             label_mode=self.label_mode,
             zero_shot_scores=zero_shot_scores,
+            zero_shot_classes=zero_shot_classes,
         )
         return assignments, rounds, extra, step_costs, step_accs

@@ -509,6 +509,56 @@ class TestDataImportersDatasetsCollatorsExporters(unittest.TestCase):
         self.assertEqual(labels["hf_1"], ["neg"])
         self.assertNotIn("hf_2", labels)
 
+    def test_import_hf_dataset_list_class_label_multilabel(self) -> None:
+        class FakeClassLabel:
+            names = ["forest", "water", "road"]
+
+        class FakeListFeatureDataset(list):
+            features = {"labels": [FakeClassLabel()]}
+
+        fake = FakeListFeatureDataset(
+            [
+                {"text": "river in woods", "labels": [0, 1]},
+                {"text": "highway", "labels": [2]},
+                {"text": "empty", "labels": []},
+            ]
+        )
+        samples, labels = import_hf_dataset(
+            fake,
+            text_col="text",
+            label_col="labels",
+            label_mode="multi_label",
+        )
+        self.assertEqual(len(samples), 3)
+        self.assertEqual(labels["hf_0"], ["forest", "water"])
+        self.assertEqual(labels["hf_1"], ["road"])
+        self.assertNotIn("hf_2", labels)
+
+        # Edge cases: empty list feature or None feature without .names should not fail
+        class FakeEmptyFeatureDataset(list):
+            features = {"labels": []}
+
+        empty_fake = FakeEmptyFeatureDataset([{"text": "a", "labels": ["x"]}])
+        _, empty_labels = import_hf_dataset(
+            empty_fake,
+            text_col="text",
+            label_col="labels",
+            label_mode="multi_label",
+        )
+        self.assertEqual(empty_labels["hf_0"], ["x"])
+
+        class FakeNoneFeatureDataset(list):
+            features = {"labels": None}
+
+        none_fake = FakeNoneFeatureDataset([{"text": "b", "labels": ["y"]}])
+        _, none_labels = import_hf_dataset(
+            none_fake,
+            text_col="text",
+            label_col="labels",
+            label_mode="multi_label",
+        )
+        self.assertEqual(none_labels["hf_0"], ["y"])
+
     def test_vision_and_text_collators_end_to_end(self) -> None:
         v_samples = [
             SampleRecord(id=f"v{i}", uri_or_text=f"synthetic://v{i}", modality="image")

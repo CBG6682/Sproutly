@@ -297,7 +297,7 @@ class SecondaryLinearProbe:
         seed: int = 42,
         max_iter: int = 500,
         l2_reg: float = 0.5,
-        tol: float = 1e-3,
+        tol: float = 1e-4,
         max_train_samples: int = 4000,
     ) -> None:
         self.label_mode = LabelMode(label_mode)
@@ -1157,9 +1157,10 @@ class BloomEngine:
         pool_indices: list[int],
         assignments: Mapping[str, LabelAssignment],
         classes: Sequence[str],
+        zero_shot_classes: Sequence[str] | None = None,
     ) -> torch.Tensor:
-        """Warm-start pool scores with zero-shot prior that decays as clean labels grow."""
-        if zero_shot_scores is None:
+        """Warm-start pool scores with FP32 temperature-scaled zero-shot prior aligned to classes."""
+        if zero_shot_scores is None or not pool_indices:
             return scores
         prior_w = float(getattr(self.config, "zero_shot_prior_weight", 0.35))
         if prior_w <= 0.0:
@@ -1175,9 +1176,36 @@ class BloomEngine:
         if min_clean_per_class >= 5:
             return scores
 
+        scores_fp32 = scores.to(dtype=torch.float32)
+        src_classes = list(classes) if zero_shot_classes is None else [str(c) for c in zero_shot_classes]
+        if zero_shot_scores.ndim != 2 or zero_shot_scores.shape[1] != len(src_classes):
+            raise ValueError(
+                f"zero_shot_scores column count ({zero_shot_scores.shape[1] if zero_shot_scores.ndim == 2 else 'invalid'}) "
+                f"must match zero_shot_classes ({len(src_classes)})."
+            )
+        if not src_classes:
+            return scores_fp32.clamp(0.0, 1.0)
+
         w_zs = min(1.0, prior_w / float(max(1, min_clean_per_class)))
-        zs_pool = zero_shot_scores[pool_indices].to(device=scores.device, dtype=torch.float32).clamp(0.0, 1.0)
-        return ((1.0 - w_zs) * scores.float() + w_zs * zs_pool).clamp(0.0, 1.0)
+        zs_raw = zero_shot_scores[pool_indices].to(device=scores.device, dtype=torch.float32)
+        temperature = 0.10
+        if self.label_mode == LabelMode.MULTI_LABEL:
+            zs_norm = torch.sigmoid(zs_raw / temperature)
+        else:
+            zs_norm = torch.softmax(zs_raw / temperature, dim=-1)
+
+        if src_classes == [str(c) for c in classes]:
+            zs_aligned = zs_norm
+        else:
+            zs_to_idx = {name: idx for idx, name in enumerate(src_classes)}
+            # Keep model scores as neutral fallback for classes absent from zero_shot_classes.
+            zs_aligned = scores_fp32.clone()
+            for cls_idx, cls_name in enumerate(classes):
+                src_idx = zs_to_idx.get(str(cls_name))
+                if src_idx is not None:
+                    zs_aligned[:, cls_idx] = zs_norm[:, src_idx]
+
+        return ((1.0 - w_zs) * scores_fp32 + w_zs * zs_aligned).clamp(0.0, 1.0)
 
     def _score_ensemble_pool(
         self,
@@ -1246,6 +1274,7 @@ class BloomEngine:
         session_id: str | None = None,
         effective_tau_margin: float | None = None,
         zero_shot_scores: torch.Tensor | None = None,
+        zero_shot_classes: Sequence[str] | None = None,
         ensemble_weights_override: Sequence[float] | None = None,
         total_auto_accepted: int = 0,
         last_audit_error_rate: float | None = None,
@@ -1272,9 +1301,10 @@ class BloomEngine:
         classes = bank_list[0].classes
         tau_sim = float(current_tau_sim)
         if zero_shot_scores is not None:
-            if zero_shot_scores.ndim != 2 or zero_shot_scores.shape != (n_total, len(classes)):
+            expected_zs_cols = len(zero_shot_classes) if zero_shot_classes is not None else len(classes)
+            if zero_shot_scores.ndim != 2 or zero_shot_scores.shape != (n_total, expected_zs_cols):
                 raise ValueError(
-                    f"zero_shot_scores must have shape [{n_total}, {len(classes)}], "
+                    f"zero_shot_scores must have shape [{n_total}, {expected_zs_cols}], "
                     f"got {tuple(zero_shot_scores.shape)}."
                 )
 
@@ -1357,6 +1387,7 @@ class BloomEngine:
             pool_indices=pool_indices,
             assignments=work_assignments,
             classes=classes,
+            zero_shot_classes=zero_shot_classes,
         )
         cand_local, cand_preds, cand_confs = self._select_round_candidates(
             scores=scores,
@@ -1817,6 +1848,7 @@ class BloomEngine:
         auditor: BaseAuditor,
         session: SessionStore | None = None,
         zero_shot_scores: torch.Tensor | None = None,
+        zero_shot_classes: Sequence[str] | None = None,
         on_round_end: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Run iterative Bloom expansion with prototype updates, purity filtering, and audit rollback."""
@@ -1999,6 +2031,7 @@ class BloomEngine:
                 session_store=session,
                 effective_tau_margin=eff_tau_margin,
                 zero_shot_scores=zero_shot_scores,
+                zero_shot_classes=zero_shot_classes,
                 total_auto_accepted=total_auto_accepted,
                 last_audit_error_rate=last_audit_error_rate,
                 remaining_audit_budget=remaining_budget,
@@ -2071,6 +2104,7 @@ class BloomEngine:
                     pool_indices=pool_indices,
                     assignments=assignments,
                     classes=classes,
+                    zero_shot_classes=zero_shot_classes,
                 )
                 rec_tau = max(
                     float(self.config.tau_min),

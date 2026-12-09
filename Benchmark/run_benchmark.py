@@ -128,6 +128,28 @@ REAL_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "label_col": "label",
         "candidate_label_cols": {"mteb/banking77": "label_text"},
     },
+    "amazon_planet": {
+        "hf_name": "timm/amazon-from-space",
+        "fallback_hf_names": [],
+        "subset": "default",
+        "modality": "image",
+        "task_name": "image_cls",
+        "label_mode": "multi_label",
+        "split": "validation",
+        "image_col": "image",
+        "label_col": "labels",
+    },
+    "go_emotions": {
+        "hf_name": "google-research-datasets/go_emotions",
+        "fallback_hf_names": [],
+        "subset": "simplified",
+        "modality": "text",
+        "task_name": "text_cls",
+        "label_mode": "multi_label",
+        "split": "test",
+        "text_col": "text",
+        "label_col": "labels",
+    },
 }
 
 
@@ -401,16 +423,100 @@ def _aggregate_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _load_benchmark_datasets(cfg_dict: Mapping[str, Any]) -> dict[str, list[str]]:
-    """Resolve configured vision/text dataset lists from benchmark.yaml with defaults."""
+    """Resolve configured vision/text/multilabel dataset lists from benchmark.yaml with defaults."""
     raw_ds = cfg_dict.get("datasets")
     if isinstance(raw_ds, Mapping):
         vision_ds = [str(d) for d in raw_ds.get("vision", _DEFAULT_BENCHMARK_DATASETS["vision"])]
         text_ds = [str(d) for d in raw_ds.get("text", _DEFAULT_BENCHMARK_DATASETS["text"])]
-        return {"vision": vision_ds, "text": text_ds}
-    return {
-        "vision": list(_DEFAULT_BENCHMARK_DATASETS["vision"]),
-        "text": list(_DEFAULT_BENCHMARK_DATASETS["text"]),
-    }
+    else:
+        vision_ds = list(_DEFAULT_BENCHMARK_DATASETS["vision"])
+        text_ds = list(_DEFAULT_BENCHMARK_DATASETS["text"])
+    raw_ml = cfg_dict.get("multilabel_datasets")
+    ml_ds = (
+        [str(d) for d in raw_ml]
+        if isinstance(raw_ml, Sequence) and not isinstance(raw_ml, (str, bytes))
+        else []
+    )
+    return {"vision": vision_ds, "text": text_ds, "multilabel": ml_ds}
+
+
+def _infer_dataset_label_mode(
+    dataset_name: str,
+    label_mode: LabelMode | str | None = None,
+) -> LabelMode:
+    """Resolve LabelMode from explicit override or dataset spec (defaulting to single_label)."""
+    if label_mode is not None:
+        return label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
+    spec = REAL_DATASET_SPECS.get(dataset_name.strip().lower(), {})
+    spec_mode = spec.get("label_mode", LabelMode.SINGLE_LABEL.value)
+    return LabelMode(str(spec_mode))
+
+
+def _resolve_target_datasets(
+    *,
+    task_name: str,
+    dataset: str | None,
+    dataset_subset: Sequence[str] | str | None,
+    configured_datasets: Mapping[str, list[str]],
+) -> list[str]:
+    """Resolve target dataset list from --dataset, --dataset-subset, and benchmark.yaml."""
+    task_datasets = list(configured_datasets["vision" if task_name == "image_cls" else "text"])
+    ml_all = list(configured_datasets.get("multilabel", []))
+    task_ml = [
+        d
+        for d in ml_all
+        if REAL_DATASET_SPECS.get(d.lower(), {}).get("task_name", task_name) == task_name
+    ]
+
+    subset_items: list[str] | None = None
+    if isinstance(dataset_subset, str):
+        parsed = [s.strip() for s in dataset_subset.split(",") if s.strip()]
+        subset_items = parsed or None
+    elif isinstance(dataset_subset, Sequence):
+        parsed = [str(s).strip() for s in dataset_subset if str(s).strip()]
+        subset_items = parsed or None
+
+    if dataset is None:
+        if subset_items is None:
+            return [task_datasets[0]]
+        base_pool = task_datasets + [d for d in task_ml if d not in task_datasets]
+    elif dataset.strip().lower() == "all":
+        base_pool = task_datasets
+    elif dataset.strip().lower() in {"multilabel", "multilabel_datasets"}:
+        base_pool = task_ml
+    else:
+        base_pool = [dataset]
+
+    if subset_items is None:
+        return base_pool
+
+    lowered = [s.lower() for s in subset_items]
+    if lowered in (["multilabel"], ["multilabel_datasets"]):
+        if not task_ml:
+            raise ValueError(f"No multilabel_datasets configured for task '{task_name}'.")
+        return task_ml
+    if lowered in (["datasets"], ["single_label"]):
+        return task_datasets
+
+    candidate_pool = (
+        task_datasets + [d for d in task_ml if d not in task_datasets]
+        if (dataset is None or dataset.strip().lower() == "all")
+        else base_pool
+    )
+    pool_by_lower = {d.lower(): d for d in candidate_pool}
+    selected: list[str] = []
+    for item in subset_items:
+        key = item.lower()
+        if key in pool_by_lower:
+            selected.append(pool_by_lower[key])
+        elif dataset is None and (key in REAL_DATASET_SPECS or Path(item).exists()):
+            selected.append(item)
+    if not selected:
+        raise ValueError(
+            f"No datasets matched --dataset-subset={subset_items} for task '{task_name}' "
+            f"(available: {candidate_pool})."
+        )
+    return selected
 
 
 def _resolve_default_backbone(
@@ -669,11 +775,20 @@ def _load_benchmark_dataset(
                 )
                 safe_hf = hf_id.replace("/", "__")
                 safe_split = resolved_split.replace("/", "__")
-                hf_cache_dir = (cache_dir / f"{safe_hf}__{safe_split}") if cache_dir is not None else None
+                spec_subset = spec.get("subset") or spec.get("config_name")
+                if cache_dir is not None:
+                    hf_cache_dir = (
+                        cache_dir / f"{safe_hf}__{str(spec_subset).replace('/', '__')}__{safe_split}"
+                        if spec_subset
+                        else cache_dir / f"{safe_hf}__{safe_split}"
+                    )
+                else:
+                    hf_cache_dir = None
                 try:
                     samples, ground_truth = import_hf_dataset(
                         hf_id,
                         split=resolved_split,
+                        subset=str(spec_subset) if spec_subset else None,
                         modality=modality,
                         image_col=image_col,
                         text_col=spec_text_col,
@@ -1036,8 +1151,9 @@ def _flush_benchmark_outputs(
 def run_benchmark(
     *,
     task_name: str = "image_cls",
-    label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+    label_mode: LabelMode | str | None = None,
     dataset: str | None = None,
+    dataset_subset: Sequence[str] | str | None = None,
     backbone_name: str | None = None,
     ensemble_backbones: Sequence[str] | str | None = None,
     ensemble_mode: str | None = None,
@@ -1092,7 +1208,6 @@ def run_benchmark(
     )
     if resolved_amp_override is not None:
         hw_for_run = replace(hw_for_run, amp_dtype=resolved_amp_override)
-    mode = label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
 
     presets_map = presets_cfg.get("presets", {}) if isinstance(presets_cfg, Mapping) else {}
     preset_entry = presets_map.get(hw.recommended_preset, {}) if isinstance(presets_map, Mapping) else {}
@@ -1104,7 +1219,6 @@ def run_benchmark(
     )
 
     configured_datasets = _load_benchmark_datasets(cfg_dict)
-    task_datasets = configured_datasets["vision" if task_name == "image_cls" else "text"]
 
     if smoke_test:
         k_list = list(k_seeds_list) if k_seeds_list is not None else [2]
@@ -1134,12 +1248,12 @@ def run_benchmark(
         baseline_list = list(baselines or cfg_dict.get("baselines", list(SUPPORTED_BASELINES)))
         sample_count = int(num_samples) if num_samples is not None else None
         timing_cfg = cfg_dict.get("timing", {"warmup_steps": 5, "num_iters": 20})
-        if dataset is None:
-            target_datasets = [task_datasets[0]]
-        elif dataset.strip().lower() == "all":
-            target_datasets = list(task_datasets)
-        else:
-            target_datasets = [dataset]
+        target_datasets = _resolve_target_datasets(
+            task_name=task_name,
+            dataset=dataset,
+            dataset_subset=dataset_subset,
+            configured_datasets=configured_datasets,
+        )
 
     output_cfg = cfg_dict.get("output") if isinstance(cfg_dict.get("output"), Mapping) else {}
     out_dir = Path(output_dir if output_dir is not None else output_cfg.get("results_dir", "Docs/Results"))
@@ -1153,6 +1267,7 @@ def run_benchmark(
     used_backbones: list[str] = []
 
     for ds_item in target_datasets:
+        mode = _infer_dataset_label_mode(ds_item, label_mode=label_mode)
         is_synth_ds = smoke_test or ds_item.strip().lower() == "synthetic"
         resolved_backbone = backbone_name or _resolve_default_backbone(
             task_name,
@@ -1340,6 +1455,7 @@ def run_benchmark(
                     class_embeddings=zs_class_embs,
                     zero_shot_embeddings=zs_embeddings,
                     zero_shot_scores=zs_scores,
+                    zero_shot_classes=all_classes if zs_scores is not None else None,
                     ensemble_embeddings=ensemble_embs,
                     ensemble_backbone_names=resolved_ensemble_names,
                     seed=int(seed),
@@ -1408,6 +1524,7 @@ def run_benchmark(
                 ablation_grid=cfg_dict.get("ablation_grid"),
                 ensemble_embeddings=ensemble_embs,
                 zero_shot_scores=zs_scores,
+                zero_shot_classes=all_classes if zs_scores is not None else None,
                 seed=int(first_seed),
                 k_seeds=int(first_k),
                 smoke_test=smoke_test,
@@ -1506,9 +1623,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--label-mode",
         type=str,
-        default="single_label",
+        default=None,
         choices=["single_label", "multi_label"],
-        help="Classification label mode.",
+        help="Classification label mode (defaults to None: auto-inferred from dataset spec).",
     )
     parser.add_argument(
         "--dataset",
@@ -1516,7 +1633,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Dataset name from Configs/benchmark.yaml (e.g. cifar10, eurosat, dtd, "
-            "ag_news, sst2, banking77), 'all', local file/folder path, or 'synthetic'."
+            "ag_news, sst2, banking77, amazon_planet, go_emotions), 'all', 'multilabel', "
+            "local file/folder path, or 'synthetic'."
+        ),
+    )
+    parser.add_argument(
+        "--dataset-subset",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated dataset subset (e.g. 'cifar10,dtd' or 'amazon_planet') "
+            "or 'multilabel' to filter configured datasets."
         ),
     )
     parser.add_argument(
@@ -1575,6 +1702,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         task_name=args.task,
         label_mode=args.label_mode,
         dataset=args.dataset,
+        dataset_subset=args.dataset_subset,
         backbone_name=args.backbone,
         ensemble_backbones=_parse_csv_strs(args.ensemble_backbones),
         ensemble_mode=args.ensemble_mode,

@@ -229,6 +229,37 @@ class TestPrototypeBankAndClusterer(unittest.TestCase):
         assert ml_probs is not None
         self.assertEqual(ml_probs.shape, (3, 3))
 
+    def test_secondary_linear_probe_many_classes_low_spread_converges(self) -> None:
+        torch.manual_seed(77)
+        num_classes = 77
+        samples_per_class = 2
+        dim = 128
+        centers = torch.nn.functional.normalize(torch.randn(num_classes, dim), p=2, dim=-1)
+        emb_list: list[torch.Tensor] = []
+        labels: list[list[str]] = []
+        classes = [f"intent_{c}" for c in range(num_classes)]
+        for c in range(num_classes):
+            noise = torch.randn(samples_per_class, dim) * 0.02
+            pts = torch.nn.functional.normalize(centers[c].unsqueeze(0) + noise, p=2, dim=-1)
+            emb_list.append(pts)
+            labels.extend([[classes[c]]] * samples_per_class)
+        embs = torch.cat(emb_list, dim=0)
+
+        probe = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, seed=42)
+        self.assertAlmostEqual(probe.tol, 1e-4)
+        self.assertTrue(probe.fit(embs, labels, classes))
+        if probe._backend == "sklearn" and probe._sklearn_models is not None:
+            n_iter = getattr(probe._sklearn_models, "n_iter_", None)
+            if n_iter is not None:
+                self.assertGreater(int(max(n_iter)), 0)
+        probs = probe.predict_proba(embs)
+        self.assertIsNotNone(probs)
+        assert probs is not None
+        preds = probs.argmax(dim=-1)
+        targets = torch.tensor([c for c in range(num_classes) for _ in range(samples_per_class)])
+        acc = float((preds == targets).float().mean().item())
+        self.assertGreaterEqual(acc, 0.90)
+
     def test_bloom_clusterer_purity_and_small_n_cand(self) -> None:
         clusterer = BloomClusterer(min_cluster_size=5, rho=0.8, seed=42)
 
@@ -1846,6 +1877,73 @@ class TestBloomEngine(unittest.TestCase):
         }
         no_boost = engine_zs._apply_zero_shot_prior(base_scores, zs_four, [0, 1, 2, 3], assigns_k5, classes)
         self.assertTrue(torch.allclose(no_boost, base_scores))
+
+    def test_apply_zero_shot_prior_fp32_alignment_single_and_multilabel(self) -> None:
+        cfg = BloomConfig(tau_sim=0.75, tau_min=0.55, max_rounds=2, min_cluster_size=2, zero_shot_prior_weight=0.35)
+        classes = ["a", "b", "c"]
+        assigns_k1 = {
+            "s0": LabelAssignment("s0", ["a"], "seed", 0, 1.0, "seed"),
+            "s1": LabelAssignment("s1", ["b"], "seed", 0, 1.0, "seed"),
+            "s2": LabelAssignment("s2", ["c"], "seed", 0, 1.0, "seed"),
+        }
+
+        # Single-label with reordered subset zero_shot_classes (missing "b") and fp16 scores.
+        engine_sl = BloomEngine(cfg, label_mode=LabelMode.SINGLE_LABEL)
+        scores_fp16 = torch.full((2, 3), 0.4, dtype=torch.float16)
+        zs_logits_sub = torch.tensor([[3.0, -1.0], [-1.0, 3.0]], dtype=torch.float32)
+        out_sl = engine_sl._apply_zero_shot_prior(
+            scores_fp16,
+            zs_logits_sub,
+            [0, 1],
+            assigns_k1,
+            classes,
+            zero_shot_classes=["c", "a"],
+        )
+        self.assertEqual(out_sl.dtype, torch.float32)
+        # "b" (col 1) is absent from zero_shot_classes -> neutral fallback keeps ~0.4.
+        self.assertAlmostEqual(float(out_sl[0, 1].item()), 0.4, places=3)
+        self.assertAlmostEqual(float(out_sl[1, 1].item()), 0.4, places=3)
+        # Row 0 favors "c" (col 2); row 1 favors "a" (col 0).
+        self.assertGreater(float(out_sl[0, 2].item()), float(out_sl[0, 0].item()))
+        self.assertGreater(float(out_sl[1, 0].item()), float(out_sl[1, 2].item()))
+
+        # Multi-label with permuted zero_shot_classes uses FP32 sigmoid(logits / 0.10).
+        engine_ml = BloomEngine(cfg, label_mode=LabelMode.MULTI_LABEL)
+        scores_ml = torch.full((1, 3), 0.5, dtype=torch.float32)
+        zs_logits_ml = torch.tensor([[2.0, -2.0, 0.0]], dtype=torch.float32)
+        out_ml = engine_ml._apply_zero_shot_prior(
+            scores_ml,
+            zs_logits_ml,
+            [0],
+            assigns_k1,
+            classes,
+            zero_shot_classes=["b", "c", "a"],
+        )
+        self.assertEqual(out_ml.dtype, torch.float32)
+        expected_b = 0.65 * 0.5 + 0.35 * float(torch.sigmoid(torch.tensor(2.0 / 0.10)).item())
+        expected_c = 0.65 * 0.5 + 0.35 * float(torch.sigmoid(torch.tensor(-2.0 / 0.10)).item())
+        expected_a = 0.65 * 0.5 + 0.35 * float(torch.sigmoid(torch.tensor(0.0 / 0.10)).item())
+        self.assertAlmostEqual(float(out_ml[0, 1].item()), expected_b, places=5)
+        self.assertAlmostEqual(float(out_ml[0, 2].item()), expected_c, places=5)
+        self.assertAlmostEqual(float(out_ml[0, 0].item()), expected_a, places=5)
+
+        # End-to-end BloomEngine.run accepts zero_shot_classes whose length differs from classes.
+        embs, sids, gt, seeds = _make_clustered_embeddings(num_classes=3, samples_per_class=6, dim=12)
+        zs_all = torch.zeros((len(sids), 2), dtype=torch.float32)
+        for i, sid in enumerate(sids):
+            if gt[sid][0] == "class_0":
+                zs_all[i, 1] = 2.0
+            elif gt[sid][0] == "class_2":
+                zs_all[i, 0] = 2.0
+        res = BloomEngine(cfg, label_mode=LabelMode.SINGLE_LABEL).run(
+            embs,
+            sids,
+            seeds,
+            auditor=OracleAuditor(gt, sample_size=2, seed=11),
+            zero_shot_scores=zs_all,
+            zero_shot_classes=["class_2", "class_0"],
+        )
+        self.assertIn("assignments", res)
 
 
 if __name__ == "__main__":
