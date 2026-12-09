@@ -32,6 +32,7 @@ from Benchmark.run_benchmark import (
     _load_benchmark_dataset,
     _load_benchmark_datasets,
     _load_optional_yaml,
+    _measure_probe_train_step,
     _resolve_target_datasets,
     build_parser,
     main as benchmark_main,
@@ -1853,6 +1854,137 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 seed=42,
             )
             self.assertEqual(len(out), 2)
+
+    def test_amazon_planet_data_files_and_fallback(self) -> None:
+        self.assertEqual(
+            REAL_DATASET_SPECS["amazon_planet"].get("data_files"),
+            {"validation": "data/validation-*.parquet"},
+        )
+        samples = [
+            SampleRecord(id="img_0", uri_or_text="img_0.png", modality="image"),
+            SampleRecord(id="img_1", uri_or_text="img_1.png", modality="image"),
+        ]
+        gt = {"img_0": ["primary", "clear"], "img_1": ["agriculture"]}
+
+        with patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)) as mock_hf:
+            loaded_samples, loaded_gt, _, _ = _load_benchmark_dataset(
+                "amazon_planet",
+                task_name="image_cls",
+                label_mode=LabelMode.MULTI_LABEL,
+                max_samples=2,
+                seed=42,
+            )
+        self.assertEqual(len(loaded_samples), 2)
+        self.assertEqual(loaded_gt, gt)
+        mock_hf.assert_called_once()
+        self.assertIsNone(mock_hf.call_args.kwargs["subset"])
+        self.assertEqual(
+            mock_hf.call_args.kwargs["data_files"],
+            {"validation": "data/validation-*.parquet"},
+        )
+
+        # Fallback to subset="default" when data_files loading fails.
+        with patch(
+            "Benchmark.run_benchmark.import_hf_dataset",
+            side_effect=[RuntimeError("parquet glob unavailable"), (samples, gt)],
+        ) as mock_hf_fallback:
+            loaded_samples_fb, loaded_gt_fb, _, _ = _load_benchmark_dataset(
+                "amazon_planet",
+                task_name="image_cls",
+                label_mode=LabelMode.MULTI_LABEL,
+                max_samples=2,
+                seed=42,
+            )
+        self.assertEqual(len(loaded_samples_fb), 2)
+        self.assertEqual(loaded_gt_fb, gt)
+        self.assertEqual(mock_hf_fallback.call_count, 2)
+        self.assertEqual(mock_hf_fallback.call_args_list[0].kwargs["subset"], None)
+        self.assertEqual(mock_hf_fallback.call_args_list[1].kwargs["subset"], "default")
+        self.assertNotIn("data_files", mock_hf_fallback.call_args_list[1].kwargs)
+
+    def test_num_workers_cli_override_and_probe_max_iter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            fake_hw = HardwareProfile(
+                device="cpu",
+                gpu_name=None,
+                vram_gb=0.0,
+                ram_gb=8.0,
+                cpu_count=4,
+                recommended_preset="cpu_only",
+                batch_size=8,
+                num_workers=4,
+                amp_dtype="fp32",
+            )
+            captured_hw: list[HardwareProfile] = []
+            samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+                task_name="image_cls",
+                label_mode=LabelMode.SINGLE_LABEL,
+                num_samples=12,
+                seed=42,
+            )
+
+            class _FakeVisionTask:
+                def featurize(self, items: list[SampleRecord], synthetic_images: Any = None) -> tuple[torch.Tensor, list[str]]:
+                    return torch.randn(len(items), 16), [s.id for s in items]
+
+            def _fake_builder(**kwargs: Any) -> tuple[Any, Any, Any]:
+                captured_hw.append(kwargs["hardware"])
+                return _FakeVisionTask(), torch.nn.Linear(4, 4), torch.randn(2, 4)
+
+            with (
+                patch("Benchmark.run_benchmark.detect_hardware", return_value=fake_hw),
+                patch("Benchmark.run_benchmark.import_hf_dataset", return_value=(samples, gt)),
+                patch("Benchmark.run_benchmark._build_task_and_timing_inputs", side_effect=_fake_builder),
+                patch(
+                    "Benchmark.run_benchmark.measure_step_latency_and_vram",
+                    return_value={
+                        "train_latency_ms": 1.0,
+                        "infer_latency_ms": 1.0,
+                        "train_peak_vram_mb": 0.0,
+                        "infer_peak_vram_mb": 0.0,
+                        "peak_vram_mb": 0.0,
+                    },
+                ),
+            ):
+                benchmark_main(
+                    [
+                        "--task",
+                        "image_cls",
+                        "--dataset-subset",
+                        "cifar10",
+                        "--baselines",
+                        "B0",
+                        "--k-seeds",
+                        "1",
+                        "--random-seeds",
+                        "42",
+                        "--num-workers",
+                        "0",
+                        "--no-ablation",
+                        "--output-dir",
+                        str(tmp_path / "out"),
+                        "--assets-dir",
+                        str(tmp_path / "assets"),
+                    ]
+                )
+
+            self.assertEqual(len(captured_hw), 1)
+            self.assertEqual(captured_hw[0].num_workers, 0)
+
+        # Verify _measure_probe_train_step constructs SecondaryLinearProbe with max_iter=100.
+        embs = torch.randn(8, 12)
+        sids = [f"s{i}" for i in range(8)]
+        probe_gt = {sid: ["c0" if i % 2 == 0 else "c1"] for i, sid in enumerate(sids)}
+        with patch("Benchmark.run_benchmark.SecondaryLinearProbe") as mock_probe_cls:
+            mock_probe_cls.return_value.fit.return_value = None
+            latency = _measure_probe_train_step(embs, probe_gt, sids, LabelMode.SINGLE_LABEL)
+        self.assertGreaterEqual(latency, 0.0)
+        mock_probe_cls.assert_called_once_with(
+            label_mode=LabelMode.SINGLE_LABEL,
+            seed=42,
+            max_iter=100,
+        )
 
 
 if __name__ == "__main__":

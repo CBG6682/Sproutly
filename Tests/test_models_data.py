@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import pickle
 import sys
 import tempfile
@@ -411,6 +412,29 @@ class TestModelsAndBackbones(unittest.TestCase):
             lazy_bb = HFClipVisionBackbone("openai/clip-vit-base-patch16", pretrained=True)
             self.assertEqual(lazy_bb.embed_dim, 16)
             self.assertEqual(lazy_bb.encode_class_prompts(["cat", "dog"]).shape, (2, 16))
+
+        # Verify TOKENIZERS_PARALLELISM=false is set before AutoTokenizer.from_pretrained
+        seen_env_values: list[str | None] = []
+
+        def fake_from_pretrained(*args, **kwargs):
+            seen_env_values.append(os.environ.get("TOKENIZERS_PARALLELISM"))
+            return dummy_tokenizer
+
+        fake_transformers_env = types.SimpleNamespace(
+            CLIPConfig=lambda: types.SimpleNamespace(),
+            CLIPModel=types.SimpleNamespace(
+                from_pretrained=lambda *args, **kwargs: DummyClipModel(),
+            ),
+            AutoTokenizer=types.SimpleNamespace(
+                from_pretrained=fake_from_pretrained,
+            ),
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
+            with patch.dict(sys.modules, {"transformers": fake_transformers_env}):
+                HFClipVisionBackbone("openai/clip-vit-base-patch16", pretrained=True)
+            self.assertEqual(seen_env_values, ["false"])
+            self.assertEqual(os.environ.get("TOKENIZERS_PARALLELISM"), "false")
 
 
 class TestDataImportersDatasetsCollatorsExporters(unittest.TestCase):

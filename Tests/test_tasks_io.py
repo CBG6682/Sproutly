@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import types
@@ -682,6 +683,90 @@ class TestTaskPlugins(unittest.TestCase):
 
         passed_zs = mock_engine_cls.return_value.run.call_args.kwargs["zero_shot_scores"]
         self.assertIs(passed_zs, zs_scores)
+
+    def test_image_featurize_forces_zero_workers_for_fast_tokenizer_or_clip(self) -> None:
+        samples, images, _ = _make_synthetic_image_samples(n_per_class=2)
+        hw = HardwareProfile(
+            device="cuda:0",
+            gpu_name="MockGPU",
+            vram_gb=8.0,
+            ram_gb=16.0,
+            cpu_count=8,
+            recommended_preset="small",
+            batch_size=4,
+            num_workers=2,
+            amp_dtype="fp16",
+        )
+
+        class FastTokBackbone(TinySyntheticViT):
+            def __init__(self) -> None:
+                super().__init__(image_size=32, embed_dim=16)
+                self.tokenizer = type("FastTok", (), {"is_fast": True})()
+
+        class ClipLikeBackbone(TinySyntheticViT):
+            def __init__(self) -> None:
+                super().__init__(image_size=32, embed_dim=16)
+
+            def encode_text(self, texts: Sequence[str], device: str | None = None) -> torch.Tensor:
+                return torch.zeros((len(texts), self.embed_dim), dtype=torch.float32)
+
+        orig_dl = torch.utils.data.DataLoader
+        orig_module_to = torch.nn.Module.to
+        orig_tensor_to = torch.Tensor.to
+
+        def _is_cuda_arg(arg: object) -> bool:
+            return (isinstance(arg, str) and arg.startswith("cuda")) or (
+                isinstance(arg, torch.device) and arg.type == "cuda"
+            )
+
+        def _cpu_safe(
+            args: tuple[object, ...], kwargs: dict[str, object]
+        ) -> tuple[tuple[object, ...], dict[str, object]]:
+            return (
+                tuple("cpu" if _is_cuda_arg(a) else a for a in args),
+                {k: ("cpu" if k == "device" and _is_cuda_arg(v) else v) for k, v in kwargs.items()},
+            )
+
+        for bb, expect_tok_env in ((FastTokBackbone(), True), (ClipLikeBackbone(), False)):
+            captured: list[dict[str, object]] = []
+
+            def _dl_spy(*args: object, _cap: list[dict[str, object]] = captured, **kwargs: object) -> object:
+                _cap.append({"num_workers": kwargs.get("num_workers"), "pin_memory": kwargs.get("pin_memory")})
+                kwargs["num_workers"] = 0
+                kwargs["pin_memory"] = False
+                return orig_dl(*args, **kwargs)
+
+            task = ImageClassificationTask(
+                backbone=bb,
+                image_size=(32, 32),
+                synthetic_images=images,
+                hardware=hw,
+            )
+            env_patch = {k: v for k, v in os.environ.items() if k != "TOKENIZERS_PARALLELISM"}
+            with ExitStack() as stack:
+                stack.enter_context(patch.dict(os.environ, env_patch, clear=True))
+                if not torch.cuda.is_available():
+                    stack.enter_context(
+                        patch.object(
+                            torch.nn.Module,
+                            "to",
+                            new=lambda mod, *a, **kw: orig_module_to(mod, *_cpu_safe(a, kw)[0], **_cpu_safe(a, kw)[1]),
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            torch.Tensor,
+                            "to",
+                            new=lambda t, *a, **kw: orig_tensor_to(t, *_cpu_safe(a, kw)[0], **_cpu_safe(a, kw)[1]),
+                        )
+                    )
+                    stack.enter_context(patch("torch.amp.autocast", side_effect=lambda *a, **kw: nullcontext()))
+                stack.enter_context(patch("Sproutly.Tasks.image_cls.DataLoader", side_effect=_dl_spy))
+                task.featurize(samples, use_cache=False)
+                if expect_tok_env:
+                    self.assertEqual(os.environ.get("TOKENIZERS_PARALLELISM"), "false")
+
+            self.assertEqual(captured[0], {"num_workers": 0, "pin_memory": True})
 
 
 class TestHFHubManager(unittest.TestCase):

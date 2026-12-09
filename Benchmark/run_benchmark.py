@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
 import argparse
 import contextlib
 import copy
@@ -132,6 +136,7 @@ REAL_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "hf_name": "timm/amazon-from-space",
         "fallback_hf_names": [],
         "subset": "default",
+        "data_files": {"validation": "data/validation-*.parquet"},
         "modality": "image",
         "task_name": "image_cls",
         "label_mode": "multi_label",
@@ -784,7 +789,32 @@ def _load_benchmark_dataset(
                     )
                 else:
                     hf_cache_dir = None
+                spec_data_files = spec.get("data_files")
                 try:
+                    if spec_data_files:
+                        try:
+                            samples, ground_truth = import_hf_dataset(
+                                hf_id,
+                                split=resolved_split,
+                                subset=None,
+                                data_files=spec_data_files,
+                                modality=modality,
+                                image_col=image_col,
+                                text_col=spec_text_col,
+                                label_col=hf_label_col,
+                                label_mode=label_mode,
+                                max_samples=max_samples,
+                                sample_fraction=sample_fraction,
+                                cache_dir=hf_cache_dir,
+                                seed=seed,
+                                stratified=True,
+                            )
+                            last_exc = None
+                            break
+                        except ImportError:
+                            raise
+                        except Exception:
+                            pass
                     samples, ground_truth = import_hf_dataset(
                         hf_id,
                         split=resolved_split,
@@ -973,7 +1003,7 @@ def _measure_probe_train_step(
     probe = SecondaryLinearProbe(
         label_mode=label_mode,
         seed=42,
-        max_iter=15,
+        max_iter=100,
     )
     classes = sorted({str(lbl) for lbls in ground_truth.values() for lbl in lbls if str(lbl)})
     if len(classes) < 2:
@@ -1171,6 +1201,7 @@ def run_benchmark(
     num_samples: int | None = None,
     sample_fraction: float | None = None,
     batch_size: int | None = None,
+    num_workers: int | None = None,
     image_size: int | None = None,
     max_length: int | None = None,
     text_col: str | None = None,
@@ -1185,6 +1216,8 @@ def run_benchmark(
     """Execute full B0-B8 benchmark, timing/VRAM measurement, ablation, and plotting."""
     hw = detect_hardware()
     hw_for_run = replace(hw, batch_size=int(batch_size)) if batch_size is not None else hw
+    if num_workers is not None:
+        hw_for_run = replace(hw_for_run, num_workers=max(0, int(num_workers)))
     cfg_dict = _load_optional_yaml(
         config_path if config_path is not None else (_PROJECT_ROOT / "Configs" / "benchmark.yaml"),
         required=config_path is not None,
@@ -1278,6 +1311,12 @@ def run_benchmark(
         model_spec = _lookup_model_spec(models_cfg, task_name, resolved_backbone)
 
         safe_ds_item = re.sub(r"[^A-Za-z0-9_.-]+", "_", ds_item)
+        t_stage = time.perf_counter()
+        print(
+            f"[benchmark] [{ds_item}] load_dataset: starting (task={task_name}, mode={mode.value})...",
+            file=sys.stderr,
+            flush=True,
+        )
         samples, ground_truth, synthetic_images, ds_label = _load_benchmark_dataset(
             "synthetic" if is_synth_ds else ds_item,
             task_name=task_name,
@@ -1294,6 +1333,11 @@ def run_benchmark(
             hf_dataset_split=hf_dataset_split,
             hf_secret_name=hf_secret_name,
             use_filtered_dataset=bool(use_filtered_dataset) and not is_synth_ds,
+        )
+        print(
+            f"[benchmark] [{ds_item}] load_dataset: done ({len(samples)} samples, {time.perf_counter() - t_stage:.1f}s)",
+            file=sys.stderr,
+            flush=True,
         )
 
         task, active_backbone, timing_inputs = _build_task_and_timing_inputs(
@@ -1312,10 +1356,21 @@ def run_benchmark(
             preferred_max_length=preferred_max_length,
         )
 
+        t_stage = time.perf_counter()
+        print(
+            f"[benchmark] [{ds_item}] featurize ({resolved_backbone}): starting...",
+            file=sys.stderr,
+            flush=True,
+        )
         if task_name == "image_cls" and synthetic_images is not None:
             embeddings, sample_ids = task.featurize(samples, synthetic_images=synthetic_images)
         else:
             embeddings, sample_ids = task.featurize(samples)
+        print(
+            f"[benchmark] [{ds_item}] featurize: done (shape={tuple(embeddings.shape)}, {time.perf_counter() - t_stage:.1f}s)",
+            file=sys.stderr,
+            flush=True,
+        )
 
         resolved_ensemble_names = _resolve_ensemble_backbones(
             task_name,
@@ -1327,6 +1382,12 @@ def run_benchmark(
         need_ensemble = ("B8" in [b.strip().upper() for b in baseline_list]) or run_ablation_study
         ensemble_embs: list[torch.Tensor] | None = None
         if need_ensemble and len(resolved_ensemble_names) >= 2:
+            t_stage = time.perf_counter()
+            print(
+                f"[benchmark] [{ds_item}] featurize_ensemble ({resolved_ensemble_names}): starting...",
+                file=sys.stderr,
+                flush=True,
+            )
             ensemble_embs = _featurize_ensemble_for_benchmark(
                 task=task,
                 task_name=task_name,
@@ -1337,6 +1398,11 @@ def run_benchmark(
                 ensemble_names=resolved_ensemble_names,
                 is_synthetic=is_synth_ds,
             )
+            print(
+                f"[benchmark] [{ds_item}] featurize_ensemble: done ({len(ensemble_embs)} backbones, {time.perf_counter() - t_stage:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
 
         all_classes = sorted(
             {str(lbl) for lbls in ground_truth.values() for lbl in lbls if str(lbl)}
@@ -1345,6 +1411,12 @@ def run_benchmark(
         zs_class_embs: torch.Tensor | None = None
         zs_embeddings: torch.Tensor | None = None
         if hasattr(task, "compute_zero_shot_scores") and all_classes:
+            t_stage = time.perf_counter()
+            print(
+                f"[benchmark] [{ds_item}] zero_shot ({len(all_classes)} classes): starting...",
+                file=sys.stderr,
+                flush=True,
+            )
             if task_name == "image_cls" and ensemble_embs is not None and len(ensemble_embs) >= 2:
                 zs_scores, zs_class_embs = task.compute_zero_shot_scores(
                     ensemble_embs,
@@ -1364,8 +1436,19 @@ def run_benchmark(
                     all_classes,
                     backbone_names=[resolved_backbone],
                 )
+            print(
+                f"[benchmark] [{ds_item}] zero_shot: done ({time.perf_counter() - t_stage:.1f}s)",
+                file=sys.stderr,
+                flush=True,
+            )
 
         # Measure step latency & peak VRAM on an isolated backbone copy; snapshot/restore if un-cloneable.
+        t_stage = time.perf_counter()
+        print(
+            f"[benchmark] [{ds_item}] timing_vram: starting...",
+            file=sys.stderr,
+            flush=True,
+        )
         timing_backbone = _clone_backbone_for_timing(active_backbone)
         if timing_backbone is not None:
             try:
@@ -1434,11 +1517,17 @@ def run_benchmark(
         timing_metrics["ensemble_infer_peak_vram_mb"] = float(max_ensemble_infer_vram)
         timing_metrics["clip_infer_peak_vram_mb"] = float(clip_infer_vram)
         timing_by_dataset[ds_label] = timing_metrics
+        print(
+            f"[benchmark] [{ds_item}] timing_vram: done ({time.perf_counter() - t_stage:.1f}s)",
+            file=sys.stderr,
+            flush=True,
+        )
 
         # Run baselines B0-B8 across k_seeds and random_seeds with incremental CSV persistence.
         runner = BaselineRunner(label_mode=mode, bloom_cfg=bloom_cfg)
         for k in k_list:
             for seed in seed_list:
+                t_ks = time.perf_counter()
                 seed_everything(int(seed))
                 k_seeds_map = sample_k_seeds(
                     sample_ids, ground_truth, k=int(k), seed=int(seed), label_mode=mode
@@ -1506,6 +1595,11 @@ def run_benchmark(
                         }
                     )
                 _flush_benchmark_outputs(raw_rows=raw_rows, out_dir=out_dir)
+                print(
+                    f"[benchmark] [{ds_item}] (k={k}, seed={seed}): done ({time.perf_counter() - t_ks:.1f}s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         if run_ablation_study:
             first_k = k_list[0]
@@ -1680,6 +1774,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--k-seeds", type=str, default=None, help="Comma-separated k-seed values (e.g. '1,3,5,10').")
     parser.add_argument("--baselines", type=str, default=None, help="Comma-separated baseline IDs (e.g. 'B0,B1,B7,B8').")
     parser.add_argument("--batch-size", type=int, default=None, help="Override inference batch size.")
+    parser.add_argument("--num-workers", type=int, default=None, help="Override DataLoader num_workers (e.g. 0 to avoid fork deadlocks).")
     parser.add_argument("--image-size", type=int, default=None, help="Override vision input image size.")
     parser.add_argument("--max-length", type=int, default=None, help="Override text sequence max length.")
     parser.add_argument("--amp-dtype", type=str, default=None, help="Optional AMP dtype override (e.g. auto, fp32, fp16, bf16).")
@@ -1719,6 +1814,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         num_samples=args.max_samples,
         sample_fraction=args.sample_fraction,
         batch_size=args.batch_size,
+        num_workers=args.num_workers,
         image_size=args.image_size,
         max_length=args.max_length,
         text_col=args.text_col,

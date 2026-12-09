@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
@@ -207,6 +208,12 @@ class ImageClassificationTask(TaskPlugin):
         )
         collator = VisionCollator(image_size=self.image_size)
         dl_kwargs = self._resolve_dataloader_kwargs(hardware, device=target_device)
+        # Avoid DataLoader fork deadlocks after CUDA/pyarrow when a fast tokenizer or CLIP text encoder is present.
+        tok = getattr(model, "tokenizer", None)
+        if tok is not None:
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        if getattr(tok, "is_fast", False) or callable(getattr(model, "encode_text", None)):
+            dl_kwargs["num_workers"] = 0
         loader = DataLoader(
             dataset,
             batch_size=batch_size or self.batch_size,

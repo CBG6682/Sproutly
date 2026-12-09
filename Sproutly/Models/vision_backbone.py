@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import math
+import os
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -364,6 +365,7 @@ class HFClipVisionBackbone(BaseVisionBackbone):
                 self.clip_model = CLIPModel.from_pretrained(model_name)
             else:
                 self.clip_model = CLIPModel(CLIPConfig())
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
             self.tokenizer = (
                 tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_name)
             )
