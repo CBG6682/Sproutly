@@ -14,7 +14,6 @@ from PIL import Image
 
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware
 from Sproutly.Core.schemas import (
-    AdaptConfig,
     BloomConfig,
     LabelAssignment,
     LabelMode,
@@ -26,10 +25,10 @@ from Sproutly.Core.session import SessionStore
 from Sproutly.Data import import_image_folder, import_tabular
 from Sproutly.Engine import (
     BloomEngine,
-    GuardMetrics,
     InteractiveCallbackAuditor,
     PrototypeBank,
 )
+from Sproutly.Modules.bloom_ops import concat_ensemble_embeddings
 from Sproutly.Tasks import ImageClassificationTask, TaskPlugin, TextClassificationTask
 from Sproutly.Utils.repro import load_yaml_config
 from Sproutly.Utils.visualize import plot_embedding_projection
@@ -117,9 +116,16 @@ def _load_default_bloom_config() -> BloomConfig:
     return BloomConfig.from_dict(raw) if raw else BloomConfig()
 
 
-def _load_default_adapt_config() -> AdaptConfig:
-    raw = _load_optional_yaml("adapt.yaml")
-    return AdaptConfig.from_dict(raw) if raw else AdaptConfig()
+def _parse_backbone_list(primary: str, extra: str | Sequence[str] | None = None) -> list[str]:
+    """Merge primary backbone with comma-separated or sequence extra backbones."""
+    items: list[str] = []
+    if primary.strip():
+        items.append(primary.strip())
+    if isinstance(extra, str):
+        items.extend(part.strip() for part in extra.split(",") if part.strip())
+    elif extra is not None:
+        items.extend(str(part).strip() for part in extra if str(part).strip())
+    return list(dict.fromkeys(items))
 
 
 def _parse_label_mode(value: LabelMode | str) -> LabelMode:
@@ -186,7 +192,7 @@ class _RoundSnapshot:
     round_idx: int
     tau_sim: float
     consecutive_rollbacks: int
-    proto_snapshot: dict[str, torch.Tensor] | None
+    proto_snapshots: list[dict[str, torch.Tensor]] = field(default_factory=list)
 
 
 @dataclass
@@ -200,13 +206,17 @@ class UIAppState:
     task_name: Literal["image_cls", "text_cls"] = "image_cls"
     label_mode: LabelMode = LabelMode.SINGLE_LABEL
     backbone_name: str = "TinySyntheticViT"
+    backbone_names: list[str] = field(default_factory=lambda: ["TinySyntheticViT"])
+    extra_backbones: list[str] = field(default_factory=list)
+    ensemble_mode: str = field(default_factory=lambda: _load_default_bloom_config().ensemble_mode)
+    ensemble_temperature: float = field(default_factory=lambda: _load_default_bloom_config().ensemble_temperature)
     task: TaskPlugin | None = None
     samples: list[SampleRecord] = field(default_factory=list)
     synthetic_images: dict[str, torch.Tensor] | None = None
     seed_labels: dict[str, list[str]] = field(default_factory=dict)
     embeddings: torch.Tensor | None = None
+    per_backbone_embeddings: list[torch.Tensor] | None = None
     sample_ids: list[str] = field(default_factory=list)
-    guard_metrics: GuardMetrics | None = None
     assignments: dict[str, LabelAssignment] = field(default_factory=dict)
     round_summaries: list[RoundSummary] = field(default_factory=list)
     current_round: int = 0
@@ -214,6 +224,7 @@ class UIAppState:
     last_input_tau_sim: float | None = None
     consecutive_rollbacks: int = 0
     prototype_bank: PrototypeBank | None = None
+    per_backbone_banks: list[PrototypeBank] = field(default_factory=list)
     undo_stack: list[_RoundSnapshot] = field(default_factory=list)
     last_projection_path: Path | None = None
 
@@ -256,16 +267,22 @@ class SproutlyUIController:
         label_mode: LabelMode,
         backbone_name: str | None,
         synthetic_images: dict[str, torch.Tensor] | None,
+        backbone_names: Sequence[str] | None = None,
     ) -> TaskPlugin:
         device = self.state.hardware.device
         amp_dtype = self.state.hardware.amp_dtype
         batch_size = max(1, min(self.state.hardware.batch_size, 32))
         if task_name == "image_cls":
             chosen = backbone_name.strip() if backbone_name and backbone_name.strip() else "TinySyntheticViT"
+            resolved_names = _parse_backbone_list(chosen, backbone_names[1:] if backbone_names else None)
+            if backbone_names:
+                resolved_names = _parse_backbone_list(backbone_names[0], backbone_names[1:]) or [chosen]
+                chosen = resolved_names[0]
             image_size = _infer_ui_image_size(chosen)
             return ImageClassificationTask(
                 label_mode=label_mode,
                 backbone_name=chosen,
+                backbone_names=resolved_names,
                 image_size=image_size,
                 batch_size=batch_size,
                 device=device,
@@ -276,10 +293,15 @@ class SproutlyUIController:
                 hardware=self.state.hardware,
             )
         chosen = backbone_name.strip() if backbone_name and backbone_name.strip() else "TinySyntheticTextEncoder"
+        resolved_names = [chosen]
+        if backbone_names:
+            resolved_names = _parse_backbone_list(backbone_names[0], backbone_names[1:]) or [chosen]
+            chosen = resolved_names[0]
         max_length = _infer_ui_max_length(chosen)
         return TextClassificationTask(
             label_mode=label_mode,
             backbone_name=chosen,
+            backbone_names=resolved_names,
             max_length=max_length,
             batch_size=batch_size,
             device=device,
@@ -299,6 +321,9 @@ class SproutlyUIController:
         id_col: str = "",
         delimiter: str = ";",
         synthetic_count: int = 12,
+        extra_backbones: str | Sequence[str] | None = None,
+        ensemble_mode: str | None = None,
+        ensemble_temperature: float | None = None,
     ) -> dict[str, Any]:
         """Load dataset, create SQLite session, and initialize round-0 seed assignments."""
         mode = _parse_label_mode(label_mode)
@@ -342,17 +367,33 @@ class SproutlyUIController:
 
         default_backbone = "TinySyntheticViT" if task_name == "image_cls" else "TinySyntheticTextEncoder"
         chosen_backbone = backbone_name.strip() or default_backbone
-        task = self._build_task(task_name, mode, chosen_backbone, synthetic_images)
+        backbone_list = _parse_backbone_list(chosen_backbone, extra_backbones)
+        task = self._build_task(
+            task_name,
+            mode,
+            chosen_backbone,
+            synthetic_images,
+            backbone_names=backbone_list,
+        )
 
         # Close previous SQLite connection before opening a new dataset session.
         self.close()
         db_path = self.state.session_dir / "session.db"
         store = SessionStore(db_path)
         task_type = TaskType.IMAGE_CLS if task_name == "image_cls" else TaskType.TEXT_CLS
+        default_bloom = _load_default_bloom_config()
+        resolved_mode = str(ensemble_mode).strip() if ensemble_mode and str(ensemble_mode).strip() else default_bloom.ensemble_mode
+        resolved_temp = float(ensemble_temperature) if ensemble_temperature is not None else default_bloom.ensemble_temperature
         session_id = store.create_session(
             task_type=task_type,
             label_mode=mode,
-            config={"backbone": chosen_backbone, "data_source": data_source},
+            config={
+                "backbone": chosen_backbone,
+                "backbone_names": backbone_list,
+                "ensemble_mode": resolved_mode,
+                "ensemble_temperature": resolved_temp,
+                "data_source": data_source,
+            },
         )
 
         # Save initial seed assignments at round 0.
@@ -378,19 +419,22 @@ class SproutlyUIController:
         if seed_assignments:
             store.save_assignments(0, seed_assignments, session_id=session_id)
 
-        default_bloom = _load_default_bloom_config()
         self.state.session_store = store
         self.state.session_id = session_id
         self.state.task_name = task_name
         self.state.label_mode = mode
         self.state.backbone_name = chosen_backbone
+        self.state.backbone_names = backbone_list
+        self.state.extra_backbones = backbone_list[1:]
+        self.state.ensemble_mode = resolved_mode
+        self.state.ensemble_temperature = resolved_temp
         self.state.task = task
         self.state.samples = samples
         self.state.synthetic_images = synthetic_images
         self.state.seed_labels = seed_labels
         self.state.embeddings = None
+        self.state.per_backbone_embeddings = None
         self.state.sample_ids = [s.id for s in samples]
-        self.state.guard_metrics = None
         self.state.assignments = assignments
         self.state.round_summaries = []
         self.state.current_round = 0
@@ -398,6 +442,7 @@ class SproutlyUIController:
         self.state.last_input_tau_sim = None
         self.state.consecutive_rollbacks = 0
         self.state.prototype_bank = None
+        self.state.per_backbone_banks = []
         self.state.undo_stack = []
         self.state.last_projection_path = None
 
@@ -416,8 +461,12 @@ class SproutlyUIController:
         }
 
     # ------------------------------------------------------------------
-    # Tab 2: Seed Editing, Featurize & LoRA Adapt Guard
+    # Tab 2: Seed Editing & Multi-Backbone Ensemble Configuration
     # ------------------------------------------------------------------
+
+    def _invalidate_banks(self) -> None:
+        self.state.prototype_bank = None
+        self.state.per_backbone_banks = []
 
     def _require_session(self) -> str | None:
         if self.state.session_id is None or self.state.session_store is None or not self.state.samples:
@@ -449,7 +498,7 @@ class SproutlyUIController:
             status="seed",
         )
         self.state.assignments[sid] = asn
-        self.state.prototype_bank = None
+        self._invalidate_banks()
         assert self.state.session_store is not None
         self.state.session_store.save_assignments(
             self.state.current_round,
@@ -522,7 +571,7 @@ class SproutlyUIController:
             self.state.assignments[sid] = asn
             to_save.append(asn)
 
-        self.state.prototype_bank = None
+        self._invalidate_banks()
         assert self.state.session_store is not None
         self.state.session_store.save_assignments(
             self.state.current_round,
@@ -537,92 +586,81 @@ class SproutlyUIController:
             "assignments_rows": self.get_assignments_rows(),
         }
 
-    def extract_features(self) -> dict[str, Any]:
-        """Extract FP32 L2-normalized embeddings for all loaded samples."""
+    def extract_features(
+        self,
+        extra_backbones: str | Sequence[str] | None = None,
+        ensemble_mode: str | None = None,
+        ensemble_temperature: float | None = None,
+    ) -> dict[str, Any]:
+        """Extract FP32 L2-normalized embeddings for single or multi-backbone ensemble."""
         err = self._require_session()
         if err:
             return self._error_payload(err)
 
+        if ensemble_mode is not None and str(ensemble_mode).strip():
+            self.state.ensemble_mode = str(ensemble_mode).strip()
+        if ensemble_temperature is not None:
+            self.state.ensemble_temperature = float(ensemble_temperature)
+
+        if extra_backbones is not None:
+            new_backbones = _parse_backbone_list(self.state.backbone_name, extra_backbones)
+            if new_backbones != self.state.backbone_names:
+                self.state.backbone_names = new_backbones
+                self.state.extra_backbones = new_backbones[1:]
+                self.state.task = self._build_task(
+                    self.state.task_name,
+                    self.state.label_mode,
+                    self.state.backbone_name,
+                    self.state.synthetic_images,
+                    backbone_names=new_backbones,
+                )
+
         assert self.state.task is not None
         try:
-            embeddings, sample_ids = self.state.task.featurize(self.state.samples, use_cache=False)
+            if len(self.state.backbone_names) > 1 and hasattr(self.state.task, "featurize_ensemble"):
+                emb_list, sample_ids = self.state.task.featurize_ensemble(  # type: ignore[attr-defined]
+                    self.state.samples,
+                    backbone_names=self.state.backbone_names,
+                    use_cache=False,
+                )
+                per_backbone = list(emb_list)
+                fused_emb = concat_ensemble_embeddings(per_backbone)
+            else:
+                embeddings, sample_ids = self.state.task.featurize(self.state.samples, use_cache=False)
+                per_backbone = [embeddings]
+                fused_emb = embeddings
         except Exception as exc:
             return self._error_payload(f"Feature extraction failed: {exc}")
 
-        self.state.embeddings = embeddings
+        self.state.per_backbone_embeddings = per_backbone
+        self.state.embeddings = fused_emb
         self.state.sample_ids = list(sample_ids)
-        self.state.prototype_bank = None
-        return {
-            "ok": True,
-            "message": f"Extracted embeddings: shape={tuple(embeddings.shape)}, dtype={embeddings.dtype}.",
-            "embedding_shape": list(embeddings.shape),
-        }
-
-    def run_adapt(
-        self,
-        use_lora: bool = True,
-        objective: str = "auto",
-        epochs: int = 1,
-        lora_rank: int = 8,
-        lr: float = 1e-4,
-        smoke_test: bool = True,
-    ) -> dict[str, Any]:
-        """Run domain adaptation + AdaptGuard validation and refresh embeddings."""
-        err = self._require_session()
-        if err:
-            return self._error_payload(err)
-
-        assert self.state.task is not None
-        cfg = _load_default_adapt_config()
-        cfg.lora.rank = max(1, int(lora_rank))
-        cfg.training.epochs = max(1, int(epochs))
-        cfg.training.lr = float(lr)
-        if objective != "auto":
-            if self.state.task_name == "image_cls" and objective in {"simmim", "mae"}:
-                cfg.vision.objective = objective  # type: ignore[assignment]
-            elif self.state.task_name == "text_cls" and objective in {"mlm", "simcse", "tsdae"}:
-                cfg.nlp.objective = objective  # type: ignore[assignment]
-
-        id_to_idx = {s.id: i for i, s in enumerate(self.state.samples)}
-        seed_indices: list[int] = []
-        seed_lbls: list[str] = []
-        for sid, lbls in self.state.seed_labels.items():
-            if sid in id_to_idx and lbls:
-                seed_indices.append(id_to_idx[sid])
-                seed_lbls.append(lbls[0])
-
-        try:
-            res = self.state.task.adapt(
-                self.state.samples,
-                cfg,
-                seed_indices=seed_indices if len(seed_indices) >= 2 else None,
-                seed_labels=seed_lbls if len(seed_lbls) >= 2 else None,
-                use_lora=use_lora,
-                smoke_test=smoke_test,
-            )
-        except Exception as exc:
-            return self._error_payload(f"Domain adaptation failed: {exc}")
-
-        guard: GuardMetrics | None = res.get("guard")
-        self.state.guard_metrics = guard
-        after_emb = res.get("after_embeddings")
-        if isinstance(after_emb, torch.Tensor):
-            self.state.embeddings = after_emb
-        if res.get("sample_ids"):
-            self.state.sample_ids = list(res["sample_ids"])
-        # Invalidate prototype bank and undo snapshots after embedding space adaptation.
-        self.state.prototype_bank = None
+        self._invalidate_banks()
         self.state.undo_stack = []
-
-        guard_summary = self._format_guard_metrics(guard)
-        status = "Adapted" if res.get("adapted") else "Rolled back by AdaptGuard"
+        shapes = [list(e.shape) for e in per_backbone]
         return {
             "ok": True,
-            "message": f"{status}: {res.get('reason', 'completed')}",
-            "adapted": bool(res.get("adapted")),
-            "rolled_back": bool(res.get("rolled_back")),
-            "guard_summary": guard_summary,
+            "message": (
+                f"Extracted {len(per_backbone)} backbone(s): shapes={shapes}, "
+                f"mode={self.state.ensemble_mode}, temp={self.state.ensemble_temperature:.3f}."
+            ),
+            "embedding_shape": list(fused_emb.shape),
+            "per_backbone_shapes": shapes,
+            "n_backbones": len(per_backbone),
         }
+
+    def re_featurize_ensemble(
+        self,
+        extra_backbones: str | Sequence[str] | None = None,
+        ensemble_mode: str | None = None,
+        ensemble_temperature: float | None = None,
+    ) -> dict[str, Any]:
+        """Re-extract embeddings after updating ensemble backbones or fusion settings."""
+        return self.extract_features(
+            extra_backbones=extra_backbones,
+            ensemble_mode=ensemble_mode,
+            ensemble_temperature=ensemble_temperature,
+        )
 
     # ------------------------------------------------------------------
     # Tab 3: Step-by-Step Bloom, Auto Bloom, Audit/Rollback & Review Queue
@@ -639,6 +677,8 @@ class SproutlyUIController:
         audit_sample_size: int | None = None,
         max_rounds: int | None = None,
         auto_calibrate_tau: bool | None = None,
+        ensemble_mode: str | None = None,
+        ensemble_temperature: float | None = None,
     ) -> BloomConfig:
         cfg = _load_default_bloom_config()
         if auto_calibrate_tau is not None:
@@ -664,6 +704,13 @@ class SproutlyUIController:
             cfg.audit_sample_size = max(1, int(audit_sample_size))
         if max_rounds is not None:
             cfg.max_rounds = max(1, int(max_rounds))
+        resolved_mode = ensemble_mode if ensemble_mode is not None else self.state.ensemble_mode
+        if resolved_mode:
+            cfg.ensemble_mode = str(resolved_mode).strip()  # type: ignore[assignment]
+        resolved_temp = ensemble_temperature if ensemble_temperature is not None else self.state.ensemble_temperature
+        if resolved_temp is not None:
+            cfg.ensemble_temperature = float(resolved_temp)
+        cfg.__post_init__()
         return cfg
 
     def _build_auditor(
@@ -719,48 +766,64 @@ class SproutlyUIController:
             return err
         if not self.state.seed_labels:
             return "No seed labels available. Add at least one seed label in Tab 2."
-        if self.state.embeddings is None:
+        if self.state.embeddings is None and self.state.per_backbone_embeddings is None:
             feat_res = self.extract_features()
             if not feat_res["ok"]:
                 return str(feat_res["message"])
         return None
 
-    def _ensure_prototype_bank(self, cfg: BloomConfig) -> PrototypeBank:
-        assert self.state.embeddings is not None
-        if self.state.prototype_bank is None:
-            bank = PrototypeBank(
-                max_prototypes_per_class=cfg.max_prototypes_per_class,
-                update_mode=cfg.prototype_update_mode,
-                ema_momentum=cfg.ema_momentum,
-                anchor_seeds=cfg.anchor_seeds,
-                scoring_mode=cfg.scoring_mode,
-                centroid_weight=cfg.centroid_weight,
-            )
-            anchor_labels: dict[str, list[str]] = {
-                sid: list(lbls) for sid, lbls in self.state.seed_labels.items() if lbls
-            }
-            for sid, asn in self.state.assignments.items():
-                if asn.status == "reviewed" and asn.labels:
-                    anchor_labels[sid] = list(asn.labels)
-            bank.init_anchors(self.state.embeddings, self.state.sample_ids, anchor_labels)
+    def _get_model_embeddings(self, cfg: BloomConfig) -> list[torch.Tensor]:
+        raw_list = self.state.per_backbone_embeddings
+        if raw_list is None:
+            assert self.state.embeddings is not None
+            raw_list = [self.state.embeddings]
+        if len(raw_list) >= 2 and cfg.ensemble_mode == "concat":
+            return [concat_ensemble_embeddings(raw_list, weights=cfg.ensemble_weights)]
+        return list(raw_list)
 
-            # Re-populate dynamic prototypes from committed auto assignments if mid-session.
-            sid_to_idx = {sid: idx for idx, sid in enumerate(self.state.sample_ids)}
-            auto_by_class: dict[str, list[int]] = {}
-            for sid, asn in self.state.assignments.items():
-                if asn.status == "auto" and asn.labels and sid in sid_to_idx:
-                    for lbl in asn.labels:
-                        if lbl in bank.classes:
-                            auto_by_class.setdefault(lbl, []).append(sid_to_idx[sid])
-            for cls_name, idx_list in auto_by_class.items():
-                if idx_list:
-                    bank.update_dynamic(cls_name, self.state.embeddings[idx_list])
+    def _build_single_bank(self, emb: torch.Tensor, cfg: BloomConfig) -> PrototypeBank:
+        bank = PrototypeBank(
+            max_prototypes_per_class=cfg.max_prototypes_per_class,
+            update_mode=cfg.prototype_update_mode,
+            ema_momentum=cfg.ema_momentum,
+            anchor_seeds=cfg.anchor_seeds,
+            scoring_mode=cfg.scoring_mode,
+            centroid_weight=cfg.centroid_weight,
+        )
+        anchor_labels: dict[str, list[str]] = {
+            sid: list(lbls) for sid, lbls in self.state.seed_labels.items() if lbls
+        }
+        for sid, asn in self.state.assignments.items():
+            if asn.status == "reviewed" and asn.labels:
+                anchor_labels[sid] = list(asn.labels)
+        bank.init_anchors(emb, self.state.sample_ids, anchor_labels)
 
-            self.state.prototype_bank = bank
+        # Re-populate dynamic prototypes from committed auto assignments if mid-session.
+        sid_to_idx = {sid: idx for idx, sid in enumerate(self.state.sample_ids)}
+        auto_by_class: dict[str, list[int]] = {}
+        for sid, asn in self.state.assignments.items():
+            if asn.status == "auto" and asn.labels and sid in sid_to_idx:
+                for lbl in asn.labels:
+                    if lbl in bank.classes:
+                        auto_by_class.setdefault(lbl, []).append(sid_to_idx[sid])
+        for cls_name, idx_list in auto_by_class.items():
+            if idx_list:
+                bank.update_dynamic(cls_name, emb[idx_list])
+        return bank
+
+    def _ensure_prototype_banks(self, cfg: BloomConfig) -> list[PrototypeBank]:
+        model_embs = self._get_model_embeddings(cfg)
+        if not self.state.per_backbone_banks or len(self.state.per_backbone_banks) != len(model_embs):
+            banks = [self._build_single_bank(emb, cfg) for emb in model_embs]
+            self.state.per_backbone_banks = banks
+            self.state.prototype_bank = banks[0]
             if self.state.current_round == 0 and self.state.last_input_tau_sim is None:
                 self.state.tau_sim_current = cfg.tau_sim
                 self.state.consecutive_rollbacks = 0
-        return self.state.prototype_bank
+        return self.state.per_backbone_banks
+
+    def _ensure_prototype_bank(self, cfg: BloomConfig) -> PrototypeBank:
+        return self._ensure_prototype_banks(cfg)[0]
 
     def step_bloom_round(
         self,
@@ -773,22 +836,34 @@ class SproutlyUIController:
         audit_sample_size: int | None = None,
         audit_mode: Literal["auto_approve", "queue_for_review"] = "auto_approve",
         audit_callback: Callable[[list[LabelAssignment], int], tuple[list[LabelAssignment], float] | list[LabelAssignment]] | None = None,
+        ensemble_mode: str | None = None,
+        ensemble_temperature: float | None = None,
     ) -> dict[str, Any]:
         """Execute one incremental Bloom round via BloomEngine.step_round()."""
         err = self._ensure_ready_for_bloom()
         if err:
             return self._error_payload(err)
 
-        cfg = self._build_bloom_config(
-            tau_sim=tau_sim,
-            tau_margin=tau_margin,
-            rho=rho,
-            eps=eps,
-            max_prototypes_per_class=max_prototypes_per_class,
-            min_cluster_size=min_cluster_size,
-            audit_sample_size=audit_sample_size,
-        )
-        assert self.state.embeddings is not None
+        prev_mode = self.state.ensemble_mode
+        try:
+            cfg = self._build_bloom_config(
+                tau_sim=tau_sim,
+                tau_margin=tau_margin,
+                rho=rho,
+                eps=eps,
+                max_prototypes_per_class=max_prototypes_per_class,
+                min_cluster_size=min_cluster_size,
+                audit_sample_size=audit_sample_size,
+                ensemble_mode=ensemble_mode,
+                ensemble_temperature=ensemble_temperature,
+            )
+        except Exception as exc:
+            return self._error_payload(f"Invalid Bloom configuration: {exc}")
+        self.state.ensemble_mode = cfg.ensemble_mode
+        self.state.ensemble_temperature = cfg.ensemble_temperature
+        if prev_mode != cfg.ensemble_mode and ("concat" in (prev_mode, cfg.ensemble_mode)):
+            self._invalidate_banks()
+
         assert self.state.session_store is not None
 
         # Ensure every sample_id has a valid initial assignment entry before step_round().
@@ -823,7 +898,8 @@ class SproutlyUIController:
                 self.state.tau_sim_current = req_tau
             self.state.last_input_tau_sim = req_tau
 
-        bank = self._ensure_prototype_bank(cfg)
+        model_embs = self._get_model_embeddings(cfg)
+        banks = self._ensure_prototype_banks(cfg)
         tau_used = float(self.state.tau_sim_current)
         next_round = self.state.current_round + 1
         total_n = len(self.state.sample_ids)
@@ -832,7 +908,7 @@ class SproutlyUIController:
             round_idx=self.state.current_round,
             tau_sim=tau_used,
             consecutive_rollbacks=self.state.consecutive_rollbacks,
-            proto_snapshot=bank.snapshot(),
+            proto_snapshots=[b.snapshot() for b in banks],
         )
 
         auditor = self._build_auditor(
@@ -845,11 +921,17 @@ class SproutlyUIController:
         )
         engine = BloomEngine(cfg, label_mode=self.state.label_mode)
         prev_log_count = len(self.state.session_store.get_round_summaries(self.state.session_id))
+        step_embs: torch.Tensor | Sequence[torch.Tensor] = (
+            model_embs[0] if len(model_embs) == 1 else model_embs
+        )
+        step_banks: PrototypeBank | Sequence[PrototypeBank] = (
+            banks[0] if len(banks) == 1 else banks
+        )
         step_res = engine.step_round(
             round_idx=next_round,
-            embeddings=self.state.embeddings,
+            embeddings=step_embs,
             sample_ids=self.state.sample_ids,
-            bank=bank,
+            bank=step_banks,
             assignments=self.state.assignments,
             current_tau_sim=tau_used,
             auditor=auditor,
@@ -917,23 +999,31 @@ class SproutlyUIController:
         audit_sample_size: int | None = None,
         max_rounds: int = 4,
         audit_mode: Literal["auto_approve", "queue_for_review"] = "auto_approve",
+        ensemble_mode: str | None = None,
+        ensemble_temperature: float | None = None,
     ) -> dict[str, Any]:
         """Run full BloomEngine loop from current seeds and sync SessionStore."""
         err = self._ensure_ready_for_bloom()
         if err:
             return self._error_payload(err)
 
-        cfg = self._build_bloom_config(
-            tau_sim=tau_sim,
-            tau_margin=tau_margin,
-            rho=rho,
-            eps=eps,
-            max_prototypes_per_class=max_prototypes_per_class,
-            min_cluster_size=min_cluster_size,
-            audit_sample_size=audit_sample_size,
-            max_rounds=max_rounds,
-        )
-        assert self.state.embeddings is not None
+        try:
+            cfg = self._build_bloom_config(
+                tau_sim=tau_sim,
+                tau_margin=tau_margin,
+                rho=rho,
+                eps=eps,
+                max_prototypes_per_class=max_prototypes_per_class,
+                min_cluster_size=min_cluster_size,
+                audit_sample_size=audit_sample_size,
+                max_rounds=max_rounds,
+                ensemble_mode=ensemble_mode,
+                ensemble_temperature=ensemble_temperature,
+            )
+        except Exception as exc:
+            return self._error_payload(f"Invalid Bloom configuration: {exc}")
+        self.state.ensemble_mode = cfg.ensemble_mode
+        self.state.ensemble_temperature = cfg.ensemble_temperature
         assert self.state.session_store is not None
 
         # Combine initial seeds and human-reviewed labels as trusted anchors before resetting SQLite rounds.
@@ -953,8 +1043,15 @@ class SproutlyUIController:
             rollback_error_mode=cfg.audit_error_mode,
         )
         engine = BloomEngine(cfg, label_mode=self.state.label_mode)
+        run_embs: torch.Tensor | Sequence[torch.Tensor]
+        if self.state.per_backbone_embeddings and len(self.state.per_backbone_embeddings) > 1:
+            run_embs = self.state.per_backbone_embeddings
+        else:
+            assert self.state.embeddings is not None
+            run_embs = self.state.embeddings
+
         result = engine.run(
-            embeddings=self.state.embeddings,
+            embeddings=run_embs,
             sample_ids=self.state.sample_ids,
             seed_labels=effective_seeds,
             auditor=auditor,
@@ -971,17 +1068,22 @@ class SproutlyUIController:
             else cfg.tau_sim
         )
         self.state.last_input_tau_sim = None
-        self.state.prototype_bank = None
+        result_banks = list(result.get("per_backbone_banks") or [])
+        self.state.per_backbone_banks = result_banks
+        self.state.prototype_bank = result_banks[0] if result_banks else None
         self.state.undo_stack = []
 
         return {
             "ok": True,
             "message": (
                 f"Auto Bloom finished in {len(self.state.round_summaries)} round(s); "
-                f"coverage={float(result['coverage']):.2%}, human_cost={result['human_cost']}."
+                f"coverage={float(result['coverage']):.2%}, human_cost={result['human_cost']}, "
+                f"n_backbones={result.get('n_backbones', 1)} ({result.get('ensemble_mode', cfg.ensemble_mode)})."
             ),
             "coverage": float(result["coverage"]),
             "human_cost": int(result["human_cost"]),
+            "n_backbones": int(result.get("n_backbones", 1)),
+            "ensemble_mode": str(result.get("ensemble_mode", cfg.ensemble_mode)),
             "tau_sim": self.state.tau_sim_current,
             "assignments_rows": self.get_assignments_rows(),
             "review_rows": self.get_review_queue_rows(),
@@ -1039,11 +1141,18 @@ class SproutlyUIController:
             snap = self.state.undo_stack.pop()
             self.state.tau_sim_current = snap.tau_sim
             self.state.consecutive_rollbacks = snap.consecutive_rollbacks
-            if self.state.prototype_bank is not None and snap.proto_snapshot is not None:
-                self.state.prototype_bank.restore(snap.proto_snapshot)
+            if (
+                self.state.per_backbone_banks
+                and len(self.state.per_backbone_banks) == len(snap.proto_snapshots)
+            ):
+                for bank, proto_snap in zip(self.state.per_backbone_banks, snap.proto_snapshots):
+                    bank.restore(proto_snap)
+                self.state.prototype_bank = self.state.per_backbone_banks[0]
+            else:
+                self._invalidate_banks()
         else:
             # Re-align prototype bank if rounds were executed via Auto Bloom.
-            self.state.prototype_bank = None
+            self._invalidate_banks()
         self.state.last_input_tau_sim = None
 
         return {
@@ -1112,7 +1221,7 @@ class SproutlyUIController:
             return self._error_payload(f"Unsupported review action: {action}")
 
         self.state.assignments[sid] = updated
-        self.state.prototype_bank = None
+        self._invalidate_banks()
         assert self.state.session_store is not None
         self.state.session_store.save_assignments(
             self.state.current_round,
@@ -1253,18 +1362,6 @@ class SproutlyUIController:
                 items.append((str(img_path), caption))
         return items
 
-    @staticmethod
-    def _format_guard_metrics(guard: GuardMetrics | None) -> str:
-        if guard is None:
-            return "AdaptGuard did not run (insufficient samples or skipped)."
-        loso = f"{guard.loso_accuracy:.4f}" if guard.loso_accuracy is not None else "N/A"
-        reasons = "; ".join(guard.reasons) if guard.reasons else "All checks passed"
-        return (
-            f"Passed: {guard.passed} | kNN Stability: {guard.knn_stability:.4f} | "
-            f"Silhouette: {guard.silhouette_score:.4f} | Effective Rank: {guard.effective_rank:.2f} | "
-            f"LOSO Acc: {loso} | Reasons: {reasons}"
-        )
-
     def get_sample_preview_rows(self, limit: int = 50) -> list[list[Any]]:
         rows: list[list[Any]] = []
         for s in self.state.samples[:limit]:
@@ -1335,7 +1432,6 @@ def build_gradio_app(
     resolved_session_dir.mkdir(parents=True, exist_ok=True)
     probe_ctrl = controller or SproutlyUIController(session_dir=resolved_session_dir)
     default_bloom = _load_default_bloom_config()
-    default_adapt = _load_default_adapt_config()
 
     def _resolve_ctrl(state_ctrl: SproutlyUIController | None) -> SproutlyUIController:
         if isinstance(state_ctrl, SproutlyUIController):
@@ -1383,7 +1479,7 @@ def build_gradio_app(
                 interactive=False,
             )
 
-        with gr.Tab("2. Seeds & LoRA Adapt Guard"):
+        with gr.Tab("2. Seeds & Ensemble Config"):
             with gr.Row():
                 seed_id_tb = gr.Textbox(label="Sample ID", placeholder="syn_004")
                 seed_lbl_tb = gr.Textbox(label="Label(s) (use ';' for multi-label)", placeholder="alpha")
@@ -1398,19 +1494,24 @@ def build_gradio_app(
                 extract_btn = gr.Button("Extract Embeddings", variant="secondary")
             seed_status = gr.Textbox(label="Seed / Feature Status", interactive=False)
 
-            gr.Markdown("### Unsupervised Domain Adaptation + AdaptGuard")
+            gr.Markdown("### Multi-Backbone Ensemble Configuration")
             with gr.Row():
-                use_lora_cb = gr.Checkbox(label="Enable LoRA (requires peft)", value=False)
-                obj_dd = gr.Dropdown(
-                    choices=["auto", "simmim", "mae", "mlm", "simcse", "tsdae"], value="auto", label="Objective"
+                extra_backbones_tb = gr.Textbox(
+                    label="Extra Backbones (comma-separated)",
+                    placeholder="vit_base_patch16_clip_224.openai",
+                    value="",
                 )
-                epochs_num = gr.Number(label="Epochs", value=default_adapt.training.epochs, precision=0)
-                rank_num = gr.Number(label="LoRA Rank", value=default_adapt.lora.rank, precision=0)
-                lr_num = gr.Number(label="Learning Rate", value=default_adapt.training.lr)
-                smoke_cb = gr.Checkbox(label="Smoke Test (1-2 batches)", value=True)
-            adapt_btn = gr.Button("Run LoRA Adapt + Guard", variant="primary")
-            adapt_status = gr.Textbox(label="Adaptation Status", interactive=False)
-            guard_box = gr.Textbox(label="AdaptGuard Metrics", interactive=False)
+                ensemble_mode_dd = gr.Dropdown(
+                    choices=["softmax", "vote", "concat"],
+                    value=default_bloom.ensemble_mode,
+                    label="Ensemble Mode",
+                )
+                ensemble_temp_num = gr.Number(
+                    label="Ensemble Temperature",
+                    value=default_bloom.ensemble_temperature,
+                )
+            refeaturize_btn = gr.Button("Re-featurize Ensemble", variant="primary")
+            ensemble_status = gr.Textbox(label="Ensemble / Feature Status", interactive=False)
 
         with gr.Tab("3. Bloom Loop, Audit & Review Queue"):
             with gr.Row():
@@ -1537,25 +1638,19 @@ def build_gradio_app(
             ctrl = _resolve_ctrl(state_ctrl)
             return ctrl, str(ctrl.extract_features()["message"])
 
-        def _on_adapt(
+        def _on_refeaturize(
             state_ctrl: SproutlyUIController | None,
-            use_lora: bool,
-            objective: str,
-            epochs: float,
-            rank: float,
-            lr: float,
-            smoke: bool,
-        ) -> tuple[SproutlyUIController, str, str]:
+            extra_backbones: str,
+            ensemble_mode: str,
+            ensemble_temp: float,
+        ) -> tuple[SproutlyUIController, str]:
             ctrl = _resolve_ctrl(state_ctrl)
-            res = ctrl.run_adapt(
-                use_lora=bool(use_lora),
-                objective=str(objective),
-                epochs=int(epochs),
-                lora_rank=int(rank),
-                lr=float(lr),
-                smoke_test=bool(smoke),
+            res = ctrl.re_featurize_ensemble(
+                extra_backbones=extra_backbones,
+                ensemble_mode=ensemble_mode,
+                ensemble_temperature=float(ensemble_temp),
             )
-            return ctrl, str(res["message"]), str(res.get("guard_summary", ""))
+            return ctrl, str(res["message"])
 
         def _on_step_bloom(
             state_ctrl: SproutlyUIController | None,
@@ -1666,10 +1761,10 @@ def build_gradio_app(
             outputs=[ctrl_state, seed_status, preview_df, assignments_df],
         )
         extract_btn.click(fn=_on_extract, inputs=[ctrl_state], outputs=[ctrl_state, seed_status])
-        adapt_btn.click(
-            fn=_on_adapt,
-            inputs=[ctrl_state, use_lora_cb, obj_dd, epochs_num, rank_num, lr_num, smoke_cb],
-            outputs=[ctrl_state, adapt_status, guard_box],
+        refeaturize_btn.click(
+            fn=_on_refeaturize,
+            inputs=[ctrl_state, extra_backbones_tb, ensemble_mode_dd, ensemble_temp_num],
+            outputs=[ctrl_state, ensemble_status],
         )
         step_bloom_btn.click(
             fn=_on_step_bloom,
@@ -1683,6 +1778,9 @@ def build_gradio_app(
                 min_cluster_num,
                 audit_size_num,
                 audit_mode_dd,
+                gr.State(None),
+                ensemble_mode_dd,
+                ensemble_temp_num,
             ],
             outputs=[ctrl_state, bloom_status, rounds_df, review_df, assignments_df, tau_sim_num],
         )
@@ -1699,6 +1797,8 @@ def build_gradio_app(
                 audit_size_num,
                 gr.State(default_bloom.max_rounds),
                 audit_mode_dd,
+                ensemble_mode_dd,
+                ensemble_temp_num,
             ],
             outputs=[ctrl_state, bloom_status, rounds_df, review_df, assignments_df, tau_sim_num],
         )

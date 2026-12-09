@@ -17,12 +17,27 @@ from Sproutly.Modules.bloom_ops import (
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
     compute_medoid,
+    concat_ensemble_embeddings,
     cosine_prototype_scores,
     ema_update_prototype,
+    fuse_ensemble_scores,
     l2_normalize_fp32,
     select_candidates_multi_label,
     select_candidates_single_label,
 )
+
+
+def _wilson_lower_bound(errors: int, total: int, z: float = 1.0) -> float:
+    """Compute Wilson score lower bound for audit error rate on small samples."""
+    if total <= 0:
+        return 0.0
+    p = max(0.0, min(1.0, float(errors) / float(total)))
+    z_sq = float(z) * float(z)
+    n_f = float(total)
+    denom = 1.0 + z_sq / n_f
+    center = p + z_sq / (2.0 * n_f)
+    margin = float(z) * math.sqrt((p * (1.0 - p) + z_sq / (4.0 * n_f)) / n_f)
+    return max(0.0, float((center - margin) / denom))
 
 
 def _has_sklearn() -> bool:
@@ -524,13 +539,20 @@ class BloomClusterer:
         self.hdbscan_max_dim = int(hdbscan_max_dim)
         self.hdbscan_max_samples = int(hdbscan_max_samples)
 
-    def _cluster_embeddings(self, embeddings: torch.Tensor, num_classes: int) -> torch.Tensor:
+    def _cluster_embeddings(
+        self,
+        embeddings: torch.Tensor,
+        num_classes: int,
+        eff_min_size: int | None = None,
+        adaptive_cluster_size: bool = True,
+    ) -> torch.Tensor:
         """Cluster candidate embeddings [N_cand, D] into cluster IDs [N_cand] (torch.int64)."""
         n_cand = embeddings.shape[0]
         if n_cand == 0:
             return torch.empty(0, dtype=torch.int64, device=embeddings.device)
         dim = embeddings.shape[1]
         norm_emb = l2_normalize_fp32(embeddings)
+        min_size = self.min_cluster_size if eff_min_size is None else max(2, int(eff_min_size))
 
         use_hdbscan = _has_hdbscan() and (
             self.backend == "hdbscan"
@@ -543,20 +565,21 @@ class BloomClusterer:
         if use_hdbscan:
             import hdbscan
 
-            clusterer = hdbscan.HDBSCAN(min_cluster_size=self.min_cluster_size, metric="euclidean")
+            clusterer = hdbscan.HDBSCAN(min_cluster_size=min_size, metric="euclidean")
             # Cython HDBSCAN expects float64 input buffers on several Colab/platform builds.
             emb_f64 = norm_emb.detach().cpu().numpy().astype(np.float64, copy=False)
             raw_ids = clusterer.fit_predict(emb_f64)
             noise_ratio = float(np.mean(raw_ids < 0))
             n_found_clusters = len({int(c) for c in raw_ids if c >= 0})
-            min_expected = 2 if (num_classes >= 2 and n_cand >= 2 * self.min_cluster_size) else 1
+            min_expected = 2 if (num_classes >= 2 and n_cand >= 2 * min_size) else 1
             if np.any(raw_ids >= 0) and noise_ratio <= 0.50 and n_found_clusters >= min_expected:
                 return torch.tensor(raw_ids, dtype=torch.int64, device=embeddings.device)
 
         min_k = 2 if (num_classes >= 2 and n_cand >= 2) else 1
+        max_k = max(2, num_classes * 2) if adaptive_cluster_size else max(2, num_classes * 2)
         n_clusters = min(
             n_cand,
-            max(min_k, min(n_cand // self.min_cluster_size, max(2, num_classes * 2))),
+            max(min_k, min(n_cand // min_size, max_k)),
         )
         if _has_sklearn():
             emb_np = norm_emb.detach().cpu().numpy()
@@ -586,6 +609,13 @@ class BloomClusterer:
         num_classes: int,
         high_conf_threshold: float,
         label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+        candidate_margins: torch.Tensor | None = None,
+        candidate_agreements: torch.Tensor | None = None,
+        bypass_conf_threshold: float | None = None,
+        bypass_margin_threshold: float | None = None,
+        agreement_threshold: float = 0.75,
+        adaptive_cluster_size: bool = True,
+        high_conf_bypass: bool = True,
     ) -> ClusterFilterResult:
         """Group candidates into clusters and accept pure clusters (>= rho) or route mixed ones to review."""
         n_cand = candidate_embeddings.shape[0]
@@ -600,9 +630,26 @@ class BloomClusterer:
                 cluster_purities={},
             )
 
+        bypass_mask = torch.zeros(n_cand, dtype=torch.bool, device=device)
+        if high_conf_bypass:
+            eff_bypass_conf = (
+                float(bypass_conf_threshold)
+                if bypass_conf_threshold is not None
+                else min(1.0, float(high_conf_threshold) + 0.05)
+            )
+            bypass_mask = candidate_confidences.float().to(device) >= eff_bypass_conf
+            if candidate_margins is not None and bypass_margin_threshold is not None:
+                bypass_mask = bypass_mask & (
+                    candidate_margins.float().to(device) >= float(bypass_margin_threshold)
+                )
+            if candidate_agreements is not None:
+                bypass_mask = bypass_mask & (
+                    candidate_agreements.float().to(device) >= float(agreement_threshold)
+                )
+
         # Bypass clustering when too few candidates exist; keep only high-confidence samples.
         if n_cand < self.min_cluster_size:
-            accepted = candidate_confidences.float() >= float(high_conf_threshold)
+            accepted = (candidate_confidences.float().to(device) >= float(high_conf_threshold)) | bypass_mask
             review = ~accepted
             return ClusterFilterResult(
                 accepted_mask=accepted,
@@ -611,7 +658,20 @@ class BloomClusterer:
                 cluster_purities={},
             )
 
-        cluster_ids = self._cluster_embeddings(candidate_embeddings, num_classes=num_classes)
+        if adaptive_cluster_size and num_classes > 0:
+            eff_min_size = max(
+                2,
+                min(self.min_cluster_size, max(2, n_cand // max(1, num_classes * 2))),
+            )
+        else:
+            eff_min_size = self.min_cluster_size
+
+        cluster_ids = self._cluster_embeddings(
+            candidate_embeddings,
+            num_classes=num_classes,
+            eff_min_size=eff_min_size,
+            adaptive_cluster_size=adaptive_cluster_size,
+        )
         accepted = torch.zeros(n_cand, dtype=torch.bool, device=device)
         review = torch.zeros(n_cand, dtype=torch.bool, device=device)
         purities: dict[int, float] = {}
@@ -621,7 +681,7 @@ class BloomClusterer:
             in_cluster = cluster_ids == cid
             if cid < 0:
                 # HDBSCAN noise points: accept only if above high threshold, else review queue.
-                high_noise = in_cluster & (candidate_confidences.float() >= float(high_conf_threshold))
+                high_noise = in_cluster & (candidate_confidences.float().to(device) >= float(high_conf_threshold))
                 accepted |= high_noise
                 review |= in_cluster & (~high_noise)
                 continue
@@ -665,6 +725,10 @@ class BloomClusterer:
                     review[local_indices[~agree_mask]] = True
                 else:
                     review |= in_cluster
+
+        if high_conf_bypass and bypass_mask.any():
+            accepted |= bypass_mask
+            review &= ~accepted
 
         return ClusterFilterResult(
             accepted_mask=accepted,
@@ -723,10 +787,10 @@ class BloomEngine:
         pool_emb = emb_norm[pool_indices]
         proto_scores = bank.compute_class_scores(pool_emb).clamp(0.0, 1.0)
 
-        weight = min(1.0, max(0.0, float(self.config.probe_weight)))
+        weight_min = min(1.0, max(0.0, float(self.config.probe_weight)))
         if (
             self.config.use_secondary_probe
-            and weight > 0.0
+            and weight_min > 0.0
             and len(labeled_indices) >= 2
             and len(bank.classes) >= 2
         ):
@@ -744,6 +808,17 @@ class BloomEngine:
 
             if sum(1 for cnt in cls_counts.values() if cnt >= min_samples) < 2:
                 return proto_scores
+
+            if getattr(self.config, "adaptive_probe_weight", True) and weight_min >= 0.05:
+                weight_max = min(
+                    1.0,
+                    max(weight_min, float(getattr(self.config, "probe_weight_max", 0.60))),
+                )
+                min_per_cls = min(cls_counts.values()) if cls_counts else 0
+                alpha = min(1.0, max(0.0, float(min_per_cls - 1) / 4.0))
+                weight = weight_min + alpha * (weight_max - weight_min)
+            else:
+                weight = weight_min
 
             probe = SecondaryLinearProbe(label_mode=self.label_mode, seed=self.config.seed)
             train_labels = [assignments[sample_ids[idx]].labels for idx in labeled_indices]
@@ -764,9 +839,11 @@ class BloomEngine:
                         num_classes = len(bank.classes)
                         if self.label_mode == LabelMode.SINGLE_LABEL and num_classes >= 2:
                             inv_c = 1.0 / float(num_classes)
-                            cal_p = torch.sqrt(
-                                ((probe_probs.float() - inv_c) / max(1.0 - inv_c, 1e-6)).clamp(0.0, 1.0)
-                            )
+                            excess = (
+                                (probe_probs.float() - inv_c) / max(1.0 - inv_c, 1e-6)
+                            ).clamp(0.0, 1.0)
+                            gamma = 1.0 / (1.0 + math.log2(float(num_classes)))
+                            cal_p = torch.pow(excess, gamma)
                         else:
                             cal_p = probe_probs.float().clamp(0.0, 1.0)
                         return (1.0 - weight) * proto_scores + weight * cal_p
@@ -823,12 +900,58 @@ class BloomEngine:
         )
         return cand_local.tolist(), cand_pos, cand_confs
 
+    def _score_ensemble_pool(
+        self,
+        banks: Sequence[PrototypeBank],
+        emb_norms: Sequence[torch.Tensor],
+        pool_indices: list[int],
+        labeled_indices: list[int],
+        sample_ids: Sequence[str],
+        assignments: Mapping[str, LabelAssignment],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Compute per-backbone pool scores and fuse them when M >= 2."""
+        per_backbone_scores = [
+            self._score_pool(
+                bank=b_m,
+                emb_norm=e_m,
+                pool_indices=pool_indices,
+                labeled_indices=labeled_indices,
+                sample_ids=sample_ids,
+                assignments=assignments,
+            )
+            for b_m, e_m in zip(banks, emb_norms)
+        ]
+        if len(per_backbone_scores) == 1:
+            return per_backbone_scores[0], None
+        fuse_mode: Literal["softmax", "vote"] = (
+            "vote" if self.config.ensemble_mode == "vote" else "softmax"
+        )
+        return fuse_ensemble_scores(
+            per_backbone_scores=per_backbone_scores,
+            mode=fuse_mode,
+            weights=self.config.ensemble_weights,
+            temperature=float(self.config.ensemble_temperature),
+            label_mode=self.label_mode.value,
+        )
+
+    def _update_banks_dynamic(
+        self,
+        banks: Sequence[PrototypeBank],
+        emb_norms: Sequence[torch.Tensor],
+        cluster_class_indices: Mapping[tuple[str, int], list[int]],
+    ) -> None:
+        """Update dynamic prototypes across all backbone banks."""
+        for b_m, e_m in zip(banks, emb_norms):
+            for (cls_name, _cid), idx_list in sorted(cluster_class_indices.items()):
+                if idx_list:
+                    b_m.update_dynamic(cls_name, e_m[idx_list])
+
     def step_round(
         self,
         round_idx: int,
-        embeddings: torch.Tensor,
+        embeddings: torch.Tensor | Sequence[torch.Tensor],
         sample_ids: Sequence[str],
-        bank: PrototypeBank,
+        bank: PrototypeBank | Sequence[PrototypeBank],
         assignments: dict[str, LabelAssignment],
         current_tau_sim: float,
         auditor: BaseAuditor,
@@ -839,14 +962,27 @@ class BloomEngine:
     ) -> dict[str, Any]:
         """Execute one Bloom round (score, cluster/filter, audit, rollback/commit, prototype update)."""
         n_total = len(sample_ids)
-        if embeddings.ndim != 2 or embeddings.shape[0] != n_total:
+        raw_emb_list = [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
+        bank_list = [bank] if isinstance(bank, PrototypeBank) else list(bank)
+        if not raw_emb_list or len(raw_emb_list) != len(bank_list):
             raise ValueError(
-                f"embeddings must have shape [{n_total}, D], got {tuple(embeddings.shape)}."
+                f"Expected matching non-empty embeddings ({len(raw_emb_list)}) and banks ({len(bank_list)})."
             )
+        emb_norms: list[torch.Tensor] = []
+        for idx, emb in enumerate(raw_emb_list):
+            if emb.ndim != 2 or emb.shape[0] != n_total:
+                raise ValueError(
+                    f"embeddings[{idx}] must have shape [{n_total}, D], got {tuple(emb.shape)}."
+                )
+            emb_norms.append(l2_normalize_fp32(emb))
 
-        emb_norm = l2_normalize_fp32(embeddings)
+        cluster_emb_all = (
+            emb_norms[0]
+            if len(emb_norms) == 1
+            else concat_ensemble_embeddings(emb_norms, weights=self.config.ensemble_weights)
+        )
         work_assignments = dict(assignments)
-        classes = bank.classes
+        classes = bank_list[0].classes
         tau_sim = float(current_tau_sim)
 
         pool_indices = [
@@ -884,7 +1020,7 @@ class BloomEngine:
             and len(work_assignments[sid].labels) > 0
         ]
 
-        bank_snapshot = bank.snapshot()
+        bank_snapshots = [b_m.snapshot() for b_m in bank_list]
         assignments_snapshot = {
             sid: LabelAssignment(
                 sample_id=item.sample_id,
@@ -897,9 +1033,9 @@ class BloomEngine:
             for sid, item in work_assignments.items()
         }
 
-        scores = self._score_pool(
-            bank=bank,
-            emb_norm=emb_norm,
+        scores, agreement = self._score_ensemble_pool(
+            banks=bank_list,
+            emb_norms=emb_norms,
             pool_indices=pool_indices,
             labeled_indices=labeled_indices,
             sample_ids=sample_ids,
@@ -907,7 +1043,7 @@ class BloomEngine:
         )
         cand_local, cand_preds, cand_confs = self._select_round_candidates(
             scores=scores,
-            pool_emb=emb_norm[pool_indices],
+            pool_emb=cluster_emb_all[pool_indices],
             tau_sim=tau_sim,
             classes=classes,
             tau_margin=effective_tau_margin,
@@ -944,6 +1080,12 @@ class BloomEngine:
             }
 
         cand_global_indices = [pool_indices[loc] for loc in cand_local]
+        cand_margins: torch.Tensor | None = None
+        if self.label_mode == LabelMode.SINGLE_LABEL and scores.shape[1] >= 2:
+            top2_vals = torch.topk(scores[cand_local], k=2, dim=-1).values
+            cand_margins = top2_vals[:, 0] - top2_vals[:, 1]
+        cand_agreements = agreement[cand_local] if agreement is not None else None
+
         clusterer = BloomClusterer(
             min_cluster_size=self.config.min_cluster_size,
             rho=self.config.rho,
@@ -953,13 +1095,21 @@ class BloomEngine:
             hdbscan_max_samples=self.config.hdbscan_max_samples,
         )
         high_conf_threshold = min(self.config.tau_max, tau_sim + 0.05)
+        eff_margin_val = float(self.config.tau_margin if effective_tau_margin is None else effective_tau_margin)
         filter_res = clusterer.filter_candidates(
-            candidate_embeddings=emb_norm[cand_global_indices],
+            candidate_embeddings=cluster_emb_all[cand_global_indices],
             candidate_preds=cand_preds,
             candidate_confidences=cand_confs,
             num_classes=len(classes),
             high_conf_threshold=high_conf_threshold,
             label_mode=self.label_mode,
+            candidate_margins=cand_margins,
+            candidate_agreements=cand_agreements,
+            bypass_conf_threshold=high_conf_threshold,
+            bypass_margin_threshold=eff_margin_val,
+            agreement_threshold=float(getattr(self.config, "ensemble_agreement_threshold", 0.75)),
+            adaptive_cluster_size=bool(getattr(self.config, "adaptive_cluster_size", True)),
+            high_conf_bypass=bool(getattr(self.config, "high_conf_bypass", True)),
         )
 
         proposed_assignments: list[LabelAssignment] = []
@@ -1000,23 +1150,157 @@ class BloomEngine:
         if session_store is not None:
             session_store.save_assignments(round_idx, round_updates, session_id=session_id)
 
+        audit_min = max(0, int(getattr(self.config, "audit_min_samples", 3)))
         audit_ratio = float(getattr(self.config, "audit_ratio", 1.0))
-        if proposed_assignments and 0.0 < audit_ratio < 1.0 and hasattr(auditor, "sample_size"):
+        if not proposed_assignments or (audit_min > 0 and len(proposed_assignments) < audit_min):
+            reviewed_list: list[LabelAssignment] = []
+            audit_error_rate = 0.0
+        elif 0.0 < audit_ratio < 1.0 and hasattr(auditor, "sample_size"):
             orig_sample_size = auditor.sample_size
             try:
                 auditor.sample_size = min(
                     int(orig_sample_size),
-                    max(1, math.ceil(len(proposed_assignments) * audit_ratio)),
+                    max(max(1, audit_min), math.ceil(len(proposed_assignments) * audit_ratio)),
                 )
                 reviewed_list, raw_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
             finally:
                 auditor.sample_size = orig_sample_size
+            audit_error_rate = max(0.0, min(1.0, float(raw_error_rate)))
         else:
             reviewed_list, raw_error_rate = auditor.audit(proposed_assignments, round_idx=round_idx)
-        audit_error_rate = max(0.0, min(1.0, float(raw_error_rate)))
+            audit_error_rate = max(0.0, min(1.0, float(raw_error_rate)))
 
-        if audit_error_rate > self.config.eps:
-            bank.restore(bank_snapshot)
+        id_to_global = {sid: idx for idx, sid in enumerate(sample_ids)}
+        sid_to_cid = {
+            sample_ids[cand_global_indices[k]]: int(filter_res.cluster_ids[k].item())
+            for k in range(len(cand_global_indices))
+        }
+        classes_set = set(classes)
+        rollback_mode = str(getattr(self.config, "rollback_mode", "cluster_soft"))
+        n_audited = len(reviewed_list)
+        est_errors = int(round(audit_error_rate * n_audited))
+        small_audit_ok = (
+            rollback_mode == "cluster_soft"
+            and 0 < n_audited < 10
+            and _wilson_lower_bound(est_errors, n_audited, z=1.0) <= self.config.eps
+        )
+
+        if audit_error_rate > self.config.eps and not small_audit_ok:
+            proposed_map = {item.sample_id: item for item in proposed_assignments}
+            bad_cids = {
+                sid_to_cid.get(item.sample_id, -1)
+                for item in reviewed_list
+                if item.sample_id in proposed_map
+                and set(item.labels) != set(proposed_map[item.sample_id].labels)
+            }
+            all_cids = {sid_to_cid.get(item.sample_id, -1) for item in proposed_assignments}
+            clean_cids = all_cids - bad_cids
+
+            if (
+                rollback_mode == "cluster_soft"
+                and audit_error_rate <= min(0.5, self.config.eps * 2.0)
+                and len(all_cids) >= 2
+                and len(bad_cids) >= 1
+                and len(clean_cids) >= 1
+            ):
+                # Soft rollback: demote only offending clusters to review_queue and keep clean clusters.
+                kept_clean: list[LabelAssignment] = []
+                demoted_review: list[LabelAssignment] = []
+                for item in proposed_assignments:
+                    if sid_to_cid.get(item.sample_id, -1) in bad_cids:
+                        demoted_review.append(
+                            LabelAssignment(
+                                sample_id=item.sample_id,
+                                labels=list(item.labels),
+                                source="bloom_review",
+                                round_idx=round_idx,
+                                confidence=item.confidence,
+                                status="review_queue",
+                            )
+                        )
+                    else:
+                        kept_clean.append(item)
+
+                soft_updates = kept_clean + demoted_review + review_assignments
+                for item in soft_updates:
+                    work_assignments[item.sample_id] = item
+                sanitized_reviewed = [
+                    LabelAssignment(
+                        sample_id=item.sample_id,
+                        labels=list(item.labels),
+                        source=item.source,
+                        round_idx=item.round_idx,
+                        confidence=max(0.0, min(1.0, float(item.confidence))),
+                        status=item.status,
+                    )
+                    for item in reviewed_list
+                ]
+                for item in sanitized_reviewed:
+                    work_assignments[item.sample_id] = item
+                if session_store is not None:
+                    session_store.save_assignments(
+                        round_idx, soft_updates + sanitized_reviewed, session_id=session_id
+                    )
+
+                committed_map = {item.sample_id: item for item in kept_clean}
+                for item in sanitized_reviewed:
+                    committed_map[item.sample_id] = item
+
+                cluster_class_indices: dict[tuple[str, int], list[int]] = {}
+                for sid, item in committed_map.items():
+                    if item.status in ("auto", "reviewed") and item.labels:
+                        g_idx = id_to_global[sid]
+                        cid = sid_to_cid.get(sid, -1)
+                        for lbl in item.labels:
+                            if lbl in classes_set:
+                                cluster_class_indices.setdefault((lbl, cid), []).append(g_idx)
+                self._update_banks_dynamic(bank_list, emb_norms, cluster_class_indices)
+
+                accepted_count = sum(
+                    1
+                    for item in committed_map.values()
+                    if item.status in ("auto", "reviewed") and len(item.labels) > 0
+                )
+                audit_reviewed_count = sum(
+                    1
+                    for item in sanitized_reviewed
+                    if item.status == "reviewed" and len(item.labels) > 0
+                )
+                next_rollbacks = 0 if accepted_count > 0 else consecutive_rollbacks + 1
+                next_tau_sim = min(
+                    float(self.config.tau_max),
+                    tau_sim + float(self.config.tau_step_up) * 0.5,
+                )
+                summary = RoundSummary(
+                    round_idx=round_idx,
+                    accepted_count=accepted_count,
+                    unknown_count=self._count_status(work_assignments, "unknown"),
+                    review_count=self._count_status(work_assignments, "review_queue"),
+                    audit_error_rate=audit_error_rate,
+                    rolled_back=False,
+                    tau_sim_used=tau_sim,
+                    coverage=self._compute_coverage(work_assignments, n_total),
+                )
+                if session_store is not None:
+                    session_store.log_round(summary, session_id=session_id)
+                remaining_pool = any(
+                    work_assignments[sid].status in ("unknown", "review_queue")
+                    for sid in sample_ids
+                )
+                return {
+                    "summary": summary,
+                    "assignments": work_assignments,
+                    "next_tau_sim": next_tau_sim,
+                    "consecutive_rollbacks": next_rollbacks,
+                    "rolled_back": False,
+                    "new_accepted": accepted_count,
+                    "audit_reviewed": audit_reviewed_count,
+                    "should_stop": not remaining_pool,
+                    "stop_reason": "pool_exhausted" if not remaining_pool else None,
+                }
+
+            for b_m, snap_m in zip(bank_list, bank_snapshots):
+                b_m.restore(snap_m)
             if session_store is not None:
                 work_assignments = session_store.rollback_to_round(
                     round_idx - 1,
@@ -1043,19 +1327,15 @@ class BloomEngine:
             if session_store is not None and kept_reviewed:
                 session_store.save_assignments(round_idx, kept_reviewed, session_id=session_id)
             if kept_reviewed:
-                id_to_global = {sid: idx for idx, sid in enumerate(sample_ids)}
-                classes_set = set(classes)
-                reviewed_class_indices: dict[str, list[int]] = {}
+                reviewed_class_indices: dict[tuple[str, int], list[int]] = {}
                 for item in kept_reviewed:
                     g_idx = id_to_global.get(item.sample_id)
                     if g_idx is None:
                         continue
                     for lbl in item.labels:
                         if lbl in classes_set:
-                            reviewed_class_indices.setdefault(lbl, []).append(g_idx)
-                for cls_name, idx_list in sorted(reviewed_class_indices.items()):
-                    if idx_list:
-                        bank.update_dynamic(cls_name, emb_norm[idx_list])
+                            reviewed_class_indices.setdefault((lbl, -1), []).append(g_idx)
+                self._update_banks_dynamic(bank_list, emb_norms, reviewed_class_indices)
 
             new_rollbacks = consecutive_rollbacks + 1
             next_tau_sim = min(
@@ -1108,17 +1388,11 @@ class BloomEngine:
             session_store.save_assignments(round_idx, sanitized_reviewed, session_id=session_id)
 
         # Update dynamic prototypes per (class, cluster_id) to preserve intra-class sub-clusters.
-        id_to_global = {sid: idx for idx, sid in enumerate(sample_ids)}
-        sid_to_cid = {
-            sample_ids[cand_global_indices[k]]: int(filter_res.cluster_ids[k].item())
-            for k in range(len(cand_global_indices))
-        }
         committed_map = {item.sample_id: item for item in proposed_assignments}
         for item in sanitized_reviewed:
             committed_map[item.sample_id] = item
 
-        classes_set = set(classes)
-        cluster_class_indices: dict[tuple[str, int], list[int]] = {}
+        cluster_class_indices = {}
         for sid, item in committed_map.items():
             if item.status in ("auto", "reviewed") and item.labels:
                 g_idx = id_to_global[sid]
@@ -1127,9 +1401,7 @@ class BloomEngine:
                     if lbl in classes_set:
                         cluster_class_indices.setdefault((lbl, cid), []).append(g_idx)
 
-        for (cls_name, _cid), idx_list in sorted(cluster_class_indices.items()):
-            if idx_list:
-                bank.update_dynamic(cls_name, emb_norm[idx_list])
+        self._update_banks_dynamic(bank_list, emb_norms, cluster_class_indices)
 
         accepted_count = sum(
             1
@@ -1188,13 +1460,19 @@ class BloomEngine:
 
     def run(
         self,
-        embeddings: torch.Tensor,
+        embeddings: torch.Tensor | Sequence[torch.Tensor],
         sample_ids: list[str],
         seed_labels: dict[str, list[str]],
         auditor: BaseAuditor,
         session: SessionStore | None = None,
     ) -> dict[str, Any]:
         """Run iterative Bloom expansion with prototype updates, purity filtering, and audit rollback."""
+        raw_emb_list = [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
+        if not raw_emb_list:
+            raise ValueError("embeddings must contain at least one backbone tensor.")
+        n_backbones = len(raw_emb_list)
+        ensemble_mode = str(getattr(self.config, "ensemble_mode", "softmax"))
+
         n_total = len(sample_ids)
         if n_total == 0:
             return {
@@ -1206,23 +1484,44 @@ class BloomEngine:
                 "calibrated_tau_margin": float(self.config.tau_margin),
                 "embedding_center": None,
                 "final_tau_sim": float(self.config.tau_sim),
+                "n_backbones": n_backbones,
+                "ensemble_mode": ensemble_mode,
+                "per_backbone_centers": [],
+                "per_backbone_banks": [],
             }
 
-        used_center: torch.Tensor | None = None
-        if getattr(self.config, "center_embeddings", False):
-            emb_norm, used_center = center_and_normalize_fp32(embeddings)
-        else:
-            emb_norm = l2_normalize_fp32(embeddings)
+        per_backbone_norms: list[torch.Tensor] = []
+        per_backbone_centers: list[torch.Tensor | None] = []
+        center_flag = bool(getattr(self.config, "center_embeddings", False))
+        for emb in raw_emb_list:
+            if center_flag:
+                e_norm, c_vec = center_and_normalize_fp32(emb)
+            else:
+                e_norm, c_vec = l2_normalize_fp32(emb), None
+            per_backbone_norms.append(e_norm)
+            per_backbone_centers.append(c_vec)
 
-        bank = PrototypeBank(
-            max_prototypes_per_class=self.config.max_prototypes_per_class,
-            update_mode=self.config.prototype_update_mode,
-            ema_momentum=self.config.ema_momentum,
-            anchor_seeds=self.config.anchor_seeds,
-            scoring_mode=self.config.scoring_mode,
-            centroid_weight=self.config.centroid_weight,
-        )
-        bank.init_anchors(emb_norm, sample_ids, seed_labels)
+        if n_backbones >= 2 and ensemble_mode == "concat":
+            fused_emb = concat_ensemble_embeddings(
+                per_backbone_norms,
+                weights=self.config.ensemble_weights,
+            )
+            model_embs: list[torch.Tensor] = [fused_emb]
+        else:
+            model_embs = per_backbone_norms
+
+        banks: list[PrototypeBank] = []
+        for e_norm in model_embs:
+            bank_m = PrototypeBank(
+                max_prototypes_per_class=self.config.max_prototypes_per_class,
+                update_mode=self.config.prototype_update_mode,
+                ema_momentum=self.config.ema_momentum,
+                anchor_seeds=self.config.anchor_seeds,
+                scoring_mode=self.config.scoring_mode,
+                centroid_weight=self.config.centroid_weight,
+            )
+            bank_m.init_anchors(e_norm, sample_ids, seed_labels)
+            banks.append(bank_m)
 
         assignments: dict[str, LabelAssignment] = {}
         for sid in sample_ids:
@@ -1256,7 +1555,23 @@ class BloomEngine:
                 if assignments[sid].status in ("unknown", "review_queue")
             ]
             if unlabeled_indices:
-                init_scores = bank.compute_class_scores(emb_norm[unlabeled_indices]).clamp(0.0, 1.0)
+                per_scores = [
+                    b_m.compute_class_scores(e_m[unlabeled_indices]).clamp(0.0, 1.0)
+                    for b_m, e_m in zip(banks, model_embs)
+                ]
+                if len(per_scores) == 1:
+                    init_scores = per_scores[0]
+                else:
+                    fuse_mode: Literal["softmax", "vote"] = (
+                        "vote" if ensemble_mode == "vote" else "softmax"
+                    )
+                    init_scores, _ = fuse_ensemble_scores(
+                        per_backbone_scores=per_scores,
+                        mode=fuse_mode,
+                        weights=self.config.ensemble_weights,
+                        temperature=float(self.config.ensemble_temperature),
+                        label_mode=self.label_mode.value,
+                    )
                 init_tau_sim, eff_tau_margin = calibrate_tau_thresholds(
                     init_scores,
                     tau_min=float(self.config.tau_min),
@@ -1269,6 +1584,12 @@ class BloomEngine:
         rounds: list[RoundSummary] = []
         tau_sim = float(init_tau_sim)
         consecutive_rollbacks = 0
+        step_embs: torch.Tensor | Sequence[torch.Tensor] = (
+            model_embs[0] if len(model_embs) == 1 else model_embs
+        )
+        step_banks: PrototypeBank | Sequence[PrototypeBank] = (
+            banks[0] if len(banks) == 1 else banks
+        )
 
         for round_idx in range(1, self.config.max_rounds + 1):
             has_pool = any(
@@ -1280,9 +1601,9 @@ class BloomEngine:
 
             step_res = self.step_round(
                 round_idx=round_idx,
-                embeddings=emb_norm,
+                embeddings=step_embs,
                 sample_ids=sample_ids,
-                bank=bank,
+                bank=step_banks,
                 assignments=assignments,
                 current_tau_sim=tau_sim,
                 auditor=auditor,
@@ -1304,6 +1625,10 @@ class BloomEngine:
             "coverage": self._compute_coverage(assignments, n_total),
             "calibrated_tau_sim": float(init_tau_sim),
             "calibrated_tau_margin": float(eff_tau_margin),
-            "embedding_center": used_center,
+            "embedding_center": per_backbone_centers[0] if per_backbone_centers else None,
             "final_tau_sim": float(tau_sim),
+            "n_backbones": n_backbones,
+            "ensemble_mode": ensemble_mode,
+            "per_backbone_centers": per_backbone_centers,
+            "per_backbone_banks": banks,
         }

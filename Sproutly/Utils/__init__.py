@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from Sproutly.Utils.adapter_hub import AdapterHub
+from Sproutly.Utils.hf_hub import HFHubManager
 from Sproutly.Utils.repro import (
     get_rng_state,
     load_yaml_config,
@@ -12,17 +12,19 @@ from Sproutly.Utils.repro import (
 from Sproutly.Utils.secrets import get_hf_token, redact_secrets
 from Sproutly.Utils.visualize import (
     plot_benchmark_comparison,
+    plot_bloom_curves,
     plot_embedding_projection,
     plot_prediction_cases,
     plot_training_curves,
 )
 
 __all__ = [
-    "AdapterHub",
+    "HFHubManager",
     "get_hf_token",
     "get_rng_state",
     "load_yaml_config",
     "plot_benchmark_comparison",
+    "plot_bloom_curves",
     "plot_embedding_projection",
     "plot_prediction_cases",
     "plot_training_curves",

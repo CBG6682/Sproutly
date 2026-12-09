@@ -1,4 +1,4 @@
-"""Dataset/adapter fingerprinting, embedding cache, and vector similarity index."""
+"""Dataset fingerprinting, embedding cache, and vector similarity index."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from array import array
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
-from Sproutly.Core.schemas import AdaptConfig, AdapterFingerprint, SampleRecord
+from Sproutly.Core.schemas import SampleRecord
 
 try:
     import numpy as np
@@ -166,44 +166,11 @@ def compute_dataset_hash(samples: Sequence[SampleRecord]) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def compute_adapter_fingerprint(
-    dataset_hash: str,
-    backbone_name: str,
-    adapt_cfg: AdaptConfig,
-    version: str = "0.1.0",
-) -> AdapterFingerprint:
-    """Compute a deterministic AdapterFingerprint from dataset, backbone, and AdaptConfig."""
-    cfg_json = json.dumps(adapt_cfg.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
-    adapt_config_hash = hashlib.sha256(cfg_json).hexdigest()
-
-    fp_payload = json.dumps(
-        {
-            "dataset_hash": dataset_hash,
-            "backbone_name": backbone_name,
-            "adapt_config_hash": adapt_config_hash,
-            "version": version,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    fingerprint_id = hashlib.sha256(fp_payload).hexdigest()[:24]
-
-    return AdapterFingerprint(
-        fingerprint_id=fingerprint_id,
-        dataset_hash=dataset_hash,
-        backbone_name=backbone_name,
-        adapt_config_hash=adapt_config_hash,
-        version=version,
-        metadata={
-            "vision_objective": adapt_cfg.vision.objective,
-            "nlp_objective": adapt_cfg.nlp.objective,
-            "lora_rank": adapt_cfg.lora.rank,
-        },
-    )
-
-
 class EmbeddingCache:
-    """Disk-backed embedding cache storing FP32 .npy arrays alongside .meta.json manifests."""
+    """Disk-backed embedding cache storing FP32 .npy arrays alongside .meta.json manifests.
+
+    In multi-backbone mode, embeddings are cached separately per ``(backbone_name, dataset_hash)``.
+    """
 
     def __init__(self, cache_dir: str | Path | None = None) -> None:
         if cache_dir is None:

@@ -1,10 +1,8 @@
-"""Ablation suite for Sproutly hyperparameters, anchoring, unknown handling, and LoRA."""
+"""Ablation suite for Sproutly hyperparameters, anchoring, unknown handling, and ensemble."""
 
 from __future__ import annotations
 
 import copy
-import gc
-import warnings
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
@@ -12,7 +10,6 @@ import torch
 
 from Benchmark.baselines import (
     _build_seed_assignments,
-    _clone_task_for_adapt,
     _collapse_cost_curve,
     _collect_classes,
     _compute_class_centroids,
@@ -20,11 +17,9 @@ from Benchmark.baselines import (
     select_multilabel_from_scores,
 )
 from Sproutly.Core.schemas import (
-    AdaptConfig,
     BloomConfig,
     LabelAssignment,
     LabelMode,
-    SampleRecord,
 )
 from Sproutly.Engine.bloom_loop import BloomEngine
 from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictions
@@ -75,7 +70,7 @@ def _evaluate_bloom_variant(
     *,
     factor: str,
     value: Any,
-    embeddings: torch.Tensor,
+    embeddings: torch.Tensor | Sequence[torch.Tensor],
     sample_ids: Sequence[str],
     ground_truth: Mapping[str, Sequence[str]],
     seed_labels: Mapping[str, Sequence[str]],
@@ -85,13 +80,18 @@ def _evaluate_bloom_variant(
     k_seeds: int,
     anchor_seeds: bool = True,
     allow_unknown: bool = True,
-    adapted: bool = False,
-    guard_passed: bool = True,
-    adapt_error: str | None = None,
 ) -> dict[str, Any]:
     """Run one Bloom configuration variant and summarize its metrics."""
     sample_id_list = list(sample_ids)
-    emb_fp32 = l2_normalize_fp32(embeddings.detach().cpu())
+    if isinstance(embeddings, torch.Tensor):
+        emb_input: torch.Tensor | Sequence[torch.Tensor] = l2_normalize_fp32(embeddings.detach().cpu())
+        primary_emb = emb_input
+        n_backbones = 1
+    else:
+        norm_list = [l2_normalize_fp32(e.detach().cpu()) for e in embeddings]
+        emb_input = norm_list
+        primary_emb = norm_list[0]
+        n_backbones = len(norm_list)
     classes = _collect_classes(seed_labels, ground_truth)
 
     cfg = copy.deepcopy(bloom_cfg)
@@ -108,7 +108,7 @@ def _evaluate_bloom_variant(
     engine = BloomEngine(config=cfg, label_mode=label_mode)
     assignments, _rounds, step_costs, step_accs = _run_bloom_with_trajectory(
         engine,
-        embeddings=emb_fp32,
+        embeddings=emb_input,
         sample_ids=sample_id_list,
         seed_labels=seed_labels,
         ground_truth=ground_truth,
@@ -118,7 +118,7 @@ def _evaluate_bloom_variant(
 
     if not allow_unknown:
         assignments = _force_assign_unknowns(
-            assignments, emb_fp32, sample_id_list, seed_labels, classes, label_mode
+            assignments, primary_emb, sample_id_list, seed_labels, classes, label_mode
         )
 
     metrics = evaluate_predictions(assignments, ground_truth, label_mode)
@@ -140,126 +140,18 @@ def _evaluate_bloom_variant(
         "value": str(value),
         "seed": int(seed),
         "k_seeds": int(k_seeds),
+        "n_backbones": int(n_backbones),
+        "ensemble_mode": str(cfg.ensemble_mode),
         "accuracy": float(metrics["accuracy"]),
         "macro_f1": float(metrics["macro_f1"]),
         "micro_f1": float(metrics["micro_f1"]),
         "coverage": float(metrics["coverage"]),
         "auto_accuracy": float(metrics["auto_accuracy"]),
+        "selective_risk": float(metrics["selective_risk"]),
+        "effective_auto_yield": float(metrics["effective_auto_yield"]),
         "human_cost": int(human_cost),
         "cost_curve_auc": float(auc),
-        "adapted": bool(adapted),
-        "guard_passed": bool(guard_passed),
-        "error": adapt_error,
     }
-
-
-def _run_adapt_variant(
-    *,
-    factor: str,
-    value: Any,
-    task: Any | None,
-    samples: Sequence[SampleRecord] | None,
-    base_embeddings: torch.Tensor,
-    sample_ids: Sequence[str],
-    ground_truth: Mapping[str, Sequence[str]],
-    seed_labels: Mapping[str, Sequence[str]],
-    bloom_cfg: BloomConfig,
-    adapt_cfg: AdaptConfig,
-    label_mode: LabelMode,
-    seed: int,
-    k_seeds: int,
-    synthetic_images: Mapping[str, torch.Tensor] | None = None,
-    smoke_test: bool = False,
-) -> dict[str, Any]:
-    """Run one LoRA adaptation variant and evaluate the resulting Bloom loop."""
-    eval_emb = l2_normalize_fp32(base_embeddings.detach().cpu())
-    adapted = False
-    guard_passed = not bool(adapt_cfg.enabled)
-    adapt_error: str | None = None
-
-    if (
-        adapt_cfg.enabled
-        and task is not None
-        and samples is not None
-        and hasattr(task, "adapt")
-        and hasattr(task, "featurize")
-    ):
-        variant_task = _clone_task_for_adapt(task)
-        cfg_copy = copy.deepcopy(adapt_cfg)
-        cfg_copy.training.seed = int(seed)
-        if smoke_test:
-            cfg_copy.training.epochs = 1
-            cfg_copy.training.batch_size = min(cfg_copy.training.batch_size, max(2, len(samples)))
-
-        id_to_idx = {sid: i for i, sid in enumerate(sample_ids)}
-        seed_indices: list[int] = []
-        filtered_seed_labels: dict[str, list[str]] = {}
-        for sid, lbls in seed_labels.items():
-            if sid in id_to_idx and lbls:
-                seed_indices.append(id_to_idx[sid])
-                filtered_seed_labels[sid] = [str(x) for x in lbls if str(x)]
-
-        adapt_kwargs: dict[str, Any] = {
-            "samples": samples,
-            "adapt_cfg": cfg_copy,
-            "seed_indices": seed_indices if len(seed_indices) >= 2 else None,
-            "seed_labels": filtered_seed_labels if len(seed_indices) >= 2 else None,
-            "use_lora": True,
-            "smoke_test": smoke_test,
-        }
-        if synthetic_images is not None:
-            adapt_kwargs["synthetic_images"] = synthetic_images
-
-        try:
-            out = variant_task.adapt(**adapt_kwargs)
-            adapted = bool(out.get("adapted", False))
-            guard_metrics = out.get("guard")
-            if guard_metrics is not None:
-                guard_passed = bool(getattr(guard_metrics, "passed", False))
-            else:
-                guard_passed = bool(adapted)
-            if adapted and not bool(out.get("rolled_back", False)):
-                feat_kwargs: dict[str, Any] = {}
-                if synthetic_images is not None:
-                    feat_kwargs["synthetic_images"] = synthetic_images
-                new_emb, _ = variant_task.featurize(samples, **feat_kwargs)
-                eval_emb = l2_normalize_fp32(new_emb.detach().cpu())
-        except (ImportError, FloatingPointError, RuntimeError) as exc:
-            adapted = False
-            guard_passed = False
-            adapt_error = f"{type(exc).__name__}: {exc}"
-            warnings.warn(
-                f"Ablation variant '{factor}={value}' skipped LoRA due to error ({adapt_error}).",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-        finally:
-            del variant_task
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-    elif adapt_cfg.enabled:
-        guard_passed = False
-        adapt_error = "Ablation adaptation skipped: task with adapt/featurize and samples are required."
-        warnings.warn(adapt_error, RuntimeWarning, stacklevel=2)
-
-    return _evaluate_bloom_variant(
-        factor=factor,
-        value=value,
-        embeddings=eval_emb,
-        sample_ids=sample_ids,
-        ground_truth=ground_truth,
-        seed_labels=seed_labels,
-        bloom_cfg=bloom_cfg,
-        label_mode=label_mode,
-        seed=seed,
-        k_seeds=k_seeds,
-        anchor_seeds=True,
-        allow_unknown=True,
-        adapted=adapted,
-        guard_passed=guard_passed,
-        adapt_error=adapt_error,
-    )
 
 
 def run_ablation(
@@ -271,19 +163,16 @@ def run_ablation(
     task_name: str = "image_cls",
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
     bloom_cfg: BloomConfig | None = None,
-    adapt_cfg: AdaptConfig | None = None,
     ablation_grid: Mapping[str, Sequence[Any]] | None = None,
-    task: Any | None = None,
-    samples: Sequence[SampleRecord] | None = None,
-    synthetic_images: Mapping[str, torch.Tensor] | None = None,
+    ensemble_embeddings: Sequence[torch.Tensor] | None = None,
     seed: int = 42,
     k_seeds: int = 3,
     smoke_test: bool = False,
 ) -> pd.DataFrame:
-    """Sweep Bloom hyperparameters, anchoring, unknown policy, and LoRA options."""
+    """Sweep Bloom hyperparameters, anchoring, unknown policy, B7 optimizations, and ensemble."""
+    _ = task_name
     mode = label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
     base_bloom = copy.deepcopy(bloom_cfg) if bloom_cfg is not None else BloomConfig()
-    base_adapt = copy.deepcopy(adapt_cfg) if adapt_cfg is not None else AdaptConfig()
 
     default_grid: dict[str, list[Any]] = {
         "tau_sim": [0.65, 0.75, 0.85],
@@ -292,10 +181,11 @@ def run_ablation(
         "max_prototypes_per_class": [1, 3, 5],
         "anchor_seeds": [True, False],
         "allow_unknown": [True, False],
-        "lora_enabled": [False, True],
-        "vision_objective": ["simmim", "mae"],
-        "mask_schedule": ["curriculum", "fixed"],
-        "lora_rank": [4, 8, 16],
+        "ensemble_mode": ["softmax", "vote", "concat"],
+        "ensemble_temperature": [0.07, 0.10, 0.20],
+        "rollback_mode": ["round", "cluster_soft"],
+        "adaptive_cluster_size": [False, True],
+        "probe_weight_max": [0.30, 0.50, 0.65],
     }
     grid = {k: list(v) for k, v in (ablation_grid or default_grid).items()}
     if smoke_test:
@@ -383,7 +273,7 @@ def run_ablation(
             )
         )
 
-    # 2. Structural choices: anchor_seeds and allow_unknown.
+    # 2. Structural & B7 optimization sweeps.
     for val in grid.get("anchor_seeds", []):
         records.append(
             _evaluate_bloom_variant(
@@ -418,108 +308,100 @@ def run_ablation(
             )
         )
 
-    # 3. LoRA adaptation sweeps (disabled vs enabled, SimMIM vs MAE, mask schedule, rank).
-    if base_adapt.enabled:
-        for val in grid.get("lora_enabled", []):
-            cfg_a = copy.deepcopy(base_adapt)
-            cfg_a.enabled = bool(val)
-            records.append(
-                _run_adapt_variant(
-                    factor="lora_enabled",
-                    value=bool(val),
-                    task=task,
-                    samples=samples,
-                    base_embeddings=embeddings,
-                    sample_ids=sample_ids,
-                    ground_truth=ground_truth,
-                    seed_labels=seed_labels,
-                    bloom_cfg=base_bloom,
-                    adapt_cfg=cfg_a,
-                    label_mode=mode,
-                    seed=seed,
-                    k_seeds=k_seeds,
-                    synthetic_images=synthetic_images,
-                    smoke_test=smoke_test,
-                )
+    for val in grid.get("rollback_mode", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.rollback_mode = str(val)  # type: ignore[assignment]
+        records.append(
+            _evaluate_bloom_variant(
+                factor="rollback_mode",
+                value=str(val),
+                embeddings=embeddings,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
             )
+        )
 
-        if task_name == "image_cls":
-            for val in grid.get("vision_objective", []):
-                cfg_a = copy.deepcopy(base_adapt)
-                cfg_a.enabled = True
-                cfg_a.vision.objective = str(val)
-                records.append(
-                    _run_adapt_variant(
-                        factor="vision_objective",
-                        value=str(val),
-                        task=task,
-                        samples=samples,
-                        base_embeddings=embeddings,
-                        sample_ids=sample_ids,
-                        ground_truth=ground_truth,
-                        seed_labels=seed_labels,
-                        bloom_cfg=base_bloom,
-                        adapt_cfg=cfg_a,
-                        label_mode=mode,
-                        seed=seed,
-                        k_seeds=k_seeds,
-                        synthetic_images=synthetic_images,
-                        smoke_test=smoke_test,
-                    )
-                )
-
-            for val in grid.get("mask_schedule", []):
-                cfg_a = copy.deepcopy(base_adapt)
-                cfg_a.enabled = True
-                if str(val) == "fixed":
-                    cfg_a.vision.mask_ratio_start = 0.60
-                    cfg_a.vision.mask_ratio_end = 0.60
-                else:
-                    cfg_a.vision.mask_ratio_start = 0.40
-                    cfg_a.vision.mask_ratio_end = 0.75
-                records.append(
-                    _run_adapt_variant(
-                        factor="mask_schedule",
-                        value=str(val),
-                        task=task,
-                        samples=samples,
-                        base_embeddings=embeddings,
-                        sample_ids=sample_ids,
-                        ground_truth=ground_truth,
-                        seed_labels=seed_labels,
-                        bloom_cfg=base_bloom,
-                        adapt_cfg=cfg_a,
-                        label_mode=mode,
-                        seed=seed,
-                        k_seeds=k_seeds,
-                        synthetic_images=synthetic_images,
-                        smoke_test=smoke_test,
-                    )
-                )
-
-        for val in grid.get("lora_rank", []):
-            cfg_a = copy.deepcopy(base_adapt)
-            cfg_a.enabled = True
-            cfg_a.lora.rank = int(val)
-            cfg_a.lora.alpha = int(val) * 2
-            records.append(
-                _run_adapt_variant(
-                    factor="lora_rank",
-                    value=int(val),
-                    task=task,
-                    samples=samples,
-                    base_embeddings=embeddings,
-                    sample_ids=sample_ids,
-                    ground_truth=ground_truth,
-                    seed_labels=seed_labels,
-                    bloom_cfg=base_bloom,
-                    adapt_cfg=cfg_a,
-                    label_mode=mode,
-                    seed=seed,
-                    k_seeds=k_seeds,
-                    synthetic_images=synthetic_images,
-                    smoke_test=smoke_test,
-                )
+    for val in grid.get("adaptive_cluster_size", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.adaptive_cluster_size = bool(val)
+        records.append(
+            _evaluate_bloom_variant(
+                factor="adaptive_cluster_size",
+                value=bool(val),
+                embeddings=embeddings,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
             )
+        )
+
+    for val in grid.get("probe_weight_max", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.probe_weight_max = max(cfg.probe_weight, float(val))
+        records.append(
+            _evaluate_bloom_variant(
+                factor="probe_weight_max",
+                value=float(val),
+                embeddings=embeddings,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
+            )
+        )
+
+    # 3. Multi-backbone ensemble sweeps (if >= 2 backbone embeddings are available, else single fallback).
+    ens_input: torch.Tensor | Sequence[torch.Tensor] = (
+        list(ensemble_embeddings)
+        if ensemble_embeddings is not None and len(ensemble_embeddings) >= 2
+        else embeddings
+    )
+    for val in grid.get("ensemble_mode", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.ensemble_mode = str(val)  # type: ignore[assignment]
+        records.append(
+            _evaluate_bloom_variant(
+                factor="ensemble_mode",
+                value=str(val),
+                embeddings=ens_input,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
+            )
+        )
+
+    for val in grid.get("ensemble_temperature", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.ensemble_temperature = float(val)
+        records.append(
+            _evaluate_bloom_variant(
+                factor="ensemble_temperature",
+                value=float(val),
+                embeddings=ens_input,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
+            )
+        )
 
     return pd.DataFrame(records)

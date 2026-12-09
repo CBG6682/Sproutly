@@ -14,8 +14,12 @@ presets:
     max_length: 128
     vision_backbone: "resnet18"
     text_backbone: "sentence-transformers/all-MiniLM-L6-v2"
-    lora_rank: 4
-    adapt_epochs: 2
+    vision_ensemble_backbones:
+      - "resnet18"
+      - "vit_tiny_patch16_224"
+    text_ensemble_backbones:
+      - "sentence-transformers/all-MiniLM-L6-v2"
+      - "distilbert-base-multilingual-cased"
   small:
     batch_size: 16
     num_workers: 2
@@ -24,8 +28,12 @@ presets:
     max_length: 256
     vision_backbone: "vit_small_patch14_dinov2.lvd142m"
     text_backbone: "intfloat/multilingual-e5-small"
-    lora_rank: 8
-    adapt_epochs: 3
+    vision_ensemble_backbones:
+      - "vit_small_patch14_dinov2.lvd142m"
+      - "vit_base_patch16_clip_224.openai"
+    text_ensemble_backbones:
+      - "sentence-transformers/all-MiniLM-L6-v2"
+      - "intfloat/multilingual-e5-small"
   base:
     batch_size: 32
     num_workers: 4
@@ -34,8 +42,12 @@ presets:
     max_length: 256
     vision_backbone: "vit_base_patch14_dinov2.lvd142m"
     text_backbone: "intfloat/multilingual-e5-base"
-    lora_rank: 8
-    adapt_epochs: 3
+    vision_ensemble_backbones:
+      - "vit_base_patch14_dinov2.lvd142m"
+      - "vit_base_patch16_clip_224.openai"
+    text_ensemble_backbones:
+      - "intfloat/multilingual-e5-base"
+      - "xlm-roberta-base"
   large:
     batch_size: 64
     num_workers: 4
@@ -44,5 +56,9 @@ presets:
     max_length: 512
     vision_backbone: "vit_large_patch14_dinov2.lvd142m"
     text_backbone: "BAAI/bge-m3"
-    lora_rank: 16
-    adapt_epochs: 5
+    vision_ensemble_backbones:
+      - "vit_large_patch14_dinov2.lvd142m"
+      - "vit_base_patch16_siglip_224"
+    text_ensemble_backbones:
+      - "BAAI/bge-m3"
+      - "intfloat/multilingual-e5-base"

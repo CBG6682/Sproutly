@@ -98,7 +98,6 @@ class BaseTextBackbone(nn.Module, ABC):
     """Abstract base class for token-based text encoders."""
 
     embed_dim: int
-    supports_lora: bool
 
     def get_input_embedding_weight(self) -> torch.Tensor | None:
         """Return input embedding matrix ``[V, D]`` for weight tying, or None."""
@@ -180,10 +179,9 @@ class HFTextBackbone(BaseTextBackbone):
         self.word_segmenter = _resolve_word_segmenter(model_name, word_segmenter)
         self.embed_dim = int(self.model.config.hidden_size)
         self.vocab_size = int(getattr(self.model.config, "vocab_size", 30522))
-        self.supports_lora = True
 
     def get_input_embedding_weight(self) -> torch.Tensor | None:
-        """Return input word embedding weight ``[V, D]`` for tied MLM heads if available."""
+        """Return input word embedding weight ``[V, D]`` if available."""
         get_emb = getattr(self.model, "get_input_embeddings", None)
         if callable(get_emb):
             emb = get_emb()
@@ -233,7 +231,6 @@ class TfidfSvdTextBackbone(nn.Module):
         self.max_features = max_features
         self.n_components = n_components
         self.embed_dim = n_components
-        self.supports_lora = False
         self._vectorizer: Any = None
         self._svd: Any = None
         self._is_fitted = False
@@ -310,7 +307,6 @@ class TinySyntheticTextEncoder(BaseTextBackbone):
         self.num_heads = num_heads
         self.max_length = max_length
         self.pooling = "mean"
-        self.supports_lora = True
 
         self.token_emb = nn.Embedding(vocab_size, embed_dim)
         self.pos_emb = nn.Embedding(max_length, embed_dim)
@@ -332,7 +328,7 @@ class TinySyntheticTextEncoder(BaseTextBackbone):
         self._init_weights()
 
     def get_input_embedding_weight(self) -> torch.Tensor | None:
-        """Return token embedding weight ``[V, D]`` for tied MLM heads."""
+        """Return token embedding weight ``[V, D]``."""
         return self.token_emb.weight
 
     def _init_weights(self) -> None:

@@ -110,7 +110,7 @@ class TestSproutlyUI(unittest.TestCase):
                 ctrl.add_seed("s0", "cat"),
                 ctrl.apply_bulk_seeds("s0: cat"),
                 ctrl.extract_features(),
-                ctrl.run_adapt(use_lora=False, smoke_test=True),
+                ctrl.re_featurize_ensemble(),
                 ctrl.step_bloom_round(),
                 ctrl.run_auto_bloom(),
                 ctrl.undo_round(),
@@ -142,7 +142,7 @@ class TestSproutlyUI(unittest.TestCase):
             self.assertFalse(undo0["ok"])
             self.assertIn("round 0", undo0["message"].lower())
 
-            # Tab 2: Add single & bulk seeds, extract embeddings, run adapt without peft.
+            # Tab 2: Add single & bulk seeds and extract embeddings.
             add_res = ctrl.add_seed("syn_004", "alpha")
             self.assertTrue(add_res["ok"])
             bad_seed = ctrl.add_seed("missing_id", "alpha")
@@ -155,11 +155,6 @@ class TestSproutlyUI(unittest.TestCase):
             feat_res = ctrl.extract_features()
             self.assertTrue(feat_res["ok"])
             self.assertEqual(feat_res["embedding_shape"][0], 10)
-
-            adapt_res = ctrl.run_adapt(use_lora=False, epochs=1, smoke_test=True)
-            self.assertTrue(adapt_res["ok"], adapt_res["message"])
-            self.assertIn("kNN Stability:", adapt_res["guard_summary"])
-            self.assertIn("Passed:", adapt_res["guard_summary"])
 
             # Tab 3: Run 1 incremental Bloom round with queue_for_review audit mode.
             step1 = ctrl.step_bloom_round(
@@ -357,12 +352,13 @@ class TestSproutlyUI(unittest.TestCase):
             ctrl.submit_review("syn_006", "beta", action="relabel")
             self.assertIsNone(ctrl.state.prototype_bank)
 
-            # Running domain adaptation resets both prototype_bank and undo_stack.
+            # Re-featurizing ensemble resets both per_backbone_banks, prototype_bank, and undo_stack.
             ctrl.step_bloom_round(tau_sim=0.52, tau_margin=0.0, min_cluster_size=2)
             self.assertGreater(len(ctrl.state.undo_stack), 0)
-            adapt_res = ctrl.run_adapt(use_lora=False, epochs=1, smoke_test=True)
-            self.assertTrue(adapt_res["ok"], adapt_res["message"])
+            refeat_res = ctrl.re_featurize_ensemble(ensemble_mode="softmax", ensemble_temperature=0.10)
+            self.assertTrue(refeat_res["ok"], refeat_res["message"])
             self.assertIsNone(ctrl.state.prototype_bank)
+            self.assertEqual(ctrl.state.per_backbone_banks, [])
             self.assertEqual(ctrl.state.undo_stack, [])
             ctrl.close()
 
@@ -476,6 +472,106 @@ class TestSproutlyUI(unittest.TestCase):
             self.assertAlmostEqual(ctrl.state.tau_sim_current, 0.9999, places=6)
             if ctrl.state.round_summaries:
                 self.assertAlmostEqual(ctrl.state.round_summaries[0].tau_sim_used, 0.9999, places=6)
+            ctrl.close()
+
+    def test_multi_backbone_ensemble_step_auto_and_undo(self) -> None:
+        import torch
+        import torch.nn.functional as F
+        from Sproutly.Tasks import TextClassificationTask
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = SproutlyUIController(session_dir=tmp)
+            load_res = ctrl.load_dataset(
+                task_name="text_cls",
+                label_mode="single_label",
+                data_source="synthetic",
+                backbone_name="TinySyntheticTextEncoder",
+                synthetic_count=10,
+                extra_backbones="TfidfSvdTextBackbone",
+                ensemble_mode="softmax",
+                ensemble_temperature=0.10,
+            )
+            self.assertTrue(load_res["ok"], load_res["message"])
+            self.assertEqual(ctrl.state.backbone_names, ["TinySyntheticTextEncoder", "TfidfSvdTextBackbone"])
+            self.assertEqual(ctrl.state.ensemble_mode, "softmax")
+
+            sample_ids = [s.id for s in ctrl.state.samples]
+            gen = torch.Generator().manual_seed(123)
+            emb1 = torch.randn(len(sample_ids), 32, generator=gen)
+            emb2 = torch.randn(len(sample_ids), 48, generator=gen)
+            for idx in range(len(sample_ids)):
+                sign = 1.0 if idx % 2 == 0 else -1.0
+                emb1[idx, :4] = sign * 3.0
+                emb2[idx, :4] = sign * 3.0
+            emb1 = F.normalize(emb1, p=2, dim=-1)
+            emb2 = F.normalize(emb2, p=2, dim=-1)
+
+            with patch.object(
+                TextClassificationTask,
+                "featurize_ensemble",
+                return_value=([emb1, emb2], sample_ids),
+            ) as spy_feat:
+                feat_res = ctrl.re_featurize_ensemble(
+                    extra_backbones="TfidfSvdTextBackbone",
+                    ensemble_mode="softmax",
+                    ensemble_temperature=0.10,
+                )
+            self.assertTrue(feat_res["ok"], feat_res["message"])
+            self.assertEqual(spy_feat.call_count, 1)
+            self.assertEqual(feat_res["n_backbones"], 2)
+            self.assertEqual(feat_res["per_backbone_shapes"], [[10, 32], [10, 48]])
+            self.assertIsNotNone(ctrl.state.per_backbone_embeddings)
+            assert ctrl.state.per_backbone_embeddings is not None
+            self.assertEqual(len(ctrl.state.per_backbone_embeddings), 2)
+
+            # Step Bloom round in softmax ensemble mode.
+            step_softmax = ctrl.step_bloom_round(
+                tau_sim=0.45,
+                tau_margin=0.0,
+                rho=0.5,
+                eps=0.5,
+                min_cluster_size=2,
+                ensemble_mode="softmax",
+                ensemble_temperature=0.10,
+            )
+            self.assertTrue(step_softmax["ok"], step_softmax["message"])
+            self.assertEqual(ctrl.state.current_round, 1)
+            self.assertEqual(len(ctrl.state.per_backbone_banks), 2)
+
+            # Undo restores both per-backbone PrototypeBanks.
+            undo_res = ctrl.undo_round()
+            self.assertTrue(undo_res["ok"], undo_res["message"])
+            self.assertEqual(ctrl.state.current_round, 0)
+            self.assertEqual(len(ctrl.state.per_backbone_banks), 2)
+
+            # Step Bloom round in vote ensemble mode.
+            step_vote = ctrl.step_bloom_round(
+                tau_sim=0.45,
+                tau_margin=0.0,
+                rho=0.5,
+                eps=0.5,
+                min_cluster_size=2,
+                ensemble_mode="vote",
+                ensemble_temperature=0.10,
+            )
+            self.assertTrue(step_vote["ok"], step_vote["message"])
+            self.assertEqual(ctrl.state.ensemble_mode, "vote")
+            self.assertEqual(len(ctrl.state.per_backbone_banks), 2)
+
+            # Full Auto Bloom in multi-backbone softmax mode.
+            auto_res = ctrl.run_auto_bloom(
+                tau_sim=0.45,
+                tau_margin=0.0,
+                rho=0.5,
+                min_cluster_size=2,
+                max_rounds=2,
+                ensemble_mode="softmax",
+                ensemble_temperature=0.10,
+            )
+            self.assertTrue(auto_res["ok"], auto_res["message"])
+            self.assertEqual(auto_res["n_backbones"], 2)
+            self.assertEqual(auto_res["ensemble_mode"], "softmax")
+            self.assertGreaterEqual(auto_res["coverage"], 0.5)
             ctrl.close()
 
 

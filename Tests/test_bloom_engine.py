@@ -19,6 +19,7 @@ from Sproutly.Engine.bloom_loop import (
     PrototypeBank,
     SecondaryLinearProbe,
 )
+from Sproutly.Engine.evaluator import evaluate_predictions
 from Sproutly.Engine.oracle import InteractiveCallbackAuditor, OracleAuditor
 from Sproutly.Modules.bloom_ops import l2_normalize_fp32
 
@@ -1242,6 +1243,8 @@ class TestBloomEngine(unittest.TestCase):
             eps=0.15,
             min_cluster_size=2,
             use_secondary_probe=False,
+            audit_min_samples=1,
+            rollback_mode="round",
         )
         engine = BloomEngine(cfg)
         step_res = engine.step_round(
@@ -1313,6 +1316,290 @@ class TestBloomEngine(unittest.TestCase):
         )
         self.assertIsNone(res_empty["embedding_center"])
         self.assertAlmostEqual(res_empty["final_tau_sim"], cfg_centered.tau_sim, places=6)
+
+    def test_multi_backbone_ensemble_modes_and_noise_rescue(self) -> None:
+        emb_clean_1, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=10, dim=32, noise=0.04, seed=101
+        )
+        emb_clean_2, _, _, _ = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=10, dim=64, noise=0.04, seed=102
+        )
+        emb_clean_3, _, _, _ = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=10, dim=24, noise=0.04, seed=103
+        )
+
+        # Single-label across M=2 and M=3 for softmax, vote, and concat.
+        for mode in ("softmax", "vote", "concat"):
+            emb_inputs = (
+                [emb_clean_1, emb_clean_2]
+                if mode != "vote"
+                else [emb_clean_1, emb_clean_2, emb_clean_3]
+            )
+            cfg = BloomConfig(
+                tau_sim=0.35 if mode == "softmax" else 0.45,
+                tau_min=0.20,
+                tau_step_down=0.05,
+                tau_margin=0.02,
+                min_cluster_size=3,
+                max_rounds=5,
+                ensemble_mode=mode,
+                ensemble_temperature=0.10,
+                use_secondary_probe=False,
+                audit_sample_size=4,
+            )
+            res = BloomEngine(cfg).run(
+                emb_inputs, sids, seeds, auditor=OracleAuditor(gt, sample_size=4, seed=7)
+            )
+            self.assertEqual(res["n_backbones"], len(emb_inputs))
+            self.assertEqual(res["ensemble_mode"], mode)
+            expected_banks = 1 if mode == "concat" else len(emb_inputs)
+            self.assertEqual(len(res["per_backbone_banks"]), expected_banks)
+            self.assertGreater(res["coverage"], 0.70)
+            metrics = evaluate_predictions(res["assignments"], gt)
+            self.assertGreater(metrics["accuracy"], 0.70)
+
+        # Multi-label M=2 ensemble check (construct c0 samples with both class_0 & class_1 features).
+        ml_emb_1 = emb_clean_1.clone()
+        ml_emb_2 = emb_clean_2.clone()
+        c0_indices = [i for i, sid in enumerate(sids) if sid.startswith("c0_")]
+        c1_dir_1 = emb_clean_1[[i for i, sid in enumerate(sids) if sid.startswith("c1_")][0]]
+        c1_dir_2 = emb_clean_2[[i for i, sid in enumerate(sids) if sid.startswith("c1_")][0]]
+        ml_emb_1[c0_indices] = l2_normalize_fp32(ml_emb_1[c0_indices] + c1_dir_1.unsqueeze(0))
+        ml_emb_2[c0_indices] = l2_normalize_fp32(ml_emb_2[c0_indices] + c1_dir_2.unsqueeze(0))
+        ml_gt = {sid: (["class_0", "class_1"] if sid.startswith("c0_") else gt[sid]) for sid in sids}
+        ml_seeds = {sid: ml_gt[sid] for sid in seeds}
+        cfg_ml = BloomConfig(
+            tau_sim=0.35,
+            tau_min=0.20,
+            tau_margin=0.02,
+            min_cluster_size=3,
+            max_rounds=4,
+            ensemble_mode="softmax",
+            use_secondary_probe=False,
+        )
+        res_ml = BloomEngine(cfg_ml, label_mode=LabelMode.MULTI_LABEL).run(
+            [ml_emb_1, ml_emb_2],
+            sids,
+            ml_seeds,
+            auditor=OracleAuditor(ml_gt, sample_size=4, seed=7),
+        )
+        self.assertGreater(res_ml["coverage"], 0.60)
+
+        # Noise rescue: backbone 1 is corrupted on unlabeled samples, backbones 2 & 3 rescue it.
+        gen = torch.Generator().manual_seed(99)
+        noisy_emb_1 = emb_clean_1.clone()
+        for idx, sid in enumerate(sids):
+            if sid not in seeds:
+                noisy_emb_1[idx] = torch.randn(32, generator=gen)
+        noisy_emb_1 = l2_normalize_fp32(noisy_emb_1)
+
+        cfg_single_noisy = BloomConfig(
+            tau_sim=0.65,
+            tau_min=0.45,
+            tau_margin=0.05,
+            min_cluster_size=3,
+            max_rounds=4,
+            use_secondary_probe=False,
+        )
+        res_noisy = BloomEngine(cfg_single_noisy).run(
+            noisy_emb_1, sids, seeds, auditor=OracleAuditor(gt, sample_size=4, seed=8)
+        )
+        cfg_rescue = BloomConfig(
+            tau_sim=0.40,
+            tau_min=0.25,
+            tau_margin=0.02,
+            min_cluster_size=3,
+            max_rounds=4,
+            ensemble_mode="softmax",
+            use_secondary_probe=False,
+        )
+        res_rescue = BloomEngine(cfg_rescue).run(
+            [noisy_emb_1, emb_clean_2, emb_clean_3],
+            sids,
+            seeds,
+            auditor=OracleAuditor(gt, sample_size=4, seed=8),
+        )
+        acc_noisy = evaluate_predictions(res_noisy["assignments"], gt)["accuracy"]
+        acc_rescue = evaluate_predictions(res_rescue["assignments"], gt)["accuracy"]
+        self.assertGreater(acc_rescue, acc_noisy + 0.25)
+
+    def test_cluster_soft_rollback_preserves_clean_clusters_and_anchors(self) -> None:
+        # Two well-separated clusters: c0 (7 clean samples) and c1 (5 samples, 2 flagged).
+        c0_vecs = [[0.98, 0.05 + 0.005 * i, 0.0, 0.0] for i in range(7)]
+        c1_vecs = [[0.05 + 0.005 * i, 0.98, 0.0, 0.0] for i in range(5)]
+        emb_1 = l2_normalize_fp32(
+            torch.tensor(
+                [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], *c0_vecs, *c1_vecs],
+                dtype=torch.float32,
+            )
+        )
+        emb_2 = l2_normalize_fp32(torch.cat([emb_1, emb_1], dim=-1))
+        c0_sids = [f"u_c0_{i}" for i in range(7)]
+        c1_sids = [f"u_c1_{i}" for i in range(5)]
+        sids = ["s0", "s1", *c0_sids, *c1_sids]
+        seeds = {"s0": ["c0"], "s1": ["c1"]}
+        bank_1 = PrototypeBank(max_prototypes_per_class=3, anchor_seeds=True)
+        bank_2 = PrototypeBank(max_prototypes_per_class=3, anchor_seeds=True)
+        bank_1.init_anchors(emb_1, sids, seeds)
+        bank_2.init_anchors(emb_2, sids, seeds)
+        anchor_1_c0 = bank_1.anchor_prototypes["c0"].clone()
+        anchor_2_c1 = bank_2.anchor_prototypes["c1"].clone()
+
+        assignments = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+
+        def _cb(batch: list[LabelAssignment], r_idx: int) -> tuple[list[LabelAssignment], float]:
+            # Audit 10 samples; flag 2 in c1 cluster (error_rate = 0.20 > eps=0.15, <= 2*eps=0.30).
+            reviewed = [
+                LabelAssignment(sid, ["c0"], "interactive", r_idx, 1.0, "reviewed")
+                for sid in c0_sids
+            ] + [
+                LabelAssignment("u_c1_0", ["c0"], "interactive", r_idx, 1.0, "reviewed"),
+                LabelAssignment("u_c1_1", ["c0"], "interactive", r_idx, 1.0, "reviewed"),
+                LabelAssignment("u_c1_2", ["c1"], "interactive", r_idx, 1.0, "reviewed"),
+            ]
+            return reviewed, 0.20
+
+        cfg = BloomConfig(
+            tau_sim=0.40,
+            tau_min=0.25,
+            tau_margin=0.05,
+            eps=0.15,
+            min_cluster_size=5,
+            adaptive_cluster_size=False,
+            rollback_mode="cluster_soft",
+            ensemble_mode="softmax",
+            use_secondary_probe=False,
+            audit_min_samples=1,
+        )
+        step_res = BloomEngine(cfg).step_round(
+            round_idx=1,
+            embeddings=[emb_1, emb_2],
+            sample_ids=sids,
+            bank=[bank_1, bank_2],
+            assignments=assignments,
+            current_tau_sim=0.40,
+            auditor=InteractiveCallbackAuditor(callback=_cb, sample_size=10),
+        )
+        self.assertFalse(step_res["rolled_back"])
+        out_assign = step_res["assignments"]
+        # Clean c0 cluster stays auto/reviewed; un-audited c1 samples are demoted to review_queue.
+        self.assertIn(out_assign["u_c0_0"].status, ("auto", "reviewed"))
+        self.assertEqual(out_assign["u_c1_0"].status, "reviewed")
+        self.assertEqual(out_assign["u_c1_3"].status, "review_queue")
+        self.assertEqual(out_assign["u_c1_4"].status, "review_queue")
+        self.assertTrue(torch.allclose(bank_1.anchor_prototypes["c0"], anchor_1_c0))
+        self.assertTrue(torch.allclose(bank_2.anchor_prototypes["c1"], anchor_2_c1))
+
+    def test_adaptive_cluster_size_and_high_conf_bypass_many_classes(self) -> None:
+        # Simulate C=30 classes with ~10 samples/class (Banking77-like regime).
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=30, samples_per_class=10, dim=64, noise=0.03, seed=55
+        )
+        cfg = BloomConfig(
+            tau_sim=0.72,
+            tau_min=0.45,
+            tau_margin=0.05,
+            min_cluster_size=5,
+            max_rounds=4,
+            adaptive_cluster_size=True,
+            high_conf_bypass=True,
+            use_secondary_probe=False,
+            audit_sample_size=6,
+        )
+        res = BloomEngine(cfg).run(
+            embs, sids, seeds, auditor=OracleAuditor(gt, sample_size=6, seed=55)
+        )
+        self.assertGreater(res["coverage"], 0.60)
+
+        # Direct test of high_conf_bypass rescuing a confident sample inside a mixed cluster.
+        clusterer = BloomClusterer(min_cluster_size=5, rho=0.8, seed=42)
+        c0 = l2_normalize_fp32(torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 6))
+        cand_preds = torch.tensor([0, 0, 0, 1, 1, 1], dtype=torch.int64)
+        cand_confs = torch.tensor([0.96, 0.72, 0.72, 0.72, 0.72, 0.72], dtype=torch.float32)
+        cand_margins = torch.tensor([0.30, 0.05, 0.05, 0.05, 0.05, 0.05], dtype=torch.float32)
+        cand_agreements = torch.tensor([1.0, 0.5, 0.5, 0.5, 0.5, 0.5], dtype=torch.float32)
+        bypass_res = clusterer.filter_candidates(
+            c0,
+            cand_preds,
+            cand_confs,
+            num_classes=2,
+            high_conf_threshold=0.85,
+            candidate_margins=cand_margins,
+            candidate_agreements=cand_agreements,
+            bypass_conf_threshold=0.90,
+            bypass_margin_threshold=0.10,
+            agreement_threshold=0.75,
+            high_conf_bypass=True,
+        )
+        self.assertTrue(bool(bypass_res.accepted_mask[0].item()))
+        self.assertEqual(int(bypass_res.accepted_mask.sum().item()), 1)
+
+    def test_adaptive_probe_weight_and_evaluator_selective_metrics(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=8, dim=16, noise=0.05, seed=77
+        )
+        # Provide 5 seeds per class so adaptive_probe_weight reaches probe_weight_max.
+        rich_seeds = {
+            f"c{c}_s{j}": [f"class_{c}"] for c in range(3) for j in range(5)
+        }
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, rich_seeds)
+        assignments = {
+            sid: LabelAssignment(
+                sid,
+                list(rich_seeds[sid]) if sid in rich_seeds else [],
+                "seed" if sid in rich_seeds else "init",
+                0,
+                1.0 if sid in rich_seeds else 0.0,
+                "seed" if sid in rich_seeds else "unknown",
+            )
+            for sid in sids
+        }
+        pool_idx = [i for i, sid in enumerate(sids) if sid not in rich_seeds]
+        labeled_idx = [i for i, sid in enumerate(sids) if sid in rich_seeds]
+
+        cfg_fixed = BloomConfig(
+            use_secondary_probe=True,
+            probe_weight=0.20,
+            probe_weight_max=0.65,
+            adaptive_probe_weight=False,
+        )
+        cfg_adaptive = BloomConfig(
+            use_secondary_probe=True,
+            probe_weight=0.20,
+            probe_weight_max=0.65,
+            adaptive_probe_weight=True,
+        )
+        scores_fixed = BloomEngine(cfg_fixed)._score_pool(
+            bank, embs, pool_idx, labeled_idx, sids, assignments
+        )
+        scores_adaptive = BloomEngine(cfg_adaptive)._score_pool(
+            bank, embs, pool_idx, labeled_idx, sids, assignments
+        )
+        self.assertGreater(float((scores_fixed - scores_adaptive).abs().max().item()), 1e-3)
+
+        # Evaluator selective_risk & effective_auto_yield checks.
+        eval_assigns = {
+            "s0": LabelAssignment("s0", ["a"], "auto", 1, 0.9, "auto"),
+            "s1": LabelAssignment("s1", ["b"], "auto", 1, 0.9, "auto"),  # wrong
+            "s2": LabelAssignment("s2", ["b"], "seed", 0, 1.0, "seed"),
+            "s3": LabelAssignment("s3", [], "init", 0, 0.0, "unknown"),
+        }
+        eval_gt = {"s0": ["a"], "s1": ["a"], "s2": ["b"], "s3": ["b"]}
+        metrics = evaluate_predictions(eval_assigns, eval_gt)
+        self.assertAlmostEqual(metrics["auto_accuracy"], 0.5, places=6)
+        self.assertAlmostEqual(metrics["selective_risk"], 0.5, places=6)
+        self.assertAlmostEqual(metrics["effective_auto_yield"], 0.25, places=6)
 
 
 if __name__ == "__main__":

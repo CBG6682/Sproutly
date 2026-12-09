@@ -1,3 +1,11 @@
+ensemble_defaults:
+  vision:
+    - "vit_small_patch14_dinov2.lvd142m"
+    - "vit_base_patch16_clip_224.openai"
+  text:
+    - "sentence-transformers/all-MiniLM-L6-v2"
+    - "intfloat/multilingual-e5-small"
+
 vision:
   synthetic:
     name: "TinySyntheticViT"
@@ -7,36 +15,27 @@ vision:
     embed_dim: 64
     depth: 2
     num_heads: 4
-    supports_lora: true
   tiny:
     - name: "mobilenetv3_small_100"
       pool_mode: "avg"
-      supports_lora: false
     - name: "resnet18"
       pool_mode: "avg"
-      supports_lora: false
     - name: "vit_tiny_patch16_224"
       pool_mode: "token"
-      supports_lora: true
   small:
     - name: "vit_small_patch14_dinov2.lvd142m"
       pool_mode: "token"
-      supports_lora: true
   base:
     - name: "vit_base_patch14_dinov2.lvd142m"
       pool_mode: "token"
-      supports_lora: true
     - name: "vit_base_patch16_clip_224.openai"
       pool_mode: "token"
-      supports_lora: true
       zero_shot: true
   large:
     - name: "vit_large_patch14_dinov2.lvd142m"
       pool_mode: "token"
-      supports_lora: true
     - name: "vit_base_patch16_siglip_224"
       pool_mode: "token"
-      supports_lora: true
       zero_shot: true
 
 text:
@@ -47,53 +46,35 @@ text:
     depth: 2
     num_heads: 4
     max_length: 64
-    supports_lora: true
   tfidf_svd:
     name: "TfidfSvdTextBackbone"
     max_features: 5000
     n_components: 128
-    supports_lora: false
   tiny:
     - name: "sentence-transformers/all-MiniLM-L6-v2"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: false
     - name: "distilbert-base-multilingual-cased"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: true
   small:
     - name: "intfloat/multilingual-e5-small"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: false
     - name: "keepitreal/vietnamese-sbert"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: false
   base:
     - name: "intfloat/multilingual-e5-base"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: false
     - name: "xlm-roberta-base"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: true
     - name: "vinai/phobert-base-v2"
       pooling: "mean"
       max_length: 256
-      supports_lora: true
-      mlm_capable: true
   large:
     - name: "BAAI/bge-m3"
       pooling: "cls"
       max_length: 512
-      supports_lora: true
-      mlm_capable: false

@@ -12,27 +12,6 @@ import torch.nn.functional as F
 
 from Sproutly.Core.registry import register_component
 
-_CNN_MODEL_PREFIXES = (
-    "resnet",
-    "mobilenet",
-    "convnext",
-    "efficientnet",
-    "vgg",
-    "densenet",
-    "regnet",
-    "shufflenet",
-    "squeezenet",
-    "mnasnet",
-    "ghostnet",
-    "rexnet",
-    "hrnet",
-    "dla",
-    "csp",
-    "dpn",
-    "inception",
-    "xception",
-)
-
 
 class BaseVisionBackbone(nn.Module, ABC):
     """Abstract base class for vision feature extractors."""
@@ -40,7 +19,6 @@ class BaseVisionBackbone(nn.Module, ABC):
     embed_dim: int
     patch_size: int
     in_chans: int
-    supports_lora: bool
 
     @abstractmethod
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
@@ -137,15 +115,6 @@ class TimmVisionBackbone(BaseVisionBackbone):
                     inferred_chans = input_size[0]
         self.in_chans = int(inferred_chans if inferred_chans is not None else in_chans)
 
-        lower_name = model_name.lower()
-        is_cnn = any(prefix in lower_name for prefix in _CNN_MODEL_PREFIXES)
-        # Swin produces 4D NHWC feature maps incompatible with 3D patch-token SimMIM/MAE heads.
-        is_swin = "swin" in lower_name
-        has_vit_blocks = patch_embed is not None or any(
-            k in lower_name for k in ("vit", "dino", "clip", "siglip", "eva", "deit", "beit")
-        )
-        self.supports_lora = bool(has_vit_blocks and not is_cnn and not is_swin)
-
     def forward_features(
         self,
         pixel_values: torch.Tensor,
@@ -206,7 +175,7 @@ class TimmVisionBackbone(BaseVisionBackbone):
 
 
 class _ViTBlock(nn.Module):
-    """Minimal ViT encoder block using explicit Linear projections for LoRA compatibility."""
+    """Minimal ViT encoder block using explicit Linear projections."""
 
     def __init__(self, embed_dim: int, num_heads: int, mlp_ratio: float = 4.0) -> None:
         super().__init__()
@@ -273,7 +242,6 @@ class TinySyntheticViT(BaseVisionBackbone):
         self.patch_size = patch_size
         self.in_chans = in_chans
         self.embed_dim = embed_dim
-        self.supports_lora = True
 
         self.grid_size = image_size // patch_size
         self.num_patches = self.grid_size * self.grid_size

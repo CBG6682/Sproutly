@@ -76,9 +76,7 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertEqual(train_res["device"], "cpu")
             self.assertEqual(train_res["embeddings_shape"], (12, 64))
             self.assertEqual(train_res["embeddings_dtype"], "torch.float32")
-            self.assertTrue(train_res["adapt_result"]["checkpoint_verified"])
-            final_loss = train_res["adapt_result"]["train_result"]["final_loss"]
-            self.assertTrue(math.isfinite(final_loss))
+            self.assertTrue((out_dir / "bloom_history.json").exists())
 
             self.assertTrue((out_dir / "session.db").exists())
             self.assertTrue((out_dir / "infer_state.pt").exists())
@@ -157,7 +155,7 @@ class TestEndToEndSmoke(unittest.TestCase):
             )
             self.assertEqual(train_res["task"], "text_cls")
             self.assertEqual(train_res["embeddings_shape"], (12, 64))
-            self.assertTrue(train_res["adapt_result"]["checkpoint_verified"])
+            self.assertTrue((out_dir / "bloom_history.json").exists())
             self.assertTrue(Path(train_res["exported_path"]).exists())
 
             # Build ground truth JSON matching smoke dataset and evaluate saved session.db
@@ -304,7 +302,7 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("[train] task=text_cls", proc.stdout)
 
-    def test_dataset_seed_sampling_and_peft_warning_and_config_split(self) -> None:
+    def test_dataset_seed_sampling_and_config_parsing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             img_dir = root / "img_data"
@@ -326,34 +324,25 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertEqual(len(seeds_k1), 2)
             self.assertEqual(len(gt_k1), 8)
 
-            # Separate Bloom and Adapt config parsing auto-fills missing sections cleanly.
-            bloom_cfg, adapt_cfg = _parse_configs(
+            # BloomConfig parsing auto-fills missing sections and applies overrides cleanly.
+            bloom_cfg = _parse_configs(
                 {"bloom": {"max_rounds": 4}},
-                adapt_config_dict={"training": {"epochs": 2}},
                 seed=11,
+                ensemble_mode="vote",
+                ensemble_temperature=0.25,
             )
             self.assertEqual(bloom_cfg.max_rounds, 4)
             self.assertEqual(bloom_cfg.seed, 11)
-            self.assertEqual(adapt_cfg.training.epochs, 2)
-            self.assertEqual(adapt_cfg.training.seed, 11)
+            self.assertEqual(bloom_cfg.ensemble_mode, "vote")
+            self.assertAlmostEqual(bloom_cfg.ensemble_temperature, 0.25)
 
-            # Requesting --adapt + LoRA when peft is missing emits a clear UserWarning.
-            with patch("Sproutly.cli._has_package", return_value=False):
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    run_train_pipeline(
-                        task_name="image_cls",
-                        adapt=True,
-                        use_lora=True,
-                        run_bloom=True,
-                        output_dir=root / "warn_out",
-                        db_name="custom_session.db",
-                        smoke_test=True,
-                    )
-                self.assertTrue(
-                    any("peft" in str(w.message).lower() for w in caught),
-                    "Expected UserWarning when --adapt/--use-lora is enabled without peft.",
-                )
+            run_train_pipeline(
+                task_name="image_cls",
+                run_bloom=True,
+                output_dir=root / "warn_out",
+                db_name="custom_session.db",
+                smoke_test=True,
+            )
             self.assertTrue((root / "warn_out" / "custom_session.db").exists())
 
             # Eval and export can resolve --db-name inside a directory path.
@@ -383,142 +372,88 @@ class TestEndToEndSmoke(unittest.TestCase):
             )
             self.assertTrue(exported.exists())
 
-    def test_peft_lora_save_and_infer_pipeline_and_key_mismatch(self) -> None:
-        class _MockPeftModel(torch.nn.Module):
-            def __init__(self, base: torch.nn.Module, delta: float = 2.5) -> None:
-                super().__init__()
-                self.base_model = base
-                self.peft_config = {"default": {"r": 4}}
-                self.delta = delta
-
-            def state_dict(self, *args: object, **kwargs: object) -> dict[str, torch.Tensor]:
-                raw = self.base_model.state_dict()
-                out = {f"base_model.model.{k}": v for k, v in raw.items()}
-                out["base_model.model.proj.lora_A.weight"] = torch.ones((4, 4))
-                return out
-
-            def merge_and_unload(self) -> torch.nn.Module:
-                with torch.no_grad():
-                    for param in self.base_model.parameters():
-                        param.add_(self.delta)
-                return self.base_model
-
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
-                return self.base_model(x)
-
+    def test_multi_backbone_ensemble_train_eval_infer_export_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            base = TinySyntheticViT(image_size=32)
-            orig_first_param = next(base.parameters()).detach().clone()
-            mock_peft = _MockPeftModel(base, delta=1.5)
-
-            sample = SampleRecord(id="s0", uri_or_text=str(root / "s0.png"), modality="image", split="train")
-            img_path = root / "s0.png"
-            Image.new("RGB", (32, 32), color=(120, 40, 200)).save(img_path)
-            infer_csv = root / "infer.csv"
-            with infer_csv.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["id", "text"])
-                writer.writerow(["q0", str(img_path)])
-
-            # Compute reference embedding from a merged copy of mock_peft so inference must match merged LoRA weights.
-            import copy as _copy
-
-            merged_ref = _copy.deepcopy(mock_peft).merge_and_unload()
-            ref_task = ImageClassificationTask(
-                backbone=merged_ref,  # type: ignore[arg-type]
-                backbone_name="TinySyntheticViT",
-                image_size=(32, 32),
-                device="cpu",
-                amp_dtype="fp32",
-            )
-            emb, _ = ref_task.featurize([sample], use_cache=False)
-            assigns = {
-                "s0": LabelAssignment(
-                    sample_id="s0",
-                    labels=["cls_a"],
-                    source="seed",
-                    round_idx=0,
-                    confidence=1.0,
-                    status="seed",
+            for mode in ("softmax", "vote", "concat"):
+                out_dir = root / f"vis_{mode}"
+                infer_dir = root / f"vis_infer_{mode}"
+                export_dir = root / f"vis_export_{mode}"
+                train_res = train_main(
+                    [
+                        "--smoke-test",
+                        "--task",
+                        "image_cls",
+                        "--backbones",
+                        "TinySyntheticViT,TinySyntheticViT",
+                        "--ensemble-mode",
+                        mode,
+                        "--ensemble-temperature",
+                        "0.12",
+                        "--output-dir",
+                        str(out_dir),
+                    ]
                 )
-            }
+                self.assertEqual(train_res["n_backbones"], 2)
+                self.assertEqual(train_res["ensemble_mode"], mode)
+                self.assertEqual(train_res["embeddings_shape"], (12, 144))
 
-            state_dir = root / "merged_state"
-            state_file, meta_file = save_inference_state(
-                state_dir,
-                task_name="image_cls",
-                backbone_name="TinySyntheticViT",
-                label_mode=LabelMode.SINGLE_LABEL,
-                embeddings=emb,
-                sample_ids=["s0"],
-                assignments=assigns,
-                bloom_cfg=BloomConfig(tau_sim=0.95, tau_min=0.4, tau_max=0.98, tau_margin=0.0),
-                backbone=mock_peft,
-            )
-            # Original mock PeftModel base weights must remain untouched.
-            self.assertTrue(torch.allclose(next(base.parameters()), orig_first_param))
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            self.assertTrue(meta["adapter_merged"])
+                meta = json.loads((out_dir / "infer_meta.json").read_text(encoding="utf-8"))
+                self.assertEqual(meta["n_backbones"], 2)
+                self.assertEqual(meta["ensemble_mode"], mode)
+                self.assertEqual(meta["per_backbone_dims"], [64, 80])
 
-            # Verify run_infer_pipeline loads the merged weights and reaches cosine sim >= 0.95.
-            res = run_infer_pipeline(
-                state_path=state_file,
-                data_path=infer_csv,
-                output_dir=root / "infer_out",
-                device="cpu",
-            )
-            self.assertEqual(res["num_samples"], 1)
-            self.assertEqual(res["accepted_count"], 1)
+                img_folder = root / f"new_imgs_{mode}" / "unlabeled"
+                img_folder.mkdir(parents=True, exist_ok=True)
+                for i in range(4):
+                    color = (230, 230, 230) if i < 2 else (20, 20, 20)
+                    Image.new("RGB", (32, 32), color=color).save(img_folder / f"s_{i}.png")
 
-            # Verify adapter_dir fallback via LoRAManager.save_adapter/load_adapter when merge_and_unload is absent.
-            class _AdapterOnlyPeft(torch.nn.Module):
-                def __init__(self, inner: torch.nn.Module) -> None:
-                    super().__init__()
-                    self.inner = inner
-                    self.peft_config = {"default": {"r": 4}}
-
-                def get_base_model(self) -> torch.nn.Module:
-                    return self.inner
-
-                def save_pretrained(self, save_dir: str) -> None:
-                    Path(save_dir).mkdir(parents=True, exist_ok=True)
-                    (Path(save_dir) / "adapter_config.json").write_text("{}", encoding="utf-8")
-
-            adapter_only = _AdapterOnlyPeft(TinySyntheticViT(image_size=32))
-            adapter_state_dir = root / "adapter_state"
-            _, adapter_meta_file = save_inference_state(
-                adapter_state_dir,
-                task_name="image_cls",
-                backbone_name="TinySyntheticViT",
-                label_mode=LabelMode.SINGLE_LABEL,
-                embeddings=emb,
-                sample_ids=["s0"],
-                assignments=assigns,
-                bloom_cfg=BloomConfig(tau_sim=0.6, tau_min=0.4, tau_margin=0.0),
-                backbone=adapter_only,
-            )
-            adapter_meta = json.loads(adapter_meta_file.read_text(encoding="utf-8"))
-            self.assertEqual(adapter_meta["adapter_dir"], "adapter")
-            self.assertTrue((adapter_state_dir / "adapter" / "adapter_config.json").exists())
-
-            with patch("Sproutly.cli.LoRAManager.load_adapter", side_effect=lambda m, d: m) as spy_load:
-                run_infer_pipeline(
-                    state_path=adapter_state_dir,
-                    data_path=infer_csv,
-                    output_dir=root / "infer_adapter_out",
-                    device="cpu",
+                infer_res = infer_main(
+                    [
+                        "--state-path",
+                        str(out_dir / "infer_state.pt"),
+                        "--data",
+                        str(root / f"new_imgs_{mode}"),
+                        "--output-dir",
+                        str(infer_dir),
+                    ]
                 )
-                self.assertEqual(spy_load.call_count, 1)
+                self.assertEqual(infer_res["num_samples"], 4)
+                self.assertTrue(Path(infer_res["exported_path"]).exists())
 
-            # Verify unmerged incompatible backbone state raises RuntimeError instead of silent zero-key load.
+                exported = run_export_pipeline(
+                    session_db=out_dir / "session.db",
+                    output_dir=export_dir,
+                    task_name="image_cls",
+                    fmt="jsonl",
+                )
+                self.assertTrue(exported.exists())
+
+            # Text multi-backbone ensemble E2E with vote mode.
+            txt_out = root / "txt_vote"
+            txt_res = train_main(
+                [
+                    "--smoke-test",
+                    "--task",
+                    "text_cls",
+                    "--backbones",
+                    "TinySyntheticTextEncoder,TinySyntheticTextEncoder",
+                    "--ensemble-mode",
+                    "vote",
+                    "--output-dir",
+                    str(txt_out),
+                ]
+            )
+            self.assertEqual(txt_res["n_backbones"], 2)
+            self.assertEqual(txt_res["ensemble_mode"], "vote")
+            self.assertEqual(txt_res["embeddings_shape"], (12, 144))
+
+            # Incompatible backbone state raises RuntimeError during single-backbone infer.
             bad_dir = root / "bad_state"
             bad_dir.mkdir(parents=True, exist_ok=True)
             torch.save(
-                {
-                    "proto::cls_a": emb[0],
-                    "backbone::base_model.model.patch_embed.weight": torch.ones((1,)),
-                },
+                {"proto::cat": torch.ones((1, 64)), "backbone::unexpected.only": torch.ones((2, 2))},
                 bad_dir / "infer_state.pt",
             )
             (bad_dir / "infer_meta.json").write_text(
@@ -526,18 +461,28 @@ class TestEndToEndSmoke(unittest.TestCase):
                     {
                         "task": "image_cls",
                         "backbone_name": "TinySyntheticViT",
+                        "backbone_names": ["TinySyntheticViT"],
+                        "n_backbones": 1,
                         "label_mode": "single_label",
+                        "classes": ["cat"],
                         "tau_sim": 0.5,
-                        "tau_margin": 0.0,
+                        "tau_margin": 0.05,
                     }
                 ),
                 encoding="utf-8",
             )
+            bad_csv = root / "bad_infer.csv"
+            img_path = root / "bad_s0.png"
+            Image.new("RGB", (32, 32), color=(10, 20, 30)).save(img_path)
+            with bad_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "text"])
+                writer.writerow(["s0", str(img_path)])
             with self.assertRaises(RuntimeError):
                 run_infer_pipeline(
-                    state_path=bad_dir,
-                    data_path=infer_csv,
-                    output_dir=root / "infer_bad_out",
+                    state_path=bad_dir / "infer_state.pt",
+                    data_path=bad_csv,
+                    output_dir=root / "bad_out",
                     device="cpu",
                 )
 
@@ -594,75 +539,34 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertNotIn("TinySynthetic", _resolve_default_backbone("image_cls", smoke_test=False))
             self.assertNotIn("TinySynthetic", _resolve_default_backbone("text_cls", smoke_test=False))
 
-            # run_train_pipeline forwards seed_labels into task.adapt().
-            captured_seeds: list[object] = []
-            from Sproutly.Tasks.image_cls import ImageClassificationTask
-
-            orig_adapt = ImageClassificationTask.adapt
-
-            def _spy_adapt(self_task: ImageClassificationTask, *args: object, **kwargs: object) -> dict[str, object]:
-                captured_seeds.append(kwargs.get("seed_labels"))
-                return orig_adapt(self_task, *args, **kwargs)  # type: ignore[arg-type]
-
-            with patch.object(ImageClassificationTask, "adapt", _spy_adapt):
-                run_train_pipeline(
-                    task_name="image_cls",
-                    adapt=True,
-                    use_lora=False,
-                    run_bloom=False,
-                    output_dir=root / "adapt_seed_check",
-                    smoke_test=True,
-                )
-            self.assertEqual(len(captured_seeds), 1)
-            self.assertIsInstance(captured_seeds[0], dict)
-            self.assertGreater(len(captured_seeds[0]), 0)  # type: ignore[arg-type]
-
     def test_train_and_infer_hyperparameter_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             train_out = root / "train_override"
             infer_out = root / "infer_override"
 
-            captured_adapt_cfg: list[object] = []
-            captured_train_bs: list[int] = []
-            orig_adapt = ImageClassificationTask.adapt
-
-            def _spy_adapt(self_task: ImageClassificationTask, *args: object, **kwargs: object) -> dict[str, object]:
-                captured_adapt_cfg.append(kwargs.get("adapt_cfg"))
-                captured_train_bs.append(int(self_task.batch_size))
-                return orig_adapt(self_task, *args, **kwargs)  # type: ignore[arg-type]
-
-            with patch.object(ImageClassificationTask, "adapt", _spy_adapt):
-                train_res = train_main(
-                    [
-                        "--task",
-                        "image_cls",
-                        "--smoke-test",
-                        "--output-dir",
-                        str(train_out),
-                        "--batch-size",
-                        "4",
-                        "--image-size",
-                        "32",
-                        "--adapt-epochs",
-                        "1",
-                        "--lora-rank",
-                        "4",
-                        "--lora-alpha",
-                        "8",
-                        "--lr",
-                        "0.0002",
-                    ]
-                )
+            train_res = train_main(
+                [
+                    "--task",
+                    "image_cls",
+                    "--smoke-test",
+                    "--output-dir",
+                    str(train_out),
+                    "--batch-size",
+                    "4",
+                    "--image-size",
+                    "32",
+                    "--max-rounds",
+                    "3",
+                    "--ensemble-mode",
+                    "vote",
+                    "--ensemble-temperature",
+                    "0.20",
+                ]
+            )
 
             self.assertEqual(train_res["task"], "image_cls")
-            self.assertEqual(captured_train_bs, [4])
-            adapt_cfg = captured_adapt_cfg[0]
-            self.assertEqual(adapt_cfg.training.batch_size, 4)  # type: ignore[attr-defined]
-            self.assertEqual(adapt_cfg.training.epochs, 1)  # type: ignore[attr-defined]
-            self.assertEqual(adapt_cfg.lora.rank, 4)  # type: ignore[attr-defined]
-            self.assertEqual(adapt_cfg.lora.alpha, 8)  # type: ignore[attr-defined]
-            self.assertAlmostEqual(adapt_cfg.training.lr, 0.0002)  # type: ignore[attr-defined]
+            self.assertEqual(train_res["ensemble_mode"], "vote")
 
             infer_res = infer_main(
                 [
@@ -713,7 +617,6 @@ class TestEndToEndSmoke(unittest.TestCase):
                         "TinySyntheticViT",
                         "--seeds-per-class",
                         "1",
-                        "--no-adapt",
                         "--sample-fraction",
                         "0.5",
                         "--batch-size",
@@ -762,7 +665,7 @@ class TestEndToEndSmoke(unittest.TestCase):
                     captured["upload_kwargs"] = kwargs
                     return {"pushed_remote": True, "repo_id": "user/repo", "path_in_repo": kwargs.get("path_in_repo")}
 
-            with patch("Sproutly.cli.AdapterHub", _FakeHub):
+            with patch("Sproutly.cli.HFHubManager", _FakeHub):
                 out = run_hub_push_pipeline(
                     source_dir=src_dir,
                     repo_id="user/repo",
@@ -786,185 +689,9 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertEqual(captured["upload_kwargs"]["commit_message"], "Upload test")  # type: ignore[index]
             self.assertIn("checkpoints/*", captured["upload_kwargs"]["ignore_patterns"])  # type: ignore[index]
 
-    def test_save_inference_state_always_persists_adapter_and_handles_unpicklable_tokenizer(self) -> None:
-        class _UnpicklableTokenizer:
-            def __deepcopy__(self, memo: object) -> object:
-                raise TypeError("cannot pickle Rust fast tokenizer")
-
-        class _PeftWithMergeAndSave(torch.nn.Module):
-            def __init__(self, base: torch.nn.Module) -> None:
-                super().__init__()
-                self.base_model = base
-                self.peft_config = {"default": {"r": 4}}
-
-            def get_base_model(self) -> torch.nn.Module:
-                return self.base_model
-
-            def merge_and_unload(self) -> torch.nn.Module:
-                return self.base_model
-
-            def save_pretrained(self, save_dir: str) -> None:
-                out = Path(save_dir)
-                out.mkdir(parents=True, exist_ok=True)
-                (out / "adapter_config.json").write_text('{"r": 4}', encoding="utf-8")
-
-            def forward(self, x: torch.Tensor) -> torch.Tensor:
-                return self.base_model(x)
-
+    def test_filtered_dataset_load_and_fallback_with_hf_hub_manager(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            base = TinySyntheticViT(image_size=32)
-            tok_sentinel = _UnpicklableTokenizer()
-            seg_sentinel = _UnpicklableTokenizer()
-            base.tokenizer = tok_sentinel  # type: ignore[attr-defined]
-            base.word_segmenter = seg_sentinel  # type: ignore[attr-defined]
-            peft_mod = _PeftWithMergeAndSave(base)
-
-            emb = torch.nn.functional.normalize(torch.randn(1, 64), dim=-1)
-            assigns = {
-                "s0": LabelAssignment(
-                    sample_id="s0",
-                    labels=["cls_a"],
-                    source="seed",
-                    round_idx=0,
-                    confidence=1.0,
-                    status="seed",
-                )
-            }
-            state_dir = root / "merged_and_saved"
-            _, meta_file = save_inference_state(
-                state_dir,
-                task_name="image_cls",
-                backbone_name="TinySyntheticViT",
-                label_mode=LabelMode.SINGLE_LABEL,
-                embeddings=emb,
-                sample_ids=["s0"],
-                assignments=assigns,
-                bloom_cfg=BloomConfig(),
-                backbone=peft_mod,
-            )
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            self.assertTrue(meta["adapter_merged"])
-            self.assertEqual(meta["adapter_dir"], "adapter")
-            self.assertTrue((state_dir / "adapter" / "adapter_config.json").is_file())
-            self.assertIs(base.tokenizer, tok_sentinel)  # type: ignore[attr-defined]
-            self.assertIs(base.word_segmenter, seg_sentinel)  # type: ignore[attr-defined]
-
-    def test_pretrained_lora_reuse_and_fallback_and_filtered_dataset_flow(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            img_dir = root / "raw_imgs"
-            for cls_name in ("cat", "dog"):
-                cdir = img_dir / cls_name
-                cdir.mkdir(parents=True, exist_ok=True)
-                for idx in range(3):
-                    color = (220, 40, 40) if cls_name == "cat" else (40, 40, 220)
-                    Image.new("RGB", (32, 32), color=color).save(cdir / f"{cls_name}_{idx}.png")
-
-            # 1) Pretrained LoRA exists on HF Hub -> loads adapter, skips task.adapt(), exports filtered_dataset.
-            class _FakePretrainedHub:
-                def __init__(self, *args: object, **kwargs: object) -> None:
-                    self.repo_type = kwargs.get("repo_type", "model")
-
-                def has_remote_path(self, path_in_repo: str, *, required_files: tuple[str, ...] = ()) -> bool:
-                    return path_in_repo == "runs/demo/adapter" and "adapter_config.json" in required_files
-
-                def download_artifacts(
-                    self,
-                    path_in_repo: str,
-                    target_dir: str | Path,
-                    *,
-                    required_files: tuple[str, ...] = (),
-                    missing_ok: bool = False,
-                ) -> Path:
-                    out = Path(target_dir)
-                    out.mkdir(parents=True, exist_ok=True)
-                    (out / "adapter_config.json").write_text('{"r": 4}', encoding="utf-8")
-                    return out
-
-            with (
-                patch("Sproutly.cli._has_package", return_value=True),
-                patch("Sproutly.cli.AdapterHub", _FakePretrainedHub),
-                patch("Sproutly.cli.LoRAManager.load_adapter", side_effect=lambda m, d: m) as mock_load,
-                patch.object(ImageClassificationTask, "adapt", side_effect=AssertionError("adapt must be skipped")),
-            ):
-                res = train_main(
-                    [
-                        "--task",
-                        "image_cls",
-                        "--data",
-                        str(img_dir),
-                        "--backbone",
-                        "TinySyntheticViT",
-                        "--seeds-per-class",
-                        "1",
-                        "--adapt",
-                        "--use-pretrained-lora",
-                        "--hf-repo-id",
-                        "user/model-repo",
-                        "--hf-path-in-repo",
-                        "runs/demo",
-                        "--amp-dtype",
-                        "fp32",
-                        "--filtered-min-confidence",
-                        "0.1",
-                        "--output-dir",
-                        str(root / "reused_out"),
-                    ]
-                )
-            self.assertEqual(mock_load.call_count, 1)
-            self.assertTrue(res["adapt_result"]["reused_pretrained"])
-            self.assertTrue(res["adapt_result"]["adapted"])
-            filtered_info = res["filtered_dataset"]
-            self.assertIsNotNone(filtered_info)
-            self.assertTrue(Path(filtered_info["jsonl_path"]).is_file())
-            self.assertGreater(filtered_info["filtered_count"], 0)
-
-            # 2) Pretrained LoRA missing on HF Hub -> warns and falls back to task.adapt() without redundant featurize().
-            class _MissingHub:
-                def __init__(self, *args: object, **kwargs: object) -> None:
-                    pass
-
-                def has_remote_path(self, *args: object, **kwargs: object) -> bool:
-                    return False
-
-            featurize_calls = 0
-            orig_featurize = ImageClassificationTask.featurize
-
-            def _counting_featurize(
-                self_task: ImageClassificationTask, *args: object, **kwargs: object
-            ) -> tuple[torch.Tensor, list[str]]:
-                nonlocal featurize_calls
-                featurize_calls += 1
-                return orig_featurize(self_task, *args, **kwargs)  # type: ignore[arg-type]
-
-            with (
-                patch("Sproutly.cli._has_package", return_value=True),
-                patch("Sproutly.cli.AdapterHub", _MissingHub),
-                patch("Sproutly.Models.lora_adapter.LoRAManager.apply_lora", side_effect=lambda m, **kw: m),
-                patch.object(ImageClassificationTask, "featurize", _counting_featurize),
-                warnings.catch_warnings(record=True) as caught,
-            ):
-                warnings.simplefilter("always")
-                fb_res = run_train_pipeline(
-                    task_name="image_cls",
-                    data_path=img_dir,
-                    backbone_name="TinySyntheticViT",
-                    seeds_per_class=1,
-                    adapt=True,
-                    use_lora=True,
-                    use_pretrained_lora=True,
-                    hf_repo_id="user/model-repo",
-                    hf_path_in_repo="runs/missing",
-                    amp_dtype="fp32",
-                    output_dir=root / "fallback_out",
-                )
-            self.assertTrue(any("pretrained lora" in str(w.message).lower() for w in caught))
-            self.assertFalse(fb_res["adapt_result"].get("reused_pretrained", False))
-            # featurize is called inside adapt() (before/after), NOT a redundant extra time in cli.py.
-            self.assertEqual(featurize_calls, 2)
-
-            # 3) use_filtered_dataset=True loads from HF dataset repo without sample_fraction, and falls back when absent.
             filtered_samples = [
                 SampleRecord(id="flt_0", uri_or_text="alpha positive text", modality="text"),
                 SampleRecord(id="flt_1", uri_or_text="alpha second text", modality="text"),
@@ -986,7 +713,7 @@ class TestEndToEndSmoke(unittest.TestCase):
                     return self.repo_type == "dataset" and subset == "text_cls" and split == "train"
 
             with (
-                patch("Sproutly.cli.AdapterHub", _FilteredDatasetHub),
+                patch("Sproutly.cli.HFHubManager", _FilteredDatasetHub),
                 patch("Sproutly.cli.import_hf_dataset", return_value=(filtered_samples, filtered_labels)) as mock_imp,
                 patch("Sproutly.cli.get_hf_token", return_value="hf_test_secret"),
             ):
@@ -998,7 +725,6 @@ class TestEndToEndSmoke(unittest.TestCase):
                         "TinySyntheticTextEncoder",
                         "--seeds-per-class",
                         "1",
-                        "--no-adapt",
                         "--use-filtered-dataset",
                         "--hf-dataset-repo-id",
                         "user/ds-repo",
@@ -1035,7 +761,7 @@ class TestEndToEndSmoke(unittest.TestCase):
                     return False
 
             with (
-                patch("Sproutly.cli.AdapterHub", _MissingDatasetHub),
+                patch("Sproutly.cli.HFHubManager", _MissingDatasetHub),
                 warnings.catch_warnings(record=True) as ds_warn,
             ):
                 warnings.simplefilter("always")
@@ -1044,7 +770,6 @@ class TestEndToEndSmoke(unittest.TestCase):
                     data_path=local_csv,
                     backbone_name="TinySyntheticTextEncoder",
                     seeds_per_class=1,
-                    adapt=False,
                     use_filtered_dataset=True,
                     hf_dataset_repo_id="user/ds-repo",
                     output_dir=root / "filtered_fb_out",
@@ -1074,7 +799,6 @@ class TestEndToEndSmoke(unittest.TestCase):
                 data_path=local_csv,
                 backbone_name="TinySyntheticTextEncoder",
                 seeds_per_class=1,
-                adapt=False,
                 output_dir=train_out,
                 assets_dir=assets_dir,
             )
@@ -1112,7 +836,7 @@ class TestEndToEndSmoke(unittest.TestCase):
             contents = {r["sample_id"]: r["content"] for r in captured_records[0]}
             self.assertEqual(contents["doc_0"], "sproutly real alpha content")
 
-            # run_hub_push_dataset_pipeline forwards args to AdapterHub(repo_type="dataset").push_filtered_dataset.
+            # run_hub_push_dataset_pipeline forwards args to HFHubManager(repo_type="dataset").push_filtered_dataset.
             captured_push: dict[str, object] = {}
 
             class _FakeDatasetHub:
@@ -1130,7 +854,7 @@ class TestEndToEndSmoke(unittest.TestCase):
                         "num_rows": 4,
                     }
 
-            with patch("Sproutly.cli.AdapterHub", _FakeDatasetHub):
+            with patch("Sproutly.cli.HFHubManager", _FakeDatasetHub):
                 push_res = run_hub_push_dataset_pipeline(
                     source_dir=train_out / "filtered_dataset",
                     repo_id="user/ds-repo",
@@ -1148,7 +872,7 @@ class TestEndToEndSmoke(unittest.TestCase):
             self.assertTrue(captured_push["push_kwargs"]["private"])  # type: ignore[index]
 
             # Verify CLI command `hub-push-dataset` routes to run_hub_push_dataset_pipeline.
-            with patch("Sproutly.cli.AdapterHub", _FakeDatasetHub):
+            with patch("Sproutly.cli.HFHubManager", _FakeDatasetHub):
                 cli_args = [
                     "hub-push-dataset",
                     "--source-dir",

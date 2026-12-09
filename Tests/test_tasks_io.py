@@ -1,9 +1,8 @@
-"""Unit tests for TaskPlugins, AdapterHub, Visualization, and package exports."""
+"""Unit tests for TaskPlugins, HFHubManager, Visualization, and package exports."""
 
 from __future__ import annotations
 
 import json
-import math
 import sys
 import tempfile
 import types
@@ -12,25 +11,26 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import pandas as pd
 import torch
 
 import Sproutly.Engine as EnginePkg
 import Sproutly.Tasks as TasksPkg
 import Sproutly.Utils as UtilsPkg
-from Sproutly.Core.cache import EmbeddingCache, compute_adapter_fingerprint, compute_dataset_hash
+from Sproutly.Core.cache import EmbeddingCache
 from Sproutly.Core.hardware import HardwareProfile
 from Sproutly.Core.registry import REGISTRY
-from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelAssignment, LabelMode, SampleRecord
+from Sproutly.Core.schemas import BloomConfig, LabelAssignment, LabelMode, SampleRecord
 from Sproutly.Data import export_predictions, import_hf_dataset, import_tabular
 from Sproutly.Data.exporters import export_filtered_dataset
 from Sproutly.Engine import InteractiveCallbackAuditor, OracleAuditor
-from Sproutly.Models.vision_backbone import TimmVisionBackbone
+from Sproutly.Models.text_backbone import TinySyntheticTextEncoder
+from Sproutly.Models.vision_backbone import TimmVisionBackbone, TinySyntheticViT
 from Sproutly.Tasks import ImageClassificationTask, TaskPlugin, TextClassificationTask
 from Sproutly.Utils import (
-    AdapterHub,
+    HFHubManager,
     plot_benchmark_comparison,
+    plot_bloom_curves,
     plot_embedding_projection,
     plot_prediction_cases,
     plot_training_curves,
@@ -71,12 +71,15 @@ def _make_synthetic_text_samples(n_per_class: int = 4) -> tuple[list[SampleRecor
 class TestExportsAndRegistry(unittest.TestCase):
     def test_package_exports_and_registry(self) -> None:
         self.assertTrue(hasattr(EnginePkg, "BloomEngine"))
-        self.assertTrue(hasattr(EnginePkg, "AdaptGuard"))
-        self.assertTrue(hasattr(EnginePkg, "LoRAAdaptTrainer"))
+        self.assertFalse(hasattr(EnginePkg, "AdaptGuard"))
+        self.assertFalse(hasattr(EnginePkg, "LoRAAdaptTrainer"))
         self.assertTrue(hasattr(EnginePkg, "evaluate_predictions"))
-        self.assertTrue(hasattr(UtilsPkg, "AdapterHub"))
+        self.assertTrue(hasattr(UtilsPkg, "HFHubManager"))
+        self.assertFalse(hasattr(UtilsPkg, "AdapterHub"))
         self.assertTrue(hasattr(UtilsPkg, "plot_training_curves"))
+        self.assertTrue(hasattr(UtilsPkg, "plot_bloom_curves"))
         self.assertTrue(hasattr(TasksPkg, "TaskPlugin"))
+        self.assertFalse(hasattr(TaskPlugin, "adapt"))
         self.assertIs(REGISTRY.get("task", "image_cls"), ImageClassificationTask)
         self.assertIs(REGISTRY.get("task", "text_cls"), TextClassificationTask)
 
@@ -120,19 +123,6 @@ class TestTaskPlugins(unittest.TestCase):
             self.assertEqual(ids_cached, ids)
             self.assertTrue(torch.allclose(emb_cached, emb, atol=1e-6))
 
-            # Smoke adaptation without peft dependency
-            adapt_cfg = AdaptConfig()
-            adapt_cfg.training.epochs = 1
-            adapt_cfg.training.batch_size = 4
-            adapt_res = task.adapt(
-                samples,
-                adapt_cfg=adapt_cfg,
-                use_lora=False,
-                smoke_test=True,
-            )
-            self.assertIn("guard", adapt_res)
-            self.assertIn("train_result", adapt_res)
-
             # Propose via BloomEngine and export
             seeds = {"img_cat_0": ["cat"], "img_dog_0": ["dog"]}
             bloom_cfg = BloomConfig(
@@ -171,17 +161,6 @@ class TestTaskPlugins(unittest.TestCase):
             self.assertEqual(emb.dtype, torch.float32)
             self.assertEqual(ids, [s.id for s in samples])
 
-            adapt_cfg = AdaptConfig()
-            adapt_cfg.training.epochs = 1
-            adapt_cfg.training.batch_size = 4
-            adapt_res = task.adapt(
-                samples,
-                adapt_cfg=adapt_cfg,
-                use_lora=False,
-                smoke_test=True,
-            )
-            self.assertIsNotNone(adapt_res["guard"])
-
             # Multi-label propose & export
             ml_task = TextClassificationTask(label_mode=LabelMode.MULTI_LABEL, max_length=32)
             ml_gt = {s.id: gt[s.id] for s in samples}
@@ -199,137 +178,115 @@ class TestTaskPlugins(unittest.TestCase):
             out_csv = ml_task.export(samples, res["assignments"], tmp_path / "ml_out", fmt="csv")
             self.assertTrue(out_csv.is_file())
 
-    def test_adapt_guard_rollback_and_non_lora_fallback(self) -> None:
-        from Sproutly.Models import TinySyntheticTextEncoder
-
-        samples, _ = _make_synthetic_text_samples(3)
-        non_lora_backbone = TinySyntheticTextEncoder(max_length=32)
-        non_lora_backbone.supports_lora = False
-        text_task = TextClassificationTask(backbone=non_lora_backbone, max_length=32)
-        emb, ids = text_task.featurize(samples)
-        self.assertEqual(len(ids), len(samples))
-        self.assertEqual(emb.dtype, torch.float32)
-        adapt_res = text_task.adapt(samples, smoke_test=True)
-        self.assertFalse(adapt_res["adapted"])
-        self.assertFalse(adapt_res["rolled_back"])
-        self.assertIn("does not support LoRA", adapt_res["reason"])
-
-        # Force AdaptGuard failure to verify TaskPlugin rollback restores backbone
-        img_samples, images, _ = _make_synthetic_image_samples(3)
-        img_task = ImageClassificationTask(
-            backbone_name="TinySyntheticViT",
+    def test_image_ensemble_featurize_and_propose(self) -> None:
+        samples, images, gt = _make_synthetic_image_samples(n_per_class=4)
+        bb1 = TinySyntheticViT(image_size=32, embed_dim=32)
+        bb2 = TinySyntheticViT(image_size=32, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone_names=["synth_vit_32", "synth_vit_64"],
+            backbones=[bb1, bb2],
             image_size=(32, 32),
+            batch_size=4,
             synthetic_images=images,
         )
-        orig_backbone = img_task.backbone
-        cfg = AdaptConfig()
-        cfg.training.epochs = 1
-        cfg.training.batch_size = 3
-        cfg.guard.min_knn_stability = 1.1  # Impossible threshold to trigger guard rollback
-        res = img_task.adapt(img_samples, adapt_cfg=cfg, use_lora=False, smoke_test=True)
-        self.assertFalse(res["adapted"])
-        self.assertTrue(res["rolled_back"])
-        self.assertIn("guard", res)
-        self.assertIn("train_history", res)
-        self.assertIsNone(res["fingerprint"])
-        self.assertTrue(torch.allclose(res["after_embeddings"], res["before_embeddings"]))
-        for p_before, p_after in zip(orig_backbone.parameters(), img_task.backbone.parameters()):
-            self.assertTrue(torch.allclose(p_before, p_after))
+        info = task.schema_info()
+        self.assertEqual(info["backbone_names"], ["synth_vit_32", "synth_vit_64"])
 
-    def test_tsdae_adapt_smoke_and_normalized_payload(self) -> None:
-        samples, gt = _make_synthetic_text_samples(n_per_class=4)
-        task = TextClassificationTask(
-            backbone_name="TinySyntheticTextEncoder",
-            max_length=32,
-            batch_size=4,
+        empty_list, empty_ids = task.featurize_ensemble([])
+        self.assertEqual(len(empty_list), 2)
+        self.assertEqual(empty_list[0].shape, (0, 32))
+        self.assertEqual(empty_list[1].shape, (0, 64))
+        self.assertEqual(empty_ids, [])
+
+        emb_list, ids = task.featurize_ensemble(samples)
+        self.assertEqual(len(emb_list), 2)
+        self.assertEqual(emb_list[0].shape, (len(samples), 32))
+        self.assertEqual(emb_list[1].shape, (len(samples), 64))
+        for emb in emb_list:
+            self.assertEqual(emb.dtype, torch.float32)
+            norms = torch.linalg.norm(emb, dim=-1)
+            self.assertTrue(torch.allclose(norms, torch.ones_like(norms), atol=1e-5))
+
+        seeds = {"img_cat_0": ["cat"], "img_dog_0": ["dog"]}
+        bloom_cfg = BloomConfig(
+            max_rounds=2,
+            min_cluster_size=2,
+            tau_min=0.3,
+            tau_sim=0.50,
+            tau_margin=0.01,
+            ensemble_mode="softmax",
         )
-        cfg = AdaptConfig()
-        cfg.nlp.objective = "tsdae"
-        cfg.nlp.tsdae_delete_prob = 0.4
-        cfg.training.epochs = 1
-        cfg.training.batch_size = 4
+        auditor = OracleAuditor(ground_truth=gt, sample_size=2, seed=42)
+        res = task.propose(None, None, seeds, auditor=auditor, bloom_cfg=bloom_cfg, samples=samples)
+        self.assertEqual(res["n_backbones"], 2)
+        self.assertEqual(res["ensemble_mode"], "softmax")
+        self.assertEqual(len(res["per_backbone_banks"]), 2)
+        self.assertGreater(len(res["assignments"]), 0)
 
-        seeds = {"txt_tech_0": ["tech"], "txt_sports_0": ["sports"], "txt_tech_1": ["tech"], "txt_sports_1": ["sports"]}
-        with patch("Sproutly.Tasks.text_cls.TSDAECollator", wraps=__import__("Sproutly.Data.collators", fromlist=["TSDAECollator"]).TSDAECollator) as spy_tsdae:
-            res = task.adapt(samples, seeds, cfg, None, None, use_lora=False, smoke_test=True)
+    def test_text_ensemble_featurize_cache_and_propose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = EmbeddingCache(Path(tmp) / "cache")
+            samples, gt = _make_synthetic_text_samples(n_per_class=4)
 
-        spy_tsdae.assert_called_once()
-        self.assertEqual(spy_tsdae.call_args.kwargs["delete_prob"], 0.4)
-        self.assertIn("guard", res)
-        self.assertIsNotNone(res["guard"])
-        self.assertIn("train_history", res)
-        self.assertGreaterEqual(len(res["train_history"]), 1)
-        self.assertIn("adapter_path", res)
-        self.assertIn("fingerprint", res)
-        if res["adapted"]:
-            self.assertIsNotNone(res["fingerprint"])
+            bb1 = TinySyntheticTextEncoder(max_length=32, embed_dim=32)
+            bb2 = TinySyntheticTextEncoder(max_length=32, embed_dim=48)
+            task = TextClassificationTask(
+                label_mode=LabelMode.SINGLE_LABEL,
+                backbone_names=["synth_txt_32", "synth_txt_48"],
+                backbones=[bb1, bb2],
+                max_length=32,
+                batch_size=4,
+            )
+            emb_list, ids = task.featurize_ensemble(samples)
+            self.assertEqual(len(emb_list), 2)
+            self.assertEqual(emb_list[0].shape, (len(samples), 32))
+            self.assertEqual(emb_list[1].shape, (len(samples), 48))
+            for emb in emb_list:
+                self.assertEqual(emb.dtype, torch.float32)
+                norms = torch.linalg.norm(emb, dim=-1)
+                self.assertTrue(torch.allclose(norms, torch.ones_like(norms), atol=1e-5))
 
-    def test_simcse_adapt_uses_tsdae_collator_and_produces_finite_positive_loss(self) -> None:
-        from Sproutly.Data.collators import TSDAECollator, TextCollator
+            seeds = {"txt_tech_0": ["tech"], "txt_sports_0": ["sports"]}
+            bloom_cfg = BloomConfig(
+                max_rounds=2,
+                min_cluster_size=2,
+                tau_min=0.3,
+                tau_sim=0.50,
+                tau_margin=0.01,
+                ensemble_mode="vote",
+            )
+            auditor = OracleAuditor(ground_truth=gt, sample_size=2, seed=7)
+            res = task.propose(emb_list, ids, seeds, auditor=auditor, bloom_cfg=bloom_cfg)
+            self.assertEqual(res["n_backbones"], 2)
+            self.assertEqual(res["ensemble_mode"], "vote")
+            self.assertEqual(len(res["per_backbone_banks"]), 2)
+            self.assertGreater(len(res["assignments"]), 0)
 
-        samples, _ = _make_synthetic_text_samples(n_per_class=4)
-        task = TextClassificationTask(
-            backbone_name="TinySyntheticTextEncoder",
-            max_length=32,
-            batch_size=4,
-        )
-        cfg = AdaptConfig()
-        cfg.nlp.objective = "simcse"
-        cfg.nlp.simcse_dropout_prob = 0.20
-        cfg.nlp.simcse_temperature = 0.10
-        cfg.training.epochs = 1
-        cfg.training.batch_size = 4
-        cfg.training.seed = 42
+            # Verify per-backbone caching when building named backbones via factory
+            named_task = TextClassificationTask(
+                backbone_names=["bb_alpha", "bb_beta"],
+                max_length=32,
+                batch_size=4,
+                cache=cache,
+            )
+            with patch(
+                "Sproutly.Tasks.text_cls._build_text_backbone",
+                side_effect=lambda backbone_name, **kw: TinySyntheticTextEncoder(
+                    max_length=32,
+                    embed_dim=24 if backbone_name == "bb_alpha" else 40,
+                ),
+            ) as mock_build:
+                e1, _ = named_task.featurize_ensemble(samples, use_cache=True)
+                self.assertEqual(e1[0].shape, (len(samples), 24))
+                self.assertEqual(e1[1].shape, (len(samples), 40))
+                self.assertEqual(mock_build.call_count, 2)
 
-        captured_batches: list[dict[str, object]] = []
-
-        def _capture_tsdae(*args: object, **kwargs: object) -> TSDAECollator:
-            real_collator = TSDAECollator(*args, **kwargs)
-
-            def _wrapped_collator(batch: list[dict[str, object]]) -> dict[str, object]:
-                out = real_collator(batch)
-                captured_batches.append(out)
-                return out
-
-            return _wrapped_collator  # type: ignore[return-value]
-
-        with patch("Sproutly.Tasks.text_cls.TSDAECollator", side_effect=_capture_tsdae) as spy_tsdae:
-            res = task.adapt(samples, adapt_cfg=cfg, use_lora=False, smoke_test=True)
-
-        spy_tsdae.assert_called_once()
-        self.assertEqual(spy_tsdae.call_args.kwargs["delete_prob"], 0.20)
-        self.assertGreaterEqual(len(captured_batches), 1)
-        first_batch = captured_batches[0]
-        self.assertIn("noisy_input_ids", first_batch)
-        clean_ids = first_batch["input_ids"]
-        noisy_ids = first_batch["noisy_input_ids"]
-        assert isinstance(clean_ids, torch.Tensor) and isinstance(noisy_ids, torch.Tensor)
-        self.assertTrue(
-            clean_ids.shape != noisy_ids.shape or not torch.equal(clean_ids, noisy_ids),
-            "Expected noisy_input_ids from TSDAECollator to differ from input_ids",
-        )
-
-        train_result = res["train_result"]
-        self.assertTrue(math.isfinite(train_result["final_loss"]))
-        self.assertGreater(train_result["final_loss"], 0.0)
-        self.assertTrue(len(train_result["grad_norms"]) >= 1)
-        self.assertTrue(all(math.isfinite(g) for g in train_result["grad_norms"]))
-        self.assertTrue(any(g > 0.0 for g in train_result["grad_norms"]))
-
-        # When simcse_dropout_prob <= 0.0, fallback to TextCollator.
-        cfg_no_drop = AdaptConfig()
-        cfg_no_drop.nlp.objective = "simcse"
-        cfg_no_drop.nlp.simcse_dropout_prob = 0.0
-        cfg_no_drop.training.epochs = 1
-        cfg_no_drop.training.batch_size = 4
-        with (
-            patch("Sproutly.Tasks.text_cls.TSDAECollator") as mock_tsdae,
-            patch("Sproutly.Tasks.text_cls.TextCollator", wraps=TextCollator) as spy_text,
-        ):
-            task.adapt(samples, adapt_cfg=cfg_no_drop, use_lora=False, smoke_test=True)
-        mock_tsdae.assert_not_called()
-        # 2 calls from featurize (before/after) + 1 call from simcse fallback collator.
-        self.assertEqual(spy_text.call_count, 3)
+                # Second call must hit per-backbone cache without rebuilding secondary backbone
+                e2, _ = named_task.featurize_ensemble(samples, use_cache=True)
+                self.assertEqual(mock_build.call_count, 2)
+                self.assertTrue(torch.allclose(e1[0], e2[0]))
+                self.assertTrue(torch.allclose(e1[1], e2[1]))
 
     def test_dataloader_workers_pin_memory_and_imagenet_norm(self) -> None:
         samples, images, _ = _make_synthetic_image_samples(n_per_class=2)
@@ -353,7 +310,6 @@ class TestTaskPlugins(unittest.TestCase):
                 self.embed_dim = 16
                 self.patch_size = 8
                 self.in_chans = 3
-                self.supports_lora = True
                 self.proj = torch.nn.Linear(3, 16)
 
             def forward_features(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -439,7 +395,7 @@ class TestTaskPlugins(unittest.TestCase):
             txt_task.featurize(text_samples, use_cache=False)
         self.assertEqual(captured_txt_dl[0], {"num_workers": 2, "pin_memory": True})
 
-    def test_cache_invalidation_on_dataset_hash_and_adapt_fingerprint(self) -> None:
+    def test_cache_invalidation_on_dataset_hash(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = EmbeddingCache(Path(tmp) / "cache")
             samples_v1, _ = _make_synthetic_text_samples(n_per_class=3)
@@ -461,58 +417,9 @@ class TestTaskPlugins(unittest.TestCase):
             emb_v2, _ = task.featurize(samples_v2, cache_key="shared_key")
             self.assertFalse(torch.allclose(emb_v1, emb_v2))
 
-            # Successful adaptation must update fingerprint and invalidate cached pre-adapt embeddings
-            cfg = AdaptConfig()
-            cfg.training.epochs = 1
-            cfg.training.batch_size = 3
-            cfg.guard.min_knn_stability = 0.0
-            cfg.guard.min_effective_rank_ratio = 0.0
-            cfg.guard.max_silhouette_drop = 1.0
-            cfg.guard.max_loso_drop = 1.0
-            res = task.adapt(samples_v2, adapt_cfg=cfg, use_lora=False, smoke_test=True)
-            self.assertTrue(res["adapted"])
-            emb_after_adapt, _ = task.featurize(samples_v2, cache_key="shared_key")
-            self.assertTrue(torch.allclose(emb_after_adapt, res["after_embeddings"], atol=1e-5))
-
-    def test_lora_rollback_via_unload_without_deepcopy_and_auditor_warning(self) -> None:
+    def test_propose_without_auditor_emits_warning(self) -> None:
         samples, _ = _make_synthetic_text_samples(n_per_class=3)
         task = TextClassificationTask(max_length=32)
-        base_backbone = task.backbone
-
-        class FakePeftWrapper(torch.nn.Module):
-            def __init__(self, inner: torch.nn.Module) -> None:
-                super().__init__()
-                self.inner = inner
-                self.vocab_size = getattr(inner, "vocab_size", 256)
-                self.embed_dim = getattr(inner, "embed_dim", 64)
-                self.delta = torch.nn.Parameter(torch.ones(self.embed_dim))
-                self.unloaded = False
-
-            def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-                return self.inner(input_ids, attention_mask) + self.delta
-
-            def forward_tokens(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
-                return self.inner.forward_tokens(input_ids, attention_mask)
-
-            def unload(self) -> torch.nn.Module:
-                self.unloaded = True
-                return self.inner
-
-        fake_peft = FakePeftWrapper(base_backbone)
-        cfg = AdaptConfig()
-        cfg.training.epochs = 1
-        cfg.training.batch_size = 3
-        cfg.guard.min_knn_stability = 1.1  # Force rollback
-
-        with patch("Sproutly.Tasks.text_cls.LoRAManager.apply_lora", return_value=fake_peft):
-            res = task.adapt(samples, adapt_cfg=cfg, use_lora=True, smoke_test=True)
-
-        self.assertFalse(res["adapted"])
-        self.assertTrue(res["rolled_back"])
-        self.assertTrue(fake_peft.unloaded)
-        self.assertIs(task.backbone, base_backbone)
-
-        # Calling propose without auditor must emit warning instead of silently auto-approving
         emb, ids = task.featurize(samples)
         with self.assertWarns(UserWarning):
             task.propose(
@@ -545,166 +452,6 @@ class TestTaskPlugins(unittest.TestCase):
         self.assertFalse(dl_kwargs_cpu["pin_memory"])
         dl_kwargs_cuda = img_task._resolve_dataloader_kwargs(cuda_hw, device="cuda")
         self.assertTrue(dl_kwargs_cuda["pin_memory"])
-
-    def test_consecutive_lora_adapt_and_rollback_preserves_requires_grad(self) -> None:
-        samples, images, _ = _make_synthetic_image_samples(n_per_class=3)
-        img_task = ImageClassificationTask(
-            backbone_name="TinySyntheticViT",
-            image_size=(32, 32),
-            synthetic_images=images,
-        )
-        base_backbone = img_task.backbone
-
-        class FakeVisionPeft(torch.nn.Module):
-            def __init__(self, inner: torch.nn.Module) -> None:
-                super().__init__()
-                self.inner = inner
-                self.embed_dim = getattr(inner, "embed_dim", 64)
-                self.patch_size = getattr(inner, "patch_size", 8)
-                self.in_chans = getattr(inner, "in_chans", 3)
-                self.supports_lora = True
-                self.peft_config = {"default": object()}
-                self.delta = torch.nn.Parameter(torch.zeros(self.embed_dim))
-                self.unloaded = False
-                for p in self.inner.parameters():
-                    p.requires_grad_(False)
-
-            def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-                return self.inner(pixel_values) + self.delta
-
-            def forward_features(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-                pooled, patches = self.inner.forward_features(pixel_values)
-                return pooled + self.delta, patches
-
-            def unload(self) -> torch.nn.Module:
-                self.unloaded = True
-                return self.inner
-
-        wrappers: list[FakeVisionPeft] = []
-
-        def _fake_apply_lora(model: torch.nn.Module, **kwargs: object) -> FakeVisionPeft:
-            # Ensure second adapt() does not receive a still-wrapped PEFT model.
-            self.assertIs(model, base_backbone)
-            w = FakeVisionPeft(model)
-            wrappers.append(w)
-            return w
-
-        pass_cfg = AdaptConfig()
-        pass_cfg.training.epochs = 1
-        pass_cfg.training.batch_size = 3
-        pass_cfg.guard.min_knn_stability = 0.0
-        pass_cfg.guard.min_effective_rank_ratio = 0.0
-        pass_cfg.guard.max_silhouette_drop = 1.0
-        pass_cfg.guard.max_loso_drop = 1.0
-
-        fail_cfg = AdaptConfig()
-        fail_cfg.training.epochs = 1
-        fail_cfg.training.batch_size = 3
-        fail_cfg.guard.min_knn_stability = 1.1
-
-        with patch("Sproutly.Tasks.image_cls.LoRAManager.apply_lora", side_effect=_fake_apply_lora):
-            res1 = img_task.adapt(samples, adapt_cfg=pass_cfg, use_lora=True, smoke_test=True)
-            self.assertTrue(res1["adapted"])
-            self.assertIsNotNone(img_task._adapter_fingerprint)
-
-            res2 = img_task.adapt(samples, adapt_cfg=fail_cfg, use_lora=True, smoke_test=True)
-
-        self.assertTrue(wrappers[0].unloaded)
-        self.assertTrue(wrappers[1].unloaded)
-        self.assertFalse(res2["adapted"])
-        self.assertTrue(res2["rolled_back"])
-        self.assertIs(img_task.backbone, base_backbone)
-        self.assertIsNone(img_task._adapter_fingerprint)
-        self.assertTrue(all(p.requires_grad for p in base_backbone.parameters()))
-
-        # Assigning a new backbone via setter must also reset _adapter_fingerprint.
-        img_task._adapter_fingerprint = "stale_fp"
-        img_task.backbone = base_backbone
-        self.assertIsNone(img_task._adapter_fingerprint)
-
-    def test_rollback_backbone_uses_disable_adapter_layers_and_restores_grad(self) -> None:
-        from Sproutly.Models import TinySyntheticTextEncoder
-
-        base = TinySyntheticTextEncoder(max_length=16)
-        base.requires_grad_(False)
-
-        class FakeAdapterLayersPeft:
-            def __init__(self, inner: torch.nn.Module) -> None:
-                self._inner = inner
-                self.disabled = False
-
-            def disable_adapter_layers(self) -> None:
-                self.disabled = True
-
-            def disable_adapter(self) -> None:
-                raise AssertionError("Context manager disable_adapter() must not be called as a method.")
-
-            def get_base_model(self) -> torch.nn.Module:
-                return self._inner
-
-        wrapper = FakeAdapterLayersPeft(base)
-        restored = TaskPlugin._rollback_backbone(wrapper, cpu_state_snapshot=None)
-        self.assertTrue(wrapper.disabled)
-        self.assertIs(restored, base)
-        self.assertTrue(all(p.requires_grad for p in base.parameters()))
-
-    def test_multilabel_seed_labels_not_truncated_and_sequence_disambiguation(self) -> None:
-        samples, _ = _make_synthetic_text_samples(n_per_class=3)
-        ml_task = TextClassificationTask(label_mode=LabelMode.MULTI_LABEL, max_length=32)
-
-        ml_map = {
-            samples[0].id: ["tech", "ai"],
-            samples[1].id: ["sports", "live"],
-        }
-        _, _, guard_idx, guard_lbls = ml_task._resolve_adapt_inputs(
-            samples=samples,
-            adapt_cfg=None,
-            seed_labels=ml_map,
-            seed_indices=None,
-            hardware=None,
-        )
-        self.assertEqual(list(guard_idx or []), [0, 1])
-        self.assertEqual(guard_lbls, [["tech", "ai"], ["sports", "live"]])
-
-        # Passing seed_indices + Mapping must resolve mapped labels instead of dropping them.
-        _, _, idx_mapped, lbls_mapped = ml_task._resolve_adapt_inputs(
-            samples=samples,
-            adapt_cfg=AdaptConfig(),
-            seed_labels=ml_map,
-            seed_indices=[0, 1],
-            hardware=None,
-        )
-        self.assertEqual(list(idx_mapped or []), [0, 1])
-        self.assertEqual(lbls_mapped, [["tech", "ai"], ["sports", "live"]])
-
-        # Passing Sequence seed_labels in position 2 (base signature order) must also work.
-        cfg = AdaptConfig()
-        resolved_cfg, _, seq_idx, seq_lbls = ml_task._resolve_adapt_inputs(
-            samples=samples,
-            adapt_cfg=[["tech", "ai"], ["sports", "live"]],
-            seed_labels=cfg,
-            seed_indices=[0, 1],
-            hardware=None,
-        )
-        self.assertIs(resolved_cfg, cfg)
-        self.assertEqual(list(seq_idx or []), [0, 1])
-        self.assertEqual(seq_lbls, [["tech", "ai"], ["sports", "live"]])
-
-    def test_image_adapt_blocks_non_lora_backbone_even_when_use_lora_false(self) -> None:
-        from Sproutly.Models import TinySyntheticViT
-
-        samples, images, _ = _make_synthetic_image_samples(n_per_class=2)
-        cnn_like = TinySyntheticViT(image_size=32)
-        cnn_like.supports_lora = False
-        img_task = ImageClassificationTask(
-            backbone=cnn_like,
-            image_size=(32, 32),
-            synthetic_images=images,
-        )
-        res = img_task.adapt(samples, use_lora=False, smoke_test=True)
-        self.assertFalse(res["adapted"])
-        self.assertFalse(res["rolled_back"])
-        self.assertIn("does not support", res["reason"])
 
     def test_run_bloom_propose_forwards_cfg_audit_params_and_fast_tokenizer_workers(self) -> None:
         samples, _ = _make_synthetic_text_samples(n_per_class=2)
@@ -796,113 +543,7 @@ class TestTaskPlugins(unittest.TestCase):
         self.assertEqual(passed_auditor.rollback_error_mode, "random_only")
 
 
-class TestAdapterHub(unittest.TestCase):
-    def test_local_cache_push_pull_and_redaction(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_adapter = tmp_path / "adapter_src"
-            src_adapter.mkdir()
-            (src_adapter / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
-            (src_adapter / "adapter_model.bin").write_bytes(b"weights")
-
-            samples, _ = _make_synthetic_text_samples(2)
-            ds_hash = compute_dataset_hash(samples)
-            fp = compute_adapter_fingerprint(ds_hash, "TinySyntheticTextEncoder", AdaptConfig())
-
-            secret_tok = "hf_secret_token_987654321"
-            hub = AdapterHub(
-                repo_id="org/sproutly-test",
-                token=secret_tok,
-                cache_dir=tmp_path / "hub_cache",
-                offline=True,
-            )
-
-            self.assertFalse(hub.exists_by_fingerprint(fp))
-            with self.assertRaises(FileNotFoundError):
-                hub.pull(fp)
-            self.assertIsNone(hub.pull(fp, missing_ok=True))
-
-            push_res = hub.push(
-                adapter_dir=src_adapter,
-                fingerprint=fp,
-                metrics_before={"knn_stability": 1.0, "accuracy": 0.62},
-                metrics_after={"knn_stability": 0.91, "accuracy": 0.78},
-                extra_info={"note": f"trained with {secret_tok}"},
-            )
-            self.assertFalse(push_res["pushed_remote"])
-            self.assertTrue(hub.exists_by_fingerprint(fp, check_remote=True))
-
-            card_text = Path(push_res["model_card_path"]).read_text(encoding="utf-8")
-            meta_text = (hub.local_adapter_dir(fp) / "adapter_meta.json").read_text(encoding="utf-8")
-            self.assertIn(fp.fingerprint_id, card_text)
-            self.assertIn("0.78", card_text)
-            self.assertNotIn(secret_tok, card_text)
-            self.assertNotIn(secret_tok, meta_text)
-
-            pulled_dir = hub.pull(fp, target_dir=tmp_path / "pulled")
-            self.assertIsNotNone(pulled_dir)
-            self.assertTrue((pulled_dir / "adapter_config.json").is_file())
-            self.assertTrue((pulled_dir / "README.md").is_file())
-
-    def test_missing_token_remote_push_handled_gracefully(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_adapter = tmp_path / "adapter_src"
-            src_adapter.mkdir()
-            (src_adapter / "adapter_config.json").write_text('{"r": 4}', encoding="utf-8")
-
-            samples, _ = _make_synthetic_text_samples(1)
-            fp = compute_adapter_fingerprint(compute_dataset_hash(samples), "TinySyntheticViT", AdaptConfig())
-
-            with patch.dict("os.environ", {"HF_TOKEN": ""}, clear=False):
-                hub = AdapterHub(repo_id="org/sproutly-test", token=None, cache_dir=tmp_path / "cache", offline=False)
-                # Force token None in case local hf-cli login exists on host
-                hub._token = None
-                res = hub.push(src_adapter, fp)
-                self.assertFalse(res["pushed_remote"])
-                self.assertIn("Missing HF token", res["reason"])
-                meta = json.loads((hub.local_adapter_dir(fp) / "adapter_meta.json").read_text(encoding="utf-8"))
-                self.assertEqual(meta["fingerprint"]["fingerprint_id"], fp.fingerprint_id)
-
-    def test_mocked_remote_hub_push_and_pull(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            src_adapter = tmp_path / "adapter_src"
-            src_adapter.mkdir()
-            (src_adapter / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
-
-            samples, _ = _make_synthetic_text_samples(1)
-            fp = compute_adapter_fingerprint(compute_dataset_hash(samples), "TinySyntheticViT", AdaptConfig())
-
-            fake_api_instance = MagicMock()
-            fake_api_instance.list_repo_files.return_value = [f"adapters/{fp.fingerprint_id}/adapter_config.json"]
-
-            remote_dl_root = tmp_path / "remote_dl"
-            remote_sub = remote_dl_root / "adapters" / fp.fingerprint_id
-            remote_sub.mkdir(parents=True)
-            (remote_sub / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
-
-            fake_hf_mod = types.SimpleNamespace(
-                HfApi=MagicMock(return_value=fake_api_instance),
-                snapshot_download=MagicMock(return_value=str(remote_dl_root)),
-            )
-
-            with patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}):
-                hub = AdapterHub(
-                    repo_id="org/sproutly-test",
-                    token="hf_mocktoken_123456",
-                    cache_dir=tmp_path / "cache_remote",
-                    offline=False,
-                )
-                self.assertTrue(hub.exists_by_fingerprint(fp, check_remote=True))
-                pulled = hub.pull(fp)
-                self.assertIsNotNone(pulled)
-                self.assertTrue((pulled / "adapter_config.json").is_file())
-
-                res = hub.push(src_adapter, fp)
-                self.assertTrue(res["pushed_remote"])
-                fake_api_instance.upload_folder.assert_called_once()
-
+class TestHFHubManager(unittest.TestCase):
     def test_custom_secret_name_lookup_and_redaction(self) -> None:
         custom_env_tok = "tok_custom_env_xyz789"
         with patch.dict("os.environ", {"MY_CUSTOM_HF_TOKEN": custom_env_tok, "HF_TOKEN": ""}, clear=False):
@@ -952,11 +593,12 @@ class TestAdapterHub(unittest.TestCase):
                 patch.dict("os.environ", {"CUSTOM_TOKEN": custom_secret, "HF_TOKEN": ""}, clear=False),
                 patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}),
             ):
-                hub = AdapterHub(
+                hub = HFHubManager(
                     repo_id="org/sproutly-weights",
                     cache_dir=tmp_path / "cache",
                     offline=False,
                     secret_name="CUSTOM_TOKEN",
+                    repo_type="model",
                 )
 
                 with self.assertRaises(ValueError):
@@ -1006,7 +648,7 @@ class TestAdapterHub(unittest.TestCase):
             tmp_path = Path(tmp)
             secret_tok = "hf_dl_secret_xyz123"
 
-            offline_hub = AdapterHub(
+            offline_hub = HFHubManager(
                 repo_id="org/sproutly-weights",
                 token=secret_tok,
                 cache_dir=tmp_path / "offline_cache",
@@ -1051,11 +693,12 @@ class TestAdapterHub(unittest.TestCase):
             )
 
             with patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod}):
-                hub = AdapterHub(
+                hub = HFHubManager(
                     repo_id="org/sproutly-weights",
                     token=secret_tok,
                     cache_dir=tmp_path / "cache",
                     offline=False,
+                    repo_type="model",
                 )
                 self.assertTrue(
                     hub.has_remote_path(
@@ -1108,7 +751,7 @@ class TestAdapterHub(unittest.TestCase):
             secret_tok = "hf_ds_secret_456"
 
             # Offline checks & missing source error
-            offline_hub = AdapterHub(
+            offline_hub = HFHubManager(
                 repo_id="org/sproutly-ds",
                 token=secret_tok,
                 cache_dir=tmp_path / "cache",
@@ -1191,7 +834,7 @@ class TestAdapterHub(unittest.TestCase):
             )
 
             with patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod, "datasets": fake_datasets_mod}):
-                hub = AdapterHub(
+                hub = HFHubManager(
                     repo_id="org/sproutly-ds",
                     token=secret_tok,
                     cache_dir=tmp_path / "online_cache",

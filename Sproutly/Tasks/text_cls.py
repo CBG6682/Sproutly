@@ -9,15 +9,10 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import torch
 from torch.utils.data import DataLoader
 
-from Sproutly.Core.cache import (
-    EmbeddingCache,
-    compute_adapter_fingerprint,
-    compute_dataset_hash,
-)
+from Sproutly.Core.cache import EmbeddingCache, compute_dataset_hash
 from Sproutly.Core.hardware import HardwareProfile, resolve_amp_dtype
 from Sproutly.Core.registry import REGISTRY, register_component
 from Sproutly.Core.schemas import (
-    AdaptConfig,
     BloomConfig,
     LabelAssignment,
     LabelMode,
@@ -25,11 +20,9 @@ from Sproutly.Core.schemas import (
     TaskType,
 )
 from Sproutly.Core.session import SessionStore
-from Sproutly.Data.collators import MLMCollator, TSDAECollator, TextCollator
+from Sproutly.Data.collators import TextCollator
 from Sproutly.Data.datasets import TextClassificationDataset
-from Sproutly.Engine.adapt_trainer import LoRAAdaptTrainer
 from Sproutly.Engine.oracle import BaseAuditor
-from Sproutly.Models.lora_adapter import LoRAManager, TextAdaptWrapper
 from Sproutly.Models.text_backbone import BaseTextBackbone, TfidfSvdTextBackbone
 from Sproutly.Modules.bloom_ops import l2_normalize_fp32
 from Sproutly.Tasks.base import TaskPlugin
@@ -70,6 +63,8 @@ class TextClassificationTask(TaskPlugin):
         label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
         backbone: BaseTextBackbone | TfidfSvdTextBackbone | None = None,
         backbone_name: str = "TinySyntheticTextEncoder",
+        backbone_names: Sequence[str] | None = None,
+        backbones: Sequence[BaseTextBackbone | TfidfSvdTextBackbone] | None = None,
         max_length: int = 64,
         batch_size: int = 16,
         device: str | None = None,
@@ -80,7 +75,27 @@ class TextClassificationTask(TaskPlugin):
         hardware: HardwareProfile | None = None,
     ) -> None:
         super().__init__(label_mode=label_mode, hardware=hardware)
-        self.backbone_name = backbone_name
+        if backbone_names is not None:
+            resolved_names = [str(n).strip() for n in backbone_names if str(n).strip()]
+            if not resolved_names:
+                raise ValueError("backbone_names must contain at least one non-empty backbone name.")
+            self.backbone_names = resolved_names
+            self.backbone_name = resolved_names[0]
+        elif backbones is not None and len(backbones) > 0:
+            self.backbone_names = [
+                str(getattr(b, "model_name", f"text_backbone_{idx}"))
+                for idx, b in enumerate(backbones)
+            ]
+            self.backbone_name = self.backbone_names[0]
+        else:
+            self.backbone_names = [str(backbone_name)]
+            self.backbone_name = str(backbone_name)
+
+        self._backbones: list[BaseTextBackbone | TfidfSvdTextBackbone] | None = (
+            list(backbones) if backbones is not None else None
+        )
+        if backbone is None and self._backbones:
+            backbone = self._backbones[0]
         self.max_length = max(1, int(max_length))
         self.batch_size = max(1, int(batch_size))
         self._explicit_device = device
@@ -111,7 +126,6 @@ class TextClassificationTask(TaskPlugin):
     @backbone.setter
     def backbone(self, model: BaseTextBackbone | TfidfSvdTextBackbone) -> None:
         self._backbone = model
-        self._adapter_fingerprint = None
 
     def _resolve_tokenizer(self, model: Any) -> Callable[..., Any] | None:
         """Resolve tokenizer from explicit config or HFTextBackbone attribute."""
@@ -132,6 +146,7 @@ class TextClassificationTask(TaskPlugin):
             ],
             "supported_exports": ["csv", "jsonl", "folder"],
             "backbone_name": self.backbone_name,
+            "backbone_names": list(self.backbone_names),
             "max_length": self.max_length,
         }
 
@@ -240,213 +255,140 @@ class TextClassificationTask(TaskPlugin):
         )
         return embeddings, sample_ids
 
-    def adapt(
+    def featurize_ensemble(
         self,
         samples: Sequence[SampleRecord],
-        adapt_cfg: AdaptConfig | Mapping[str, Sequence[str]] | Sequence[Any] | None = None,
-        seed_labels: Mapping[str, Sequence[str]] | Sequence[Any] | AdaptConfig | None = None,
-        hardware: HardwareProfile | None = None,
-        checkpoint_dir: Path | str | None = None,
         *,
-        seed_indices: Sequence[int] | None = None,
-        use_lora: bool = True,
-        resume_from: Path | str | None = None,
-        smoke_test: bool = False,
+        backbone_names: Sequence[str] | None = None,
+        batch_size: int | None = None,
+        use_cache: bool = True,
+        device: str | None = None,
+        hardware: HardwareProfile | None = None,
+        cache_key: str | None = None,
         **kwargs: Any,
-    ) -> dict[str, Any]:
-        """Run self-supervised NLP adaptation with AdaptGuard rollback protection."""
-        cfg, active_hw, guard_indices, guard_labels = self._resolve_adapt_inputs(
-            samples=samples,
-            adapt_cfg=adapt_cfg,
-            seed_labels=seed_labels,
-            seed_indices=seed_indices,
-            hardware=hardware,
+    ) -> tuple[list[torch.Tensor], list[str]]:
+        """Extract FP32 L2-normalized embeddings [N, D_m] sequentially for each text backbone."""
+        names = (
+            [str(n).strip() for n in backbone_names if str(n).strip()]
+            if backbone_names is not None
+            else list(self.backbone_names)
         )
-        target_device = self._resolve_target_device(hardware=hardware)
+        if not names:
+            raise ValueError("backbone_names must contain at least one backbone name.")
 
-        if (
-            cfg.enabled
-            and len(samples) > 0
-            and self._backbone is not None
-            and self._is_peft_wrapped(self._backbone)
-        ):
-            # Unwrap previous PEFT adapter before re-adapting to avoid double-wrapping.
-            self._backbone = self._unwrap_peft_backbone(self._backbone)
-            self._adapter_fingerprint = None
-
-        before_emb, sample_ids = self.featurize(
-            samples,
-            use_cache=False,
-            device=target_device,
-            hardware=active_hw,
+        dataset_hash = (
+            compute_dataset_hash(samples)
+            if (len(samples) > 0 and self.cache is not None and use_cache)
+            else ""
         )
+        embeddings_list: list[torch.Tensor] = []
+        aligned_ids: list[str] = []
 
-        if not cfg.enabled or len(samples) == 0:
-            return self._adapt_noop_result(
-                before_emb,
-                sample_ids,
-                "Adaptation disabled or empty dataset.",
-            )
-
-        if isinstance(self.backbone, TfidfSvdTextBackbone) or (
-            use_lora and not getattr(self.backbone, "supports_lora", True)
-        ):
-            return self._adapt_noop_result(
-                before_emb,
-                sample_ids,
-                "Backbone does not support LoRA adaptation; using frozen embeddings.",
-            )
-
-        fp_id = compute_adapter_fingerprint(
-            compute_dataset_hash(samples),
-            self.backbone_name,
-            cfg,
-        ).fingerprint_id
-
-        cpu_state_snapshot: dict[str, torch.Tensor] | None = None
-        if use_lora:
-            candidate_backbone: Any = LoRAManager.apply_lora(
-                self.backbone,
-                rank=cfg.lora.rank,
-                alpha=cfg.lora.alpha,
-                dropout=cfg.lora.dropout,
-                target_modules=cfg.lora.target_modules,
-            )
-        else:
-            # Snapshot only CPU state_dict to avoid 3x model memory overhead.
-            cpu_state_snapshot = {
-                k: v.detach().cpu().clone() for k, v in self.backbone.state_dict().items()
-            }
-            candidate_backbone = self.backbone
-
-        vocab_size = int(getattr(self.backbone, "vocab_size", 256))
-        wrapper = TextAdaptWrapper(
-            backbone=candidate_backbone,
-            objective=cfg.nlp.objective,
-            vocab_size=vocab_size,
-            temperature=cfg.nlp.simcse_temperature,
-        )
-
-        dataset = TextClassificationDataset(samples=samples, label_mode=self.label_mode)
-        tok = self._resolve_tokenizer(self.backbone)
-        if tok is not None:
-            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-        word_seg = self._resolve_word_segmenter(self.backbone)
-        objective = cfg.nlp.objective.lower()
-        if objective == "mlm":
-            collator: Any = MLMCollator(
-                tokenizer=tok,
-                max_length=self.max_length,
-                vocab_size=vocab_size,
-                mlm_probability=cfg.nlp.mlm_probability,
-                seed=cfg.training.seed,
-                word_segmenter=word_seg,
-            )
-        elif objective == "tsdae":
-            collator = TSDAECollator(
-                tokenizer=tok,
-                max_length=self.max_length,
-                delete_prob=cfg.nlp.tsdae_delete_prob,
-                vocab_size=vocab_size,
-                word_segmenter=word_seg,
-                seed=cfg.training.seed,
-            )
-        else:
-            simcse_dropout_prob = float(getattr(cfg.nlp, "simcse_dropout_prob", 0.0))
-            if simcse_dropout_prob > 0.0:
-                collator = TSDAECollator(
-                    tokenizer=tok,
-                    max_length=self.max_length,
-                    delete_prob=simcse_dropout_prob,
-                    vocab_size=vocab_size,
-                    word_segmenter=word_seg,
-                    seed=cfg.training.seed,
+        for idx, name in enumerate(names):
+            if self._backbones is not None and idx < len(self._backbones):
+                emb, ids = self.featurize(
+                    samples,
+                    backbone=self._backbones[idx],
+                    use_cache=False,
+                    batch_size=batch_size,
+                    device=device,
+                    hardware=hardware,
                 )
             else:
-                collator = TextCollator(
-                    tokenizer=tok,
-                    max_length=self.max_length,
-                    vocab_size=vocab_size,
-                    word_segmenter=word_seg,
+                per_key = (
+                    (f"{cache_key}:{name}" if cache_key else f"{self.name}:{name}:{dataset_hash}")
+                    if (self.cache is not None and use_cache and len(samples) > 0)
+                    else None
                 )
+                if idx == 0 and name == self.backbone_name:
+                    emb, ids = self.featurize(
+                        samples,
+                        cache_key=per_key,
+                        use_cache=use_cache,
+                        batch_size=batch_size,
+                        device=device,
+                        hardware=hardware,
+                    )
+                else:
+                    cached = self._try_load_cached_embeddings(
+                        self.cache,
+                        per_key,
+                        samples,
+                        name,
+                        use_cache=use_cache,
+                    )
+                    if cached is not None:
+                        emb, ids = cached
+                    else:
+                        with torch.inference_mode(False):
+                            sec_model = _build_text_backbone(
+                                backbone_name=name,
+                                max_length=self.max_length,
+                                trust_remote_code=self.trust_remote_code,
+                            )
+                        try:
+                            emb, ids = self.featurize(
+                                samples,
+                                backbone=sec_model,
+                                use_cache=False,
+                                batch_size=batch_size,
+                                device=device,
+                                hardware=hardware,
+                            )
+                            if len(samples) > 0:
+                                self._save_cached_embeddings(
+                                    self.cache,
+                                    per_key,
+                                    emb,
+                                    samples,
+                                    ids,
+                                    name,
+                                )
+                        finally:
+                            if hasattr(sec_model, "to"):
+                                try:
+                                    sec_model.to("cpu")
+                                except Exception:
+                                    pass
+                            del sec_model
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
 
-        dl_kwargs = self._resolve_dataloader_kwargs(
-            active_hw,
-            smoke_test=smoke_test,
-            device=target_device,
-        )
-        if getattr(tok, "is_fast", False):
-            # Avoid Rust fast-tokenizer fork deadlocks after featurize() in the parent process.
-            dl_kwargs["num_workers"] = 0
-        dataloader = DataLoader(
-            dataset,
-            batch_size=max(1, min(cfg.training.batch_size, len(dataset))),
-            shuffle=True,
-            collate_fn=collator,
-            **dl_kwargs,
-        )
+            if idx == 0:
+                aligned_ids = ids
+            elif ids != aligned_ids:
+                raise RuntimeError("Sample ID alignment mismatch across ensemble text backbones.")
+            embeddings_list.append(emb)
 
-        trainer = LoRAAdaptTrainer()
-        try:
-            train_result = trainer.train(
-                wrapper=wrapper,
-                dataloader=dataloader,
-                adapt_cfg=cfg,
-                device=target_device,
-                amp_dtype=cfg.training.amp_dtype,
-                checkpoint_dir=checkpoint_dir,
-                resume_from=resume_from,
-                smoke_test=smoke_test,
-            )
-            after_emb, _ = self.featurize(
-                samples,
-                backbone=candidate_backbone,
-                use_cache=False,
-                device=target_device,
-                hardware=active_hw,
-            )
-        except Exception:
-            self._backbone = self._rollback_backbone(
-                candidate_backbone,
-                cpu_state_snapshot,
-                target_device=target_device,
-            )
-            self._adapter_fingerprint = None
-            raise
-
-        active_backbone, payload = self._finalize_adaptation(
-            adapt_cfg=cfg,
-            before_emb=before_emb,
-            after_emb=after_emb,
-            sample_ids=sample_ids,
-            base_snapshot=None,
-            candidate_backbone=candidate_backbone,
-            train_result=train_result,
-            seed_indices=guard_indices,
-            seed_labels=guard_labels,
-            cpu_state_snapshot=cpu_state_snapshot,
-            target_device=target_device,
-            checkpoint_dir=checkpoint_dir,
-            fingerprint=fp_id,
-            use_lora=use_lora,
-        )
-        self._backbone = active_backbone
-        return payload
+        return embeddings_list, aligned_ids
 
     def propose(
         self,
-        embeddings: torch.Tensor,
-        sample_ids: Sequence[str],
+        embeddings: torch.Tensor | Sequence[torch.Tensor] | None,
+        sample_ids: Sequence[str] | None,
         seed_labels: Mapping[str, Sequence[str]],
         auditor: BaseAuditor | None = None,
         bloom_cfg: BloomConfig | None = None,
         session: SessionStore | None = None,
+        *,
+        samples: Sequence[SampleRecord] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run BloomEngine label expansion on extracted text embeddings."""
+        resolved_emb = embeddings
+        resolved_ids = sample_ids
+        if resolved_emb is None:
+            if samples is None:
+                raise ValueError("samples must be provided when embeddings is None.")
+            if len(self.backbone_names) > 1:
+                resolved_emb, resolved_ids = self.featurize_ensemble(samples, **kwargs)
+            else:
+                resolved_emb, resolved_ids = self.featurize(samples, **kwargs)
+        if resolved_ids is None:
+            raise ValueError("sample_ids must be provided when embeddings are supplied.")
         return self._run_bloom_propose(
-            embeddings=embeddings,
-            sample_ids=sample_ids,
+            embeddings=resolved_emb,
+            sample_ids=resolved_ids,
             seed_labels=seed_labels,
             auditor=auditor,
             bloom_cfg=bloom_cfg,

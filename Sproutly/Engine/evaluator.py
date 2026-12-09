@@ -65,6 +65,8 @@ def evaluate_predictions(
             "auto_accuracy": 0.0,
             "auto_count": 0.0,
             "unknown_count": 0.0,
+            "selective_risk": 0.0,
+            "effective_auto_yield": 0.0,
         }
 
     gt_clean: dict[str, list[str]] = {
@@ -155,14 +157,17 @@ def evaluate_predictions(
     total_fn = sum(fn_by_class.values())
     micro_f1 = _compute_f1(total_tp, total_fp, total_fn)
 
+    auto_acc = (float(auto_correct) / float(auto_count)) if auto_count > 0 else 0.0
     return {
         "accuracy": float(correct_total) / float(total),
         "macro_f1": float(macro_f1),
         "micro_f1": float(micro_f1),
         "coverage": float(covered_count) / float(total),
-        "auto_accuracy": (float(auto_correct) / float(auto_count)) if auto_count > 0 else 0.0,
+        "auto_accuracy": auto_acc,
         "auto_count": float(auto_count),
         "unknown_count": float(unknown_count),
+        "selective_risk": float(1.0 - auto_acc) if auto_count > 0 else 0.0,
+        "effective_auto_yield": float(auto_correct) / float(total),
     }
 
 

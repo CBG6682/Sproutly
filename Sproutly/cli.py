@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import copy
 import csv
-import hashlib
 import importlib.util
 import inspect
 import json
@@ -22,10 +20,8 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import numpy as np
 import torch
 
-from Sproutly.Core.cache import compute_dataset_hash
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware, resolve_amp_dtype
 from Sproutly.Core.schemas import (
-    AdaptConfig,
     BloomConfig,
     LabelAssignment,
     LabelMode,
@@ -45,18 +41,22 @@ from Sproutly.Data.importers import (
 from Sproutly.Engine.bloom_loop import PrototypeBank
 from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictions
 from Sproutly.Engine.oracle import InteractiveCallbackAuditor, OracleAuditor
-from Sproutly.Models.lora_adapter import LoRAManager
+from Sproutly.Models.text_backbone import TinySyntheticTextEncoder
+from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Modules.bloom_ops import (
     center_and_normalize_fp32,
+    concat_ensemble_embeddings,
+    fuse_ensemble_scores,
     select_candidates_multi_label,
     select_candidates_single_label,
 )
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
-from Sproutly.Utils.adapter_hub import AdapterHub
+from Sproutly.Utils.hf_hub import HFHubManager
 from Sproutly.Utils.repro import load_yaml_config, seed_everything
 from Sproutly.Utils.secrets import get_hf_token
 from Sproutly.Utils.visualize import (
+    plot_bloom_curves,
     plot_embedding_projection,
     plot_prediction_cases,
     plot_training_curves,
@@ -239,16 +239,16 @@ def load_config_dict(config_path: str | Path | None) -> dict[str, Any]:
 def _parse_configs(
     config_dict: Mapping[str, Any],
     *,
-    adapt_config_dict: Mapping[str, Any] | None = None,
     max_rounds: int | None = None,
     seed: int | None = None,
-) -> tuple[BloomConfig, AdaptConfig]:
-    """Parse Bloom and Adapt configs, auto-filling missing sections from Configs/*.yaml."""
+    ensemble_mode: str | None = None,
+    ensemble_temperature: float | None = None,
+) -> BloomConfig:
+    """Parse BloomConfig, auto-filling missing settings from Configs/bloom.yaml."""
     if not isinstance(config_dict, Mapping):
         raise ValueError("Configuration root must be a mapping/dictionary.")
 
     bloom_fields = set(BloomConfig.__dataclass_fields__.keys())
-    adapt_keys = {"enabled", "vision", "nlp", "lora", "training", "guard"}
 
     # Auto-load default Configs/bloom.yaml and merge any explicit bloom settings.
     bloom_base = _load_optional_yaml_defaults("bloom.yaml")
@@ -264,39 +264,15 @@ def _parse_configs(
         bloom_kwargs["max_rounds"] = int(max_rounds)
     if seed is not None:
         bloom_kwargs["seed"] = int(seed)
+    if ensemble_mode is not None and str(ensemble_mode).strip():
+        bloom_kwargs["ensemble_mode"] = str(ensemble_mode).strip()
+    if ensemble_temperature is not None:
+        bloom_kwargs["ensemble_temperature"] = float(ensemble_temperature)
     try:
         bloom_cfg = BloomConfig.from_dict(bloom_kwargs)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Invalid Bloom configuration: {exc}") from exc
-
-    # Auto-load default Configs/adapt.yaml and merge any explicit adapt settings.
-    adapt_base = _load_optional_yaml_defaults("adapt.yaml")
-    adapt_override: dict[str, Any] = {}
-    if "adapt" in config_dict:
-        if not isinstance(config_dict["adapt"], Mapping):
-            raise ValueError("Config section 'adapt' must be a mapping.")
-        adapt_override = dict(config_dict["adapt"])
-    elif any(k in adapt_keys for k in config_dict):
-        adapt_override = {k: v for k, v in config_dict.items() if k in adapt_keys}
-
-    if adapt_config_dict is not None:
-        if "adapt" in adapt_config_dict:
-            if not isinstance(adapt_config_dict["adapt"], Mapping):
-                raise ValueError("Adapt config section 'adapt' must be a mapping.")
-            extra_adapt = dict(adapt_config_dict["adapt"])
-        else:
-            extra_adapt = {k: v for k, v in adapt_config_dict.items() if k in adapt_keys}
-        adapt_override = _deep_merge_dicts(adapt_override, extra_adapt)
-
-    adapt_merged = _deep_merge_dicts(adapt_base, adapt_override)
-    adapt_kwargs = {k: v for k, v in adapt_merged.items() if k in adapt_keys}
-    try:
-        adapt_cfg = AdaptConfig.from_dict(adapt_kwargs)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid Adapt configuration: {exc}") from exc
-    if seed is not None:
-        adapt_cfg.training.seed = int(seed)
-    return bloom_cfg, adapt_cfg
+    return bloom_cfg
 
 
 def build_synthetic_smoke_dataset(
@@ -660,9 +636,6 @@ def _resolve_default_backbone(
         entries = sec_map.get(tier) or sec_map.get("tiny")
         if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes)):
             for entry in entries:
-                if isinstance(entry, Mapping) and entry.get("name") and entry.get("supports_lora", True):
-                    return str(entry["name"])
-            for entry in entries:
                 if isinstance(entry, Mapping) and entry.get("name"):
                     return str(entry["name"])
     return (
@@ -670,6 +643,51 @@ def _resolve_default_backbone(
         if task_name == "image_cls"
         else "sentence-transformers/all-MiniLM-L6-v2"
     )
+
+
+def _normalize_backbone_names(
+    task_name: Literal["image_cls", "text_cls"],
+    *,
+    backbone_name: str | None = None,
+    backbone_names: Sequence[str] | str | None = None,
+    smoke_test: bool = False,
+) -> list[str]:
+    """Normalize single or comma-separated/sequence backbone names into a non-empty list."""
+    parsed: list[str] = []
+    if isinstance(backbone_names, str):
+        parsed = [part.strip() for part in backbone_names.split(",") if part.strip()]
+    elif backbone_names is not None:
+        parsed = [str(part).strip() for part in backbone_names if str(part).strip()]
+
+    if not parsed and isinstance(backbone_name, str) and backbone_name.strip():
+        parsed = [part.strip() for part in backbone_name.split(",") if part.strip()]
+
+    if not parsed:
+        parsed = [_resolve_default_backbone(task_name, smoke_test=smoke_test)]
+    return parsed
+
+
+def _build_synthetic_backbones(
+    task_name: Literal["image_cls", "text_cls"],
+    backbone_names: Sequence[str],
+    *,
+    image_size: tuple[int, int] | int = 32,
+    embed_dims: Sequence[int] | None = None,
+    seed: int = 42,
+) -> list[torch.nn.Module]:
+    """Build distinct synthetic backbones for offline multi-backbone smoke tests."""
+    img_sz = int(image_size[0] if isinstance(image_size, (tuple, list)) else image_size)
+    built: list[torch.nn.Module] = []
+    for idx, _ in enumerate(backbone_names):
+        dim = int(embed_dims[idx]) if embed_dims is not None and idx < len(embed_dims) else (64 + 16 * idx)
+        with torch.random.fork_rng():
+            torch.manual_seed(int(seed) + idx)
+            if task_name == "image_cls":
+                mod: torch.nn.Module = TinySyntheticViT(image_size=img_sz, embed_dim=dim)
+            else:
+                mod = TinySyntheticTextEncoder(embed_dim=dim)
+        built.append(mod)
+    return built
 
 
 def _infer_initial_image_size(
@@ -761,6 +779,8 @@ def _create_task_plugin(
     *,
     label_mode: LabelMode | str,
     backbone_name: str | None,
+    backbone_names: Sequence[str] | None = None,
+    backbones: Sequence[Any] | None = None,
     device: str,
     amp_dtype: str,
     batch_size: int,
@@ -770,11 +790,13 @@ def _create_task_plugin(
     allow_synthetic_fallback: bool = False,
     hardware: HardwareProfile | None = None,
 ) -> ImageClassificationTask | TextClassificationTask:
-    resolved_backbone = (
-        backbone_name.strip()
-        if isinstance(backbone_name, str) and backbone_name.strip()
-        else _resolve_default_backbone(task_name, smoke_test=allow_synthetic_fallback)
+    resolved_names = _normalize_backbone_names(
+        task_name,
+        backbone_name=backbone_name,
+        backbone_names=backbone_names,
+        smoke_test=allow_synthetic_fallback,
     )
+    resolved_backbone = resolved_names[0]
     model_spec = _lookup_model_spec(task_name, resolved_backbone)
     if task_name == "image_cls":
         resolved_image_size = _infer_initial_image_size(
@@ -785,6 +807,8 @@ def _create_task_plugin(
         return ImageClassificationTask(
             label_mode=label_mode,
             backbone_name=resolved_backbone,
+            backbone_names=resolved_names,
+            backbones=backbones,
             image_size=resolved_image_size,
             batch_size=batch_size,
             device=device,
@@ -802,6 +826,8 @@ def _create_task_plugin(
     return TextClassificationTask(
         label_mode=label_mode,
         backbone_name=resolved_backbone,
+        backbone_names=resolved_names,
+        backbones=backbones,
         max_length=resolved_max_length,
         batch_size=batch_size,
         device=device,
@@ -912,7 +938,7 @@ def _load_filtered_hf_dataset(
     resolved_subset = subset.strip() if isinstance(subset, str) and subset.strip() else task_name
     resolved_split = split.strip() if isinstance(split, str) and split.strip() else "train"
 
-    hub = AdapterHub(
+    hub = HFHubManager(
         repo_id=clean_repo,
         secret_name=secret_name,
         repo_type="dataset",
@@ -958,120 +984,13 @@ def _load_filtered_hf_dataset(
     return samples, seed_labels, ground_truth
 
 
-def _try_load_pretrained_lora_from_hub(
-    task: ImageClassificationTask | TextClassificationTask,
-    *,
-    out_dir: str | Path,
-    hf_repo_id: str,
-    hf_path_in_repo: str | None,
-    hf_secret_name: str,
-    samples: Sequence[SampleRecord],
-) -> dict[str, Any] | None:
-    """Check HF Hub for an existing LoRA adapter and load it onto task.backbone when found."""
-    clean_repo = hf_repo_id.strip()
-    if not clean_repo:
-        return None
-
-    raw_subpath = (hf_path_in_repo or "weights").strip().strip("/")
-    if raw_subpath in ("", "."):
-        candidates = ["adapter", "."]
-    elif raw_subpath == "adapter" or raw_subpath.endswith("/adapter"):
-        candidates = [raw_subpath]
-    else:
-        candidates = [f"{raw_subpath}/adapter", raw_subpath]
-
-    hub = AdapterHub(
-        repo_id=clean_repo,
-        secret_name=hf_secret_name,
-        repo_type="model",
-    )
-    adapter_dir = Path(out_dir) / "adapter"
-
-    for subpath in candidates:
-        if not hub.has_remote_path(subpath, required_files=("adapter_config.json",)):
-            continue
-        downloaded = hub.download_artifacts(
-            subpath,
-            adapter_dir,
-            required_files=("adapter_config.json",),
-            missing_ok=True,
-        )
-        if downloaded is None:
-            continue
-
-        with torch.inference_mode(False):
-            task.backbone = LoRAManager.load_adapter(task.backbone, downloaded)
-        ds_hash = compute_dataset_hash(samples)
-        cfg_file = downloaded / "adapter_config.json"
-        cfg_bytes = cfg_file.read_bytes() if cfg_file.is_file() else b""
-        fp_hash = hashlib.sha256(
-            f"{clean_repo}\x00{subpath}\x00{task.backbone_name}\x00{ds_hash}\x00".encode("utf-8")
-            + cfg_bytes
-        ).hexdigest()[:24]
-        task._adapter_fingerprint = fp_hash
-        return {
-            "adapted": True,
-            "reused_pretrained": True,
-            "rolled_back": False,
-            "adapter_path": str(downloaded),
-            "fingerprint": fp_hash,
-            "reason": "Loaded pretrained LoRA adapter from Hugging Face Hub.",
-        }
-
-    warnings.warn(
-        f"Pretrained LoRA adapter was not found on Hugging Face Hub repo '{clean_repo}' "
-        f"(checked {candidates}); falling back to LoRA fine-tuning.",
-        UserWarning,
-        stacklevel=2,
-    )
-    return None
-
-
-def _deepcopy_backbone_safely(backbone: torch.nn.Module) -> torch.nn.Module:
-    """Deep-copy a backbone while temporarily detaching non-picklable tokenizer/segmenter hooks."""
-    targets: list[Any] = []
-    seen_ids: set[int] = set()
-
-    def _collect(obj: Any) -> None:
-        if obj is None or id(obj) in seen_ids:
-            return
-        seen_ids.add(id(obj))
-        targets.append(obj)
-
-    _collect(backbone)
-    base_attr = getattr(backbone, "base_model", None)
-    _collect(base_attr)
-    _collect(getattr(base_attr, "model", None))
-    if hasattr(backbone, "get_base_model"):
-        try:
-            _collect(backbone.get_base_model())
-        except Exception:
-            pass
-
-    detached: list[tuple[Any, str, Any]] = []
-    for obj in targets:
-        obj_dict = getattr(obj, "__dict__", None)
-        if not isinstance(obj_dict, dict):
-            continue
-        for attr_name in ("tokenizer", "word_segmenter"):
-            if attr_name in obj_dict:
-                detached.append((obj, attr_name, obj_dict[attr_name]))
-                setattr(obj, attr_name, None)
-
-    try:
-        return copy.deepcopy(backbone)
-    finally:
-        for obj, attr_name, orig_val in detached:
-            setattr(obj, attr_name, orig_val)
-
-
 def save_inference_state(
     output_dir: str | Path,
     *,
     task_name: str,
     backbone_name: str,
     label_mode: LabelMode | str,
-    embeddings: torch.Tensor,
+    embeddings: torch.Tensor | Sequence[torch.Tensor],
     sample_ids: Sequence[str],
     assignments: Mapping[str, LabelAssignment],
     bloom_cfg: BloomConfig,
@@ -1079,86 +998,138 @@ def save_inference_state(
     embedding_center: torch.Tensor | None = None,
     calibrated_tau_sim: float | None = None,
     calibrated_tau_margin: float | None = None,
+    backbone_names: Sequence[str] | None = None,
+    backbones: Sequence[torch.nn.Module | None] | None = None,
+    per_backbone_centers: Sequence[torch.Tensor | None] | None = None,
+    per_backbone_banks: Sequence[PrototypeBank] | None = None,
 ) -> tuple[Path, Path]:
-    """Persist prototype tensors, optional embedding center, backbone weights, and metadata."""
+    """Persist prototype tensors, optional embedding centers, backbone weights, and metadata."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    used_center: torch.Tensor | None = None
-    norm_embeddings = embeddings
-    if embedding_center is not None:
-        center_cpu = embedding_center.detach().cpu().to(dtype=torch.float32)
-        if center_cpu.ndim == 1:
-            center_cpu = center_cpu.unsqueeze(0)
-        if center_cpu.ndim != 2 or center_cpu.shape != (1, embeddings.shape[1]):
-            raise ValueError(
-                f"embedding_center must have shape [1, {embeddings.shape[1]}] or [{embeddings.shape[1]}], "
-                f"got {tuple(embedding_center.shape)}."
-            )
-        used_center = center_cpu
-        if embeddings.shape[0] > 0:
-            norm_embeddings, _ = center_and_normalize_fp32(embeddings, center=used_center)
-    elif getattr(bloom_cfg, "center_embeddings", False):
-        norm_embeddings, used_center_dev = center_and_normalize_fp32(embeddings)
-        used_center = used_center_dev.detach().cpu().to(dtype=torch.float32)
+    resolved_names = (
+        [str(n).strip() for n in backbone_names if str(n).strip()]
+        if backbone_names is not None
+        else [backbone_name]
+    )
+    if not resolved_names:
+        resolved_names = [backbone_name]
+
+    raw_emb_list: list[torch.Tensor] = (
+        [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
+    )
+    if not raw_emb_list:
+        raise ValueError("embeddings must contain at least one embedding tensor.")
+
+    n_backbones = max(len(resolved_names), len(raw_emb_list))
+    ensemble_mode = str(getattr(bloom_cfg, "ensemble_mode", "softmax"))
+    ensemble_temperature = float(getattr(bloom_cfg, "ensemble_temperature", 0.10))
+    ensemble_weights = (
+        [float(w) for w in bloom_cfg.ensemble_weights]
+        if getattr(bloom_cfg, "ensemble_weights", None) is not None
+        else None
+    )
+
+    used_centers: list[torch.Tensor | None] = []
+    normed_list: list[torch.Tensor] = []
+    for idx, emb in enumerate(raw_emb_list):
+        cand_center: torch.Tensor | None = None
+        if per_backbone_centers is not None and idx < len(per_backbone_centers):
+            cand_center = per_backbone_centers[idx]
+        elif idx == 0 and embedding_center is not None:
+            cand_center = embedding_center
+
+        if cand_center is not None:
+            center_cpu = cand_center.detach().cpu().to(dtype=torch.float32)
+            if center_cpu.ndim == 1:
+                center_cpu = center_cpu.unsqueeze(0)
+            if center_cpu.ndim != 2 or center_cpu.shape != (1, emb.shape[1]):
+                raise ValueError(
+                    f"embedding_center must have shape [1, {emb.shape[1]}] or [{emb.shape[1]}], "
+                    f"got {tuple(cand_center.shape)}."
+                )
+            used_centers.append(center_cpu)
+            if emb.shape[0] > 0:
+                norm_emb, _ = center_and_normalize_fp32(emb, center=center_cpu)
+            else:
+                norm_emb = emb
+            normed_list.append(norm_emb)
+        elif getattr(bloom_cfg, "center_embeddings", False):
+            norm_emb, used_center_dev = center_and_normalize_fp32(emb)
+            used_centers.append(used_center_dev.detach().cpu().to(dtype=torch.float32))
+            normed_list.append(norm_emb)
+        else:
+            used_centers.append(None)
+            normed_list.append(emb)
 
     labeled_map: dict[str, list[str]] = {}
     for sid, assign in assignments.items():
         if assign.status in ("seed", "auto", "reviewed") and assign.labels:
             labeled_map[sid] = list(assign.labels)
 
-    bank = PrototypeBank(
-        max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
-        update_mode=bloom_cfg.prototype_update_mode,
-        ema_momentum=bloom_cfg.ema_momentum,
-        anchor_seeds=bloom_cfg.anchor_seeds,
-        scoring_mode=bloom_cfg.scoring_mode,
-        centroid_weight=bloom_cfg.centroid_weight,
-    )
-    if labeled_map:
-        bank.init_anchors(norm_embeddings, sample_ids, labeled_map)
+    if per_backbone_banks is not None and len(per_backbone_banks) > 0:
+        banks = list(per_backbone_banks)
+    else:
+        banks = []
+        if len(normed_list) >= 2 and ensemble_mode == "concat":
+            fused_emb = concat_ensemble_embeddings(normed_list, weights=ensemble_weights)
+            bank = PrototypeBank(
+                max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
+                update_mode=bloom_cfg.prototype_update_mode,
+                ema_momentum=bloom_cfg.ema_momentum,
+                anchor_seeds=bloom_cfg.anchor_seeds,
+                scoring_mode=bloom_cfg.scoring_mode,
+                centroid_weight=bloom_cfg.centroid_weight,
+            )
+            if labeled_map:
+                bank.init_anchors(fused_emb, sample_ids, labeled_map)
+            banks.append(bank)
+        else:
+            for norm_emb in normed_list:
+                bank = PrototypeBank(
+                    max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
+                    update_mode=bloom_cfg.prototype_update_mode,
+                    ema_momentum=bloom_cfg.ema_momentum,
+                    anchor_seeds=bloom_cfg.anchor_seeds,
+                    scoring_mode=bloom_cfg.scoring_mode,
+                    centroid_weight=bloom_cfg.centroid_weight,
+                )
+                if labeled_map:
+                    bank.init_anchors(norm_emb, sample_ids, labeled_map)
+                banks.append(bank)
 
     proto_tensors: dict[str, torch.Tensor] = {}
-    for cls_name in bank.classes:
-        proto_tensors[f"proto::{cls_name}"] = bank.get_class_prototypes(cls_name).detach().cpu()
-    if used_center is not None:
-        proto_tensors["meta::embedding_center"] = used_center
+    primary_bank = banks[0]
+    if len(banks) == 1:
+        for cls_name in primary_bank.classes:
+            proto_tensors[f"proto::{cls_name}"] = primary_bank.get_class_prototypes(cls_name).detach().cpu()
 
-    adapter_merged = False
-    adapter_dir: str | None = None
-    if backbone is not None:
-        is_peft = (
-            hasattr(backbone, "peft_config")
-            or hasattr(backbone, "merge_and_unload")
-            or (hasattr(backbone, "save_pretrained") and hasattr(backbone, "get_base_model"))
-        )
-        saved_backbone = backbone
-        if is_peft and hasattr(backbone, "merge_and_unload"):
-            try:
-                copied = _deepcopy_backbone_safely(backbone)
-                merged = copied.merge_and_unload()
-                if isinstance(merged, torch.nn.Module):
-                    saved_backbone = merged
-                    adapter_merged = True
-            except Exception:
-                saved_backbone = backbone
+    for b_idx, bank in enumerate(banks):
+        for cls_name in bank.classes:
+            proto_tensors[f"proto_b{b_idx}::{cls_name}"] = bank.get_class_prototypes(cls_name).detach().cpu()
 
-        if is_peft and (
-            hasattr(backbone, "save_pretrained")
-            or hasattr(getattr(backbone, "backbone", None), "save_pretrained")
-        ):
-            LoRAManager.save_adapter(backbone, out / "adapter")
-            adapter_dir = "adapter"
-            if not adapter_merged and hasattr(backbone, "get_base_model"):
-                try:
-                    base_mod = backbone.get_base_model()
-                    if isinstance(base_mod, torch.nn.Module):
-                        saved_backbone = base_mod
-                except Exception:
-                    pass
+    if used_centers and used_centers[0] is not None:
+        proto_tensors["meta::embedding_center"] = used_centers[0]
+    for c_idx, center_t in enumerate(used_centers):
+        if center_t is not None:
+            proto_tensors[f"meta::center_b{c_idx}"] = center_t
 
-        for key, tensor in saved_backbone.state_dict().items():
-            proto_tensors[f"backbone::{key}"] = tensor.detach().cpu()
+    backbone_modules: list[torch.nn.Module | None] = []
+    if backbones is not None and len(backbones) > 0:
+        backbone_modules = list(backbones)
+    elif backbone is not None:
+        backbone_modules = [backbone]
+
+    has_any_backbone_weights = False
+    for m_idx, mod in enumerate(backbone_modules):
+        if mod is None or not isinstance(mod, torch.nn.Module):
+            continue
+        has_any_backbone_weights = True
+        for key, tensor in mod.state_dict().items():
+            cpu_t = tensor.detach().cpu()
+            if m_idx == 0 and len(backbone_modules) == 1:
+                proto_tensors[f"backbone::{key}"] = cpu_t
+            proto_tensors[f"backbone_b{m_idx}::{key}"] = cpu_t
 
     state_path = out / "infer_state.pt"
     torch.save(proto_tensors, state_path)
@@ -1169,19 +1140,23 @@ def save_inference_state(
     )
     meta: dict[str, Any] = {
         "task": task_name,
-        "backbone_name": backbone_name,
+        "backbone_name": resolved_names[0],
+        "backbone_names": resolved_names,
+        "n_backbones": n_backbones,
+        "ensemble_mode": ensemble_mode,
+        "ensemble_temperature": ensemble_temperature,
+        "ensemble_weights": ensemble_weights,
+        "per_backbone_dims": [int(emb.shape[1]) for emb in raw_emb_list],
+        "has_per_backbone_centers": [c is not None for c in used_centers],
         "label_mode": LabelMode(label_mode).value,
-        "classes": list(bank.classes),
+        "classes": list(primary_bank.classes),
         "tau_sim": eff_tau_sim,
         "tau_margin": eff_tau_margin,
-        "center_embeddings": bool(used_center is not None),
+        "center_embeddings": any(c is not None for c in used_centers),
         "scoring_mode": str(bloom_cfg.scoring_mode),
         "centroid_weight": float(bloom_cfg.centroid_weight),
-        "has_backbone_weights": backbone is not None,
-        "adapter_merged": adapter_merged,
+        "has_backbone_weights": has_any_backbone_weights,
     }
-    if adapter_dir is not None:
-        meta["adapter_dir"] = adapter_dir
     meta_path = out / "infer_meta.json"
     with meta_path.open("w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=2)
@@ -1190,7 +1165,7 @@ def save_inference_state(
 
 
 def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, Any]]:
-    """Load saved prototypes, backbone weights, and metadata for batch inference."""
+    """Load saved prototypes, backbone weights, and metadata for single/multi-backbone inference."""
     target = Path(state_dir_or_file)
     if target.is_dir():
         state_path = target / "infer_state.pt"
@@ -1208,22 +1183,60 @@ def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch
     with meta_path.open("r", encoding="utf-8") as handle:
         meta = json.load(handle)
 
-    if isinstance(meta.get("adapter_dir"), str) and meta["adapter_dir"]:
-        raw_adapter = Path(meta["adapter_dir"])
-        if not raw_adapter.is_absolute():
-            candidate_adapter = meta_path.parent / raw_adapter
-            if candidate_adapter.exists():
-                meta["adapter_dir"] = str(candidate_adapter.resolve())
-
     prototypes: dict[str, torch.Tensor] = {}
     backbone_state: dict[str, torch.Tensor] = {}
+    indexed_protos: dict[int, dict[str, torch.Tensor]] = {}
+    indexed_centers: dict[int, torch.Tensor] = {}
+    indexed_backbones: dict[int, dict[str, torch.Tensor]] = {}
+
     for key, tensor in raw_tensors.items():
         if key == "meta::embedding_center":
             meta["_embedding_center"] = tensor.detach().cpu().to(dtype=torch.float32)
+        elif key.startswith("meta::center_b"):
+            idx_str, _, _ = key[len("meta::center_b") :].partition("::")
+            if idx_str.isdigit():
+                indexed_centers[int(idx_str)] = tensor.detach().cpu().to(dtype=torch.float32)
         elif key.startswith("proto::"):
             prototypes[key[len("proto::") :]] = tensor
+        elif key.startswith("proto_b"):
+            rest = key[len("proto_b") :]
+            idx_str, sep, cls_name = rest.partition("::")
+            if sep and idx_str.isdigit():
+                indexed_protos.setdefault(int(idx_str), {})[cls_name] = tensor
         elif key.startswith("backbone::"):
             backbone_state[key[len("backbone::") :]] = tensor
+        elif key.startswith("backbone_b"):
+            rest = key[len("backbone_b") :]
+            idx_str, sep, param_key = rest.partition("::")
+            if sep and idx_str.isdigit():
+                indexed_backbones.setdefault(int(idx_str), {})[param_key] = tensor
+
+    if not prototypes and 0 in indexed_protos:
+        prototypes = dict(indexed_protos[0])
+    if not backbone_state and 0 in indexed_backbones:
+        backbone_state = dict(indexed_backbones[0])
+
+    n_backbones = int(meta.get("n_backbones", len(meta.get("backbone_names", [])) or 1))
+    if indexed_protos:
+        meta["_per_backbone_prototypes"] = [indexed_protos[i] for i in sorted(indexed_protos)]
+    elif prototypes:
+        meta["_per_backbone_prototypes"] = [prototypes]
+    else:
+        meta["_per_backbone_prototypes"] = []
+
+    if indexed_centers:
+        meta["_per_backbone_centers"] = [indexed_centers.get(i) for i in range(n_backbones)]
+    elif "_embedding_center" in meta:
+        meta["_per_backbone_centers"] = [meta["_embedding_center"]]
+    else:
+        meta["_per_backbone_centers"] = [None] * n_backbones
+
+    if indexed_backbones:
+        meta["_per_backbone_states"] = [indexed_backbones.get(i, {}) for i in range(n_backbones)]
+    elif backbone_state:
+        meta["_per_backbone_states"] = [backbone_state]
+    else:
+        meta["_per_backbone_states"] = [{} for _ in range(n_backbones)]
 
     return prototypes, backbone_state, meta
 
@@ -1236,13 +1249,13 @@ def run_train_pipeline(
     task_name: Literal["image_cls", "text_cls"] = "image_cls",
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
     config_path: str | Path | None = None,
-    adapt_config_path: str | Path | None = None,
     data_path: str | Path | None = None,
     seeds_path: str | Path | None = None,
     seeds_per_class: int | None = None,
     backbone_name: str | None = None,
-    adapt: bool = True,
-    use_lora: bool = True,
+    backbone_names: Sequence[str] | str | None = None,
+    ensemble_mode: str | None = None,
+    ensemble_temperature: float | None = None,
     run_bloom: bool = True,
     output_dir: str | Path = "Outputs/train",
     assets_dir: str | Path = "Assets",
@@ -1259,27 +1272,20 @@ def run_train_pipeline(
     batch_size: int | None = None,
     image_size: int | None = None,
     max_length: int | None = None,
-    adapt_epochs: int | None = None,
-    lora_rank: int | None = None,
-    lora_alpha: int | None = None,
-    lr: float | None = None,
     amp_dtype: str | None = None,
     hf_split: str | None = None,
     hf_subset: str | None = None,
     image_col: str | None = None,
     max_samples: int | None = None,
     sample_fraction: float | None = None,
-    hf_repo_id: str | None = None,
-    hf_path_in_repo: str | None = None,
     hf_secret_name: str = "HF_TOKEN",
-    use_pretrained_lora: bool = False,
     hf_dataset_repo_id: str | None = None,
     hf_dataset_subset: str | None = None,
     hf_dataset_split: str = "train",
     use_filtered_dataset: bool = False,
     filtered_min_confidence: float = 0.0,
 ) -> dict[str, Any]:
-    """Execute end-to-end training: DataLoader -> Adapt -> Checkpoint -> Featurize -> Bloom -> Export."""
+    """Execute end-to-end pipeline: DataLoader -> Featurize (single/ensemble) -> Bloom -> Export."""
     seed_everything(seed)
     safe_db_name = _validate_db_name(db_name)
     resolved_device, hw_profile = _resolve_device(device)
@@ -1288,29 +1294,20 @@ def run_train_pipeline(
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = out_dir / "checkpoints"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     cfg_dict = load_config_dict(config_path)
-    adapt_cfg_dict = load_config_dict(adapt_config_path) if adapt_config_path is not None else None
-    bloom_cfg, adapt_cfg = _parse_configs(
+    bloom_cfg = _parse_configs(
         cfg_dict,
-        adapt_config_dict=adapt_cfg_dict,
         max_rounds=max_rounds,
         seed=seed,
+        ensemble_mode=ensemble_mode,
+        ensemble_temperature=ensemble_temperature,
     )
-    if batch_size is not None:
-        adapt_cfg.training.batch_size = max(1, int(batch_size))
-    if adapt_epochs is not None:
-        adapt_cfg.training.epochs = max(1, int(adapt_epochs))
-    if lora_rank is not None:
-        adapt_cfg.lora.rank = max(1, int(lora_rank))
-    if lora_alpha is not None:
-        adapt_cfg.lora.alpha = max(1, int(lora_alpha))
-    if lr is not None:
-        adapt_cfg.training.lr = float(lr)
-    if amp_dtype is not None and str(amp_dtype).strip():
-        adapt_cfg.training.amp_dtype = str(amp_dtype).strip()
+    resolved_amp_dtype = (
+        str(amp_dtype).strip()
+        if amp_dtype is not None and str(amp_dtype).strip()
+        else ("fp32" if smoke_test else hw_profile.amp_dtype)
+    )
 
     synthetic_images: dict[str, torch.Tensor] | None = None
     if smoke_test:
@@ -1318,9 +1315,6 @@ def run_train_pipeline(
             task_name=task_name,
             label_mode=label_mode,
             seed=seed,
-        )
-        effective_backbone = backbone_name or (
-            "TinySyntheticViT" if task_name == "image_cls" else "TinySyntheticTextEncoder"
         )
         effective_batch_size = (
             min(max(1, int(batch_size)), len(samples))
@@ -1379,19 +1373,16 @@ def run_train_pipeline(
                 max_samples=max_samples,
                 sample_fraction=sample_fraction,
             )
-        effective_backbone = backbone_name or _resolve_default_backbone(
-            task_name, smoke_test=False
-        )
-        effective_batch_size = adapt_cfg.training.batch_size
+        effective_batch_size = max(1, int(batch_size)) if batch_size is not None else hw_profile.batch_size
         allow_synth_fallback = False
 
-    model_spec = _lookup_model_spec(task_name, effective_backbone)
-    if (
-        task_name == "text_cls"
-        and model_spec.get("mlm_capable") is False
-        and adapt_cfg.nlp.objective.lower() == "mlm"
-    ):
-        adapt_cfg.nlp.objective = "simcse"
+    resolved_backbone_names = _normalize_backbone_names(
+        task_name,
+        backbone_name=backbone_name,
+        backbone_names=backbone_names,
+        smoke_test=smoke_test,
+    )
+    effective_backbone = resolved_backbone_names[0]
 
     if ground_truth:
         gt_path = out_dir / "ground_truth.json"
@@ -1406,14 +1397,26 @@ def run_train_pipeline(
             # Keep explicit CLI batch_size from being clamped down by hardware preset defaults.
             task_hw = replace(task_hw, batch_size=max(1, int(batch_size)))
         if amp_dtype is not None and str(amp_dtype).strip():
-            task_hw = replace(task_hw, amp_dtype=adapt_cfg.training.amp_dtype)
+            task_hw = replace(task_hw, amp_dtype=resolved_amp_dtype)
+
+    synth_backbones: list[torch.nn.Module] | None = None
+    if smoke_test and len(resolved_backbone_names) > 1:
+        img_sz = (max(1, int(image_size)), max(1, int(image_size))) if image_size is not None else (32, 32)
+        synth_backbones = _build_synthetic_backbones(
+            task_name,
+            resolved_backbone_names,
+            image_size=img_sz,
+            seed=seed,
+        )
 
     task = _create_task_plugin(
         task_name,
         label_mode=label_mode,
         backbone_name=effective_backbone,
+        backbone_names=resolved_backbone_names,
+        backbones=synth_backbones,
         device=resolved_device,
-        amp_dtype=adapt_cfg.training.amp_dtype,
+        amp_dtype=resolved_amp_dtype,
         batch_size=effective_batch_size,
         image_size=image_size,
         max_length=max_length,
@@ -1421,76 +1424,37 @@ def run_train_pipeline(
         allow_synthetic_fallback=allow_synth_fallback,
         hardware=task_hw,
     )
-    if not smoke_test and task_name == "image_cls" and effective_backbone != "TinySyntheticViT":
+    if (
+        not smoke_test
+        and task_name == "image_cls"
+        and len(task.backbone_names) == 1
+        and effective_backbone != "TinySyntheticViT"
+    ):
         preferred_sz = max(1, int(image_size)) if image_size is not None else task.image_size[0]
         task.image_size = _infer_vision_image_size(task.backbone, preferred_size=preferred_sz)
 
-    adapt_result: dict[str, Any] | None = None
-    has_peft = _has_package("peft")
-    if adapt and use_lora and not has_peft:
-        warnings.warn(
-            "LoRA adaptation was requested (--adapt/--use-lora), but 'peft' is not installed. "
-            "Falling back to non-LoRA adaptation. Install with `pip install peft`.",
-            UserWarning,
-            stacklevel=2,
+    if len(task.backbone_names) > 1:
+        embeddings_list, sample_ids = task.featurize_ensemble(samples, use_cache=not smoke_test)
+        for emb in embeddings_list:
+            if not torch.isfinite(emb).all():
+                raise ValueError("Extracted ensemble embeddings contain NaN or Inf values.")
+        embeddings_for_bloom: torch.Tensor | list[torch.Tensor] = embeddings_list
+        vis_embeddings = concat_ensemble_embeddings(
+            embeddings_list,
+            weights=bloom_cfg.ensemble_weights,
         )
-    actual_use_lora = bool(use_lora and has_peft)
-    if adapt:
-        if not smoke_test and actual_use_lora and use_pretrained_lora:
-            if hf_repo_id and hf_repo_id.strip():
-                adapt_result = _try_load_pretrained_lora_from_hub(
-                    task,
-                    out_dir=out_dir,
-                    hf_repo_id=hf_repo_id.strip(),
-                    hf_path_in_repo=hf_path_in_repo,
-                    hf_secret_name=hf_secret_name,
-                    samples=samples,
-                )
-            else:
-                warnings.warn(
-                    "use_pretrained_lora=True requires hf_repo_id; falling back to LoRA fine-tuning.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-        if adapt_result is None:
-            adapt_result = task.adapt(
-                samples,
-                adapt_cfg=adapt_cfg,
-                seed_labels=seed_labels or None,
-                hardware=task_hw,
-                use_lora=actual_use_lora,
-                checkpoint_dir=ckpt_dir,
-                smoke_test=smoke_test,
-            )
-            ckpt_path = (adapt_result.get("train_result") or {}).get("checkpoint_path")
-            if ckpt_path and Path(ckpt_path).exists():
-                # Verify saved checkpoint payload contains full resume state without mutating rollback state
-                payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-                required_keys = {"model", "optimizer", "scheduler", "rng_state"}
-                has_keys = required_keys.issubset(payload.keys())
-                all_finite = all(
-                    torch.isfinite(v).all().item()
-                    for v in payload.get("model", {}).values()
-                    if isinstance(v, torch.Tensor)
-                )
-                adapt_result["checkpoint_verified"] = bool(has_keys and all_finite)
-
-    if (
-        adapt_result is not None
-        and isinstance(adapt_result.get("after_embeddings"), torch.Tensor)
-        and isinstance(adapt_result.get("sample_ids"), (list, tuple))
-        and len(adapt_result["sample_ids"]) == len(samples)
-    ):
-        embeddings = adapt_result["after_embeddings"]
-        sample_ids = list(adapt_result["sample_ids"])
     else:
-        embeddings, sample_ids = task.featurize(samples, use_cache=False)
-    if not torch.isfinite(embeddings).all():
-        raise ValueError("Extracted embeddings contain NaN or Inf values.")
+        single_embeddings, sample_ids = task.featurize(samples, use_cache=not smoke_test)
+        if not torch.isfinite(single_embeddings).all():
+            raise ValueError("Extracted embeddings contain NaN or Inf values.")
+        embeddings_for_bloom = single_embeddings
+        vis_embeddings = single_embeddings
 
     propose_result: dict[str, Any] = {}
     exported_path: Path | None = None
     filtered_summary: dict[str, Any] | None = None
+    bloom_history: dict[str, list[float]] = {}
+    bloom_history_path: Path | None = None
     session_db_path = out_dir / safe_db_name
 
     if run_bloom:
@@ -1522,7 +1486,7 @@ def run_train_pipeline(
             )
 
         propose_result = task.propose(
-            embeddings,
+            embeddings_for_bloom,
             sample_ids,
             seed_labels,
             auditor=auditor,
@@ -1530,22 +1494,42 @@ def run_train_pipeline(
             session=session,
         )
         session.close()
+        rounds: list[RoundSummary] = list(propose_result.get("rounds") or [])
+        bloom_history = {
+            "coverage": [float(r.coverage) for r in rounds],
+            "accepted_count": [float(r.accepted_count) for r in rounds],
+            "audit_error_rate": [float(r.audit_error_rate) for r in rounds],
+            "tau_sim": [float(r.tau_sim_used) for r in rounds],
+        }
+        bloom_history_path = out_dir / "bloom_history.json"
+        with bloom_history_path.open("w", encoding="utf-8") as handle:
+            json.dump(bloom_history, handle, indent=2)
+
         assignments: dict[str, LabelAssignment] = propose_result["assignments"]
         exported_path = task.export(samples, assignments, out_dir, fmt=export_format)
         final_tau_sim = propose_result.get("final_tau_sim")
         if final_tau_sim is None:
             final_tau_sim = propose_result.get("calibrated_tau_sim")
+        backbone_modules = (
+            list(task._backbones)
+            if getattr(task, "_backbones", None) is not None
+            else ([task.backbone] if isinstance(task.backbone, torch.nn.Module) else None)
+        )
         state_path, meta_path = save_inference_state(
             out_dir,
             task_name=task_name,
             backbone_name=effective_backbone,
+            backbone_names=task.backbone_names,
             label_mode=label_mode,
-            embeddings=embeddings,
+            embeddings=embeddings_for_bloom,
             sample_ids=sample_ids,
             assignments=assignments,
             bloom_cfg=bloom_cfg,
             backbone=task.backbone if isinstance(task.backbone, torch.nn.Module) else None,
+            backbones=backbone_modules,
             embedding_center=propose_result.get("embedding_center"),
+            per_backbone_centers=propose_result.get("per_backbone_centers"),
+            per_backbone_banks=propose_result.get("per_backbone_banks"),
             calibrated_tau_sim=final_tau_sim,
             calibrated_tau_margin=propose_result.get("calibrated_tau_margin"),
         )
@@ -1572,15 +1556,10 @@ def run_train_pipeline(
     if visualize:
         vis_dir = Path(assets_dir)
         vis_dir.mkdir(parents=True, exist_ok=True)
-        if adapt_result and adapt_result.get("train_result"):
-            tr = adapt_result["train_result"]
-            history = {
-                "step_losses": [float(x) for x in tr.get("step_losses", [])],
-                "grad_norms": [float(x) for x in tr.get("grad_norms", [])],
-            }
-            if history["step_losses"]:
-                p_curve = plot_training_curves(history, vis_dir / "training_curves.png")
-                plot_paths["training_curves"] = str(p_curve)
+        if bloom_history.get("coverage"):
+            p_curve = plot_bloom_curves(bloom_history, vis_dir / "training_curves.png")
+            plot_paths["training_curves"] = str(p_curve)
+            plot_paths["bloom_curves"] = str(p_curve)
 
         vis_labels = [
             (assignments[sid].labels[0] if sid in assignments and assignments[sid].labels else "unknown")
@@ -1588,7 +1567,7 @@ def run_train_pipeline(
         ]
         anchor_mask = [sid in seed_labels for sid in sample_ids]
         p_proj = plot_embedding_projection(
-            embeddings,
+            vis_embeddings,
             vis_labels,
             method="umap",
             save_path=vis_dir / "embedding_projection.png",
@@ -1608,10 +1587,13 @@ def run_train_pipeline(
         "device": resolved_device,
         "hardware": hw_profile.recommended_preset,
         "num_samples": len(samples),
-        "embeddings_shape": tuple(embeddings.shape),
-        "embeddings_dtype": str(embeddings.dtype),
-        "adapt_result": adapt_result,
+        "backbone_names": list(task.backbone_names),
+        "n_backbones": len(task.backbone_names),
+        "ensemble_mode": bloom_cfg.ensemble_mode,
+        "embeddings_shape": tuple(vis_embeddings.shape),
+        "embeddings_dtype": str(vis_embeddings.dtype),
         "bloom_result": propose_result,
+        "bloom_history": str(bloom_history_path) if bloom_history_path is not None else None,
         "metrics": eval_metrics,
         "exported_path": str(exported_path) if exported_path else None,
         "session_db": str(session_db_path) if run_bloom else None,
@@ -1751,7 +1733,12 @@ def run_eval_pipeline(
             smoke_store.close()
         assignments = propose_res["assignments"]
         round_summaries = propose_res["rounds"]
-        history = {"step_losses": [0.9, 0.6, 0.4], "grad_norms": [1.1, 0.8, 0.5]}
+        history = {
+            "coverage": [float(r.coverage) for r in round_summaries],
+            "accepted_count": [float(r.accepted_count) for r in round_summaries],
+            "audit_error_rate": [float(r.audit_error_rate) for r in round_summaries],
+            "tau_sim": [float(r.tau_sim_used) for r in round_summaries],
+        }
     else:
         if session_db is not None:
             resolved_db_path = _resolve_session_db_path(session_db, safe_db_name)
@@ -1816,8 +1803,8 @@ def run_eval_pipeline(
     if visualize:
         vis_dir = Path(assets_dir)
         vis_dir.mkdir(parents=True, exist_ok=True)
-        if history and history.get("step_losses"):
-            p_curve = plot_training_curves(history, vis_dir / "training_curves.png")
+        if history and (history.get("coverage") or history.get("step_losses")):
+            p_curve = plot_bloom_curves(history, vis_dir / "training_curves.png")
             plot_paths["training_curves"] = str(p_curve)
 
         if embeddings is not None and embeddings.shape[0] >= 2:
@@ -1875,8 +1862,9 @@ def run_infer_pipeline(
     image_col: str | None = None,
     max_samples: int | None = None,
     sample_fraction: float | None = None,
+    backbone_names: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Run @torch.inference_mode() batch prediction from saved prototypes and backbone."""
+    """Run @torch.inference_mode() batch prediction from saved prototypes and single/multi-backbone."""
     seed_everything(seed)
     _validate_db_name(db_name)
     resolved_device, _ = _resolve_device(device)
@@ -1884,8 +1872,8 @@ def run_infer_pipeline(
         resolved_device = "cpu"
 
     cfg_dict = load_config_dict(config_path)
-    bloom_cfg, adapt_cfg = _parse_configs(cfg_dict, seed=seed)
-    resolved_amp_dtype = amp_dtype or adapt_cfg.training.amp_dtype
+    bloom_cfg = _parse_configs(cfg_dict, seed=seed)
+    resolved_amp_dtype = amp_dtype or ("fp32" if smoke_test else "auto")
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1899,17 +1887,33 @@ def run_infer_pipeline(
             label_mode=eff_mode,
             seed=seed,
         )
+        smoke_names = _normalize_backbone_names(
+            eff_task,
+            backbone_names=backbone_names,
+            smoke_test=True,
+        )
+        smoke_backbones = (
+            _build_synthetic_backbones(eff_task, smoke_names, image_size=(32, 32), seed=seed)
+            if len(smoke_names) > 1
+            else None
+        )
         ref_task = _create_task_plugin(
             eff_task,
             label_mode=eff_mode,
-            backbone_name=None,
+            backbone_name=smoke_names[0],
+            backbone_names=smoke_names,
+            backbones=smoke_backbones,
             device=resolved_device,
             amp_dtype="fp32",
             batch_size=min(6, len(samples)),
             synthetic_images=synthetic_images,
             allow_synthetic_fallback=True,
         )
-        ref_emb, ref_ids = ref_task.featurize(samples, use_cache=False)
+        if len(smoke_names) > 1:
+            ref_emb: torch.Tensor | list[torch.Tensor]
+            ref_emb, ref_ids = ref_task.featurize_ensemble(samples, use_cache=False)
+        else:
+            ref_emb, ref_ids = ref_task.featurize(samples, use_cache=False)
         seed_assigns = {
             sid: LabelAssignment(
                 sample_id=sid,
@@ -1924,13 +1928,15 @@ def run_infer_pipeline(
         state_file, _ = save_inference_state(
             out_dir,
             task_name=eff_task,
-            backbone_name="TinySyntheticViT" if eff_task == "image_cls" else "TinySyntheticTextEncoder",
+            backbone_name=smoke_names[0],
+            backbone_names=smoke_names,
             label_mode=eff_mode,
             embeddings=ref_emb,
             sample_ids=ref_ids,
             assignments=seed_assigns,
             bloom_cfg=bloom_cfg,
             backbone=ref_task.backbone if isinstance(ref_task.backbone, torch.nn.Module) else None,
+            backbones=smoke_backbones,
         )
         prototypes, backbone_state, meta = load_inference_state(state_file)
         infer_samples = samples
@@ -1955,44 +1961,59 @@ def run_infer_pipeline(
             sample_fraction=sample_fraction,
         )
 
-    task = _create_task_plugin(
-        eff_task,
-        label_mode=eff_mode,
-        backbone_name=meta.get("backbone_name"),
-        device=resolved_device,
-        amp_dtype=resolved_amp_dtype,
-        batch_size=batch_size,
-        image_size=image_size,
-        max_length=max_length,
-        synthetic_images=synthetic_images,
-        allow_synthetic_fallback=smoke_test,
+    meta_backbone_names = meta.get("backbone_names") or (
+        [meta["backbone_name"]] if meta.get("backbone_name") else None
     )
-    if isinstance(task.backbone, torch.nn.Module):
-        adapter_dir_raw = meta.get("adapter_dir")
-        adapter_merged = bool(meta.get("adapter_merged", False))
-        if backbone_state:
-            expected_keys = set(task.backbone.state_dict().keys())
-            matched_keys = expected_keys & set(backbone_state.keys())
-            if not matched_keys:
-                if not adapter_dir_raw:
-                    raise RuntimeError(
-                        "Loaded backbone state matched 0 expected parameters; "
-                        "LoRA weights may be unmerged or incompatible with the target backbone."
-                    )
-            else:
-                incompatible = task.backbone.load_state_dict(backbone_state, strict=False)
-                if not adapter_dir_raw and any("lora_" in k for k in incompatible.unexpected_keys):
-                    raise RuntimeError(
-                        "Loaded backbone state contains unmerged LoRA keys without an adapter directory."
-                    )
-        if adapter_dir_raw and not adapter_merged:
-            with torch.inference_mode(False):
-                task.backbone = LoRAManager.load_adapter(task.backbone, Path(str(adapter_dir_raw)))
-        task.backbone.eval()
+    n_backbones = int(meta.get("n_backbones", len(meta_backbone_names) if meta_backbone_names else 1))
+    ensemble_mode = str(meta.get("ensemble_mode", bloom_cfg.ensemble_mode))
+    ensemble_temperature = float(meta.get("ensemble_temperature", bloom_cfg.ensemble_temperature))
+    ensemble_weights = meta.get("ensemble_weights", bloom_cfg.ensemble_weights)
+    per_backbone_centers: list[torch.Tensor | None] = list(
+        meta.get("_per_backbone_centers") or [meta.get("_embedding_center")]
+    )
+    per_backbone_protos: list[dict[str, torch.Tensor]] = list(
+        meta.get("_per_backbone_prototypes") or ([prototypes] if prototypes else [])
+    )
+    per_backbone_states: list[dict[str, torch.Tensor]] = list(
+        meta.get("_per_backbone_states") or ([backbone_state] if backbone_state else [])
+    )
 
-    if not smoke_test and eff_task == "image_cls" and task.backbone_name != "TinySyntheticViT":
-        preferred_sz = max(1, int(image_size)) if image_size is not None else task.image_size[0]
-        task.image_size = _infer_vision_image_size(task.backbone, preferred_size=preferred_sz)
+    def _build_bank_from_proto_dict(
+        proto_dict: Mapping[str, torch.Tensor],
+        scoring_mode: str,
+        centroid_weight: float,
+    ) -> PrototypeBank:
+        bank = PrototypeBank(
+            max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
+            update_mode=bloom_cfg.prototype_update_mode,
+            ema_momentum=bloom_cfg.ema_momentum,
+            anchor_seeds=bloom_cfg.anchor_seeds,
+            scoring_mode=scoring_mode,
+            centroid_weight=centroid_weight,
+        )
+        proto_vecs: list[torch.Tensor] = []
+        proto_ids: list[str] = []
+        proto_seed_labels: dict[str, list[str]] = {}
+        proto_idx = 0
+        for cls_name, proto_tensor in proto_dict.items():
+            if proto_tensor.ndim == 1:
+                proto_tensor = proto_tensor.unsqueeze(0)
+            for row in proto_tensor:
+                pid = f"__proto_{proto_idx}__"
+                proto_vecs.append(row.to(dtype=torch.float32))
+                proto_ids.append(pid)
+                proto_seed_labels[pid] = [cls_name]
+                proto_idx += 1
+        if not proto_vecs:
+            raise ValueError("Loaded inference state contains no class prototypes.")
+        bank.init_anchors(torch.stack(proto_vecs, dim=0), proto_ids, proto_seed_labels)
+        return bank
+
+    raw_scoring_mode = meta.get("scoring_mode") or bloom_cfg.scoring_mode
+    raw_centroid_weight = meta.get("centroid_weight")
+    eff_centroid_weight = float(
+        bloom_cfg.centroid_weight if raw_centroid_weight is None else raw_centroid_weight
+    )
 
     amp_torch_dtype = resolve_amp_dtype(resolved_amp_dtype, resolved_device)
     amp_ctx = (
@@ -2003,45 +2024,132 @@ def run_infer_pipeline(
         if amp_torch_dtype is not None
         else contextlib.nullcontext()
     )
-    with amp_ctx:
-        embeddings, sample_ids = task.featurize(infer_samples, use_cache=False)
 
-    center = meta.get("_embedding_center")
-    if isinstance(center, torch.Tensor):
-        embeddings, _ = center_and_normalize_fp32(embeddings, center=center)
+    if n_backbones >= 2:
+        resolved_names = _normalize_backbone_names(
+            eff_task,
+            backbone_names=meta_backbone_names,
+            smoke_test=smoke_test,
+        )
+        loaded_backbones: list[torch.nn.Module] | None = None
+        if smoke_test or (
+            per_backbone_states
+            and len(per_backbone_states) == len(resolved_names)
+            and all(bool(st) for st in per_backbone_states)
+            and all(
+                n in ("TinySyntheticViT", "TinySyntheticTextEncoder") or n.startswith("TinySynthetic")
+                for n in resolved_names
+            )
+        ):
+            dims = meta.get("per_backbone_dims")
+            loaded_backbones = _build_synthetic_backbones(
+                eff_task,
+                resolved_names,
+                image_size=(32, 32),
+                embed_dims=dims,
+                seed=seed,
+            )
+            for idx, mod in enumerate(loaded_backbones):
+                if idx < len(per_backbone_states) and per_backbone_states[idx]:
+                    mod.load_state_dict(per_backbone_states[idx], strict=False)
+                mod.eval()
 
-    raw_scoring_mode = meta.get("scoring_mode") or bloom_cfg.scoring_mode
-    raw_centroid_weight = meta.get("centroid_weight")
-    eff_centroid_weight = float(
-        bloom_cfg.centroid_weight if raw_centroid_weight is None else raw_centroid_weight
-    )
-    bank = PrototypeBank(
-        max_prototypes_per_class=bloom_cfg.max_prototypes_per_class,
-        update_mode=bloom_cfg.prototype_update_mode,
-        ema_momentum=bloom_cfg.ema_momentum,
-        anchor_seeds=bloom_cfg.anchor_seeds,
-        scoring_mode=raw_scoring_mode,
-        centroid_weight=eff_centroid_weight,
-    )
-    proto_vecs: list[torch.Tensor] = []
-    proto_ids: list[str] = []
-    proto_seed_labels: dict[str, list[str]] = {}
-    proto_idx = 0
-    for cls_name, proto_tensor in prototypes.items():
-        if proto_tensor.ndim == 1:
-            proto_tensor = proto_tensor.unsqueeze(0)
-        for row in proto_tensor:
-            pid = f"__proto_{proto_idx}__"
-            proto_vecs.append(row.to(dtype=torch.float32))
-            proto_ids.append(pid)
-            proto_seed_labels[pid] = [cls_name]
-            proto_idx += 1
+        task = _create_task_plugin(
+            eff_task,
+            label_mode=eff_mode,
+            backbone_name=resolved_names[0],
+            backbone_names=resolved_names,
+            backbones=loaded_backbones,
+            device=resolved_device,
+            amp_dtype=resolved_amp_dtype,
+            batch_size=batch_size,
+            image_size=image_size,
+            max_length=max_length,
+            synthetic_images=synthetic_images,
+            allow_synthetic_fallback=smoke_test,
+        )
+        with amp_ctx:
+            embeddings_list, sample_ids = task.featurize_ensemble(infer_samples, use_cache=False)
 
-    if not proto_vecs:
-        raise ValueError("Loaded inference state contains no class prototypes.")
-    bank.init_anchors(torch.stack(proto_vecs, dim=0), proto_ids, proto_seed_labels)
+        normed_list: list[torch.Tensor] = []
+        for idx, emb in enumerate(embeddings_list):
+            c_t = per_backbone_centers[idx] if idx < len(per_backbone_centers) else None
+            if isinstance(c_t, torch.Tensor):
+                emb_norm, _ = center_and_normalize_fp32(emb, center=c_t)
+                normed_list.append(emb_norm)
+            else:
+                normed_list.append(emb)
 
-    scores = bank.compute_class_scores(embeddings)
+        if ensemble_mode == "concat":
+            embeddings = concat_ensemble_embeddings(normed_list, weights=ensemble_weights)
+            bank = _build_bank_from_proto_dict(per_backbone_protos[0], raw_scoring_mode, eff_centroid_weight)
+            scores = bank.compute_class_scores(embeddings)
+            classes_list = list(bank.classes)
+        else:
+            if len(per_backbone_protos) != len(normed_list):
+                raise ValueError(
+                    f"Mismatch between saved prototype banks ({len(per_backbone_protos)}) "
+                    f"and ensemble backbones ({len(normed_list)})."
+                )
+            per_scores: list[torch.Tensor] = []
+            classes_list = []
+            for idx, emb_norm in enumerate(normed_list):
+                bank_i = _build_bank_from_proto_dict(
+                    per_backbone_protos[idx],
+                    raw_scoring_mode,
+                    eff_centroid_weight,
+                )
+                if idx == 0:
+                    classes_list = list(bank_i.classes)
+                per_scores.append(bank_i.compute_class_scores(emb_norm))
+            scores, _ = fuse_ensemble_scores(
+                per_scores,
+                mode="vote" if ensemble_mode == "vote" else "softmax",
+                weights=ensemble_weights,
+                temperature=ensemble_temperature,
+                label_mode=eff_mode.value,
+            )
+            embeddings = concat_ensemble_embeddings(normed_list, weights=ensemble_weights)
+    else:
+        task = _create_task_plugin(
+            eff_task,
+            label_mode=eff_mode,
+            backbone_name=meta.get("backbone_name"),
+            device=resolved_device,
+            amp_dtype=resolved_amp_dtype,
+            batch_size=batch_size,
+            image_size=image_size,
+            max_length=max_length,
+            synthetic_images=synthetic_images,
+            allow_synthetic_fallback=smoke_test,
+        )
+        if isinstance(task.backbone, torch.nn.Module):
+            if backbone_state:
+                expected_keys = set(task.backbone.state_dict().keys())
+                matched_keys = expected_keys & set(backbone_state.keys())
+                if not matched_keys:
+                    raise RuntimeError(
+                        "Loaded backbone state matched 0 expected parameters; "
+                        "the saved weights are incompatible with the target backbone."
+                    )
+                task.backbone.load_state_dict(backbone_state, strict=False)
+            task.backbone.eval()
+
+        if not smoke_test and eff_task == "image_cls" and task.backbone_name != "TinySyntheticViT":
+            preferred_sz = max(1, int(image_size)) if image_size is not None else task.image_size[0]
+            task.image_size = _infer_vision_image_size(task.backbone, preferred_size=preferred_sz)
+
+        with amp_ctx:
+            embeddings, sample_ids = task.featurize(infer_samples, use_cache=False)
+
+        center = meta.get("_embedding_center")
+        if isinstance(center, torch.Tensor):
+            embeddings, _ = center_and_normalize_fp32(embeddings, center=center)
+
+        bank = _build_bank_from_proto_dict(prototypes, raw_scoring_mode, eff_centroid_weight)
+        scores = bank.compute_class_scores(embeddings)
+        classes_list = list(bank.classes)
+
     tau_sim = float(meta.get("tau_sim", bloom_cfg.tau_sim))
     tau_margin = float(meta.get("tau_margin", bloom_cfg.tau_margin))
 
@@ -2054,7 +2162,7 @@ def run_infer_pipeline(
         for row_idx, sid in enumerate(sample_ids):
             score_conf = _clamp_conf(conf[row_idx].item())
             if bool(accepted[row_idx].item()):
-                cls_label = bank.classes[int(pred_idx[row_idx].item())]
+                cls_label = classes_list[int(pred_idx[row_idx].item())]
                 assignments[sid] = LabelAssignment(
                     sample_id=sid,
                     labels=[cls_label],
@@ -2076,10 +2184,10 @@ def run_infer_pipeline(
         accepted_m, pred_m, conf_m = select_candidates_multi_label(scores, tau_sim=tau_sim, tau_margin=tau_margin)
         for row_idx, sid in enumerate(sample_ids):
             pos_cols = [
-                c for c in range(len(bank.classes)) if bool((accepted_m[row_idx, c] & pred_m[row_idx, c]).item())
+                c for c in range(len(classes_list)) if bool((accepted_m[row_idx, c] & pred_m[row_idx, c]).item())
             ]
             if pos_cols:
-                lbls = [bank.classes[c] for c in pos_cols]
+                lbls = [classes_list[c] for c in pos_cols]
                 mean_conf = _clamp_conf(conf_m[row_idx, pos_cols].mean().item())
                 assignments[sid] = LabelAssignment(
                     sample_id=sid,
@@ -2175,7 +2283,7 @@ def run_hub_push_dataset_pipeline(
     strict: bool = False,
 ) -> dict[str, Any]:
     """Push an exported filtered dataset from source_dir to a Hugging Face Dataset repo."""
-    hub = AdapterHub(
+    hub = HFHubManager(
         repo_id=repo_id,
         token=token,
         secret_name=secret_name,
@@ -2204,8 +2312,8 @@ def run_hub_push_pipeline(
     include_checkpoints: bool = False,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """Push generated adapter weights, inference state, and metrics to Hugging Face Hub."""
-    hub = AdapterHub(
+    """Push generated inference state, prototypes, and metrics to Hugging Face Hub."""
+    hub = HFHubManager(
         repo_id=repo_id,
         token=token,
         secret_name=secret_name,
@@ -2241,81 +2349,18 @@ def cmd_init(
     )
 
 
-@app.command("adapt")
-def cmd_adapt(
-    task: str = "image_cls",
-    config: str | None = None,
-    data: str | None = None,
-    backbone: str | None = None,
-    output_dir: str = "Outputs/adapt",
-    assets_dir: str = "Assets",
-    no_lora: bool = False,
-    smoke_test: bool = False,
-    visualize: bool = False,
-    seed: int = 42,
-    device: str = "auto",
-    batch_size: int | None = None,
-    image_size: int | None = None,
-    max_length: int | None = None,
-    adapt_epochs: int | None = None,
-    lora_rank: int | None = None,
-    lora_alpha: int | None = None,
-    lr: float | None = None,
-    amp_dtype: str | None = None,
-    hf_split: str | None = None,
-    hf_subset: str | None = None,
-    image_col: str | None = None,
-    max_samples: int | None = None,
-    sample_fraction: float | None = None,
-) -> None:
-    """Run unsupervised domain adaptation (SimMIM/MAE or MLM/SimCSE/TSDAE) with AdaptGuard."""
-    result = run_train_pipeline(
-        task_name=task,  # type: ignore[arg-type]
-        config_path=config,
-        data_path=data,
-        backbone_name=backbone,
-        adapt=True,
-        use_lora=not no_lora,
-        run_bloom=False,
-        output_dir=output_dir,
-        assets_dir=assets_dir,
-        smoke_test=smoke_test,
-        visualize=visualize,
-        seed=seed,
-        device=device,
-        batch_size=batch_size,
-        image_size=image_size,
-        max_length=max_length,
-        adapt_epochs=adapt_epochs,
-        lora_rank=lora_rank,
-        lora_alpha=lora_alpha,
-        lr=lr,
-        amp_dtype=amp_dtype,
-        hf_split=hf_split,
-        hf_subset=hf_subset,
-        image_col=image_col,
-        max_samples=max_samples,
-        sample_fraction=sample_fraction,
-    )
-    adapt_res = result.get("adapt_result") or {}
-    print(
-        f"Adapt completed | task={task} adapted={adapt_res.get('adapted')} "
-        f"rolled_back={adapt_res.get('rolled_back')} reason={adapt_res.get('reason')}"
-    )
-
-
 @app.command("bloom")
 def cmd_bloom(
     task: str = "image_cls",
     label_mode: str = "single_label",
     config: str | None = None,
-    adapt_config: str | None = None,
     data: str | None = None,
     seeds: str | None = None,
     seeds_per_class: int | None = None,
     backbone: str | None = None,
-    adapt: bool = False,
-    no_lora: bool = False,
+    backbones: str | None = None,
+    ensemble_mode: str | None = None,
+    ensemble_temperature: float | None = None,
     output_dir: str = "Outputs/bloom",
     assets_dir: str = "Assets",
     db_name: str = DEFAULT_DB_NAME,
@@ -2327,10 +2372,6 @@ def cmd_bloom(
     batch_size: int | None = None,
     image_size: int | None = None,
     max_length: int | None = None,
-    adapt_epochs: int | None = None,
-    lora_rank: int | None = None,
-    lora_alpha: int | None = None,
-    lr: float | None = None,
     amp_dtype: str | None = None,
     hf_split: str | None = None,
     hf_subset: str | None = None,
@@ -2343,13 +2384,13 @@ def cmd_bloom(
         task_name=task,  # type: ignore[arg-type]
         label_mode=label_mode,
         config_path=config,
-        adapt_config_path=adapt_config,
         data_path=data,
         seeds_path=seeds,
         seeds_per_class=seeds_per_class,
         backbone_name=backbone,
-        adapt=adapt,
-        use_lora=not no_lora,
+        backbone_names=backbones,
+        ensemble_mode=ensemble_mode,
+        ensemble_temperature=ensemble_temperature,
         run_bloom=True,
         output_dir=output_dir,
         assets_dir=assets_dir,
@@ -2362,10 +2403,6 @@ def cmd_bloom(
         batch_size=batch_size,
         image_size=image_size,
         max_length=max_length,
-        adapt_epochs=adapt_epochs,
-        lora_rank=lora_rank,
-        lora_alpha=lora_alpha,
-        lr=lr,
         amp_dtype=amp_dtype,
         hf_split=hf_split,
         hf_subset=hf_subset,

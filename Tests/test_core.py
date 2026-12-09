@@ -15,7 +15,6 @@ import Sproutly.Core.cache as cache_mod
 import Sproutly.Core.hardware as hardware_mod
 import Sproutly.Utils.repro as repro_mod
 from Sproutly.Core import (
-    AdaptConfig,
     BloomConfig,
     EmbeddingCache,
     HardwareProfile,
@@ -27,11 +26,10 @@ from Sproutly.Core import (
     SessionStore,
     TaskType,
     VectorIndex,
-    compute_adapter_fingerprint,
     compute_dataset_hash,
     detect_hardware,
 )
-from Sproutly.Utils.adapter_hub import AdapterHub
+from Sproutly.Utils.hf_hub import HFHubManager
 
 
 def _assert_raises(exc_type: type[BaseException], fn, *args, **kwargs) -> None:
@@ -84,23 +82,6 @@ def test_schemas_and_hardware_adaptation() -> None:
 
     assert TaskType.IMAGE_CLS.value == "image_cls"
     assert LabelMode.MULTI_LABEL.value == "multi_label"
-
-    hw = HardwareProfile(
-        device="cpu",
-        gpu_name=None,
-        vram_gb=0.0,
-        ram_gb=16.0,
-        cpu_count=8,
-        recommended_preset="tiny",
-        batch_size=8,
-        num_workers=0,
-        amp_dtype="fp32",
-    )
-    adapt_cfg = AdaptConfig()
-    tuned = adapt_cfg.resolve_with_hardware(hw)
-    assert tuned.training.batch_size == 8
-    assert tuned.training.amp_dtype == "fp32"
-    assert adapt_cfg.training.amp_dtype == "auto"
 
 
 def test_registry_register_lookup_and_duplicates() -> None:
@@ -251,14 +232,6 @@ def test_hashing_and_embedding_cache(tmp_path: Path) -> None:
     assert hash_a == hash_b
     assert hash_a != hash_c
 
-    cfg1 = AdaptConfig()
-    cfg2 = AdaptConfig.from_dict({"lora": {"rank": 16}})
-    fp1 = compute_adapter_fingerprint(hash_a, "tiny_vit", cfg1)
-    fp1_repeat = compute_adapter_fingerprint(hash_a, "tiny_vit", cfg1)
-    fp2 = compute_adapter_fingerprint(hash_a, "tiny_vit", cfg2)
-    assert fp1.fingerprint_id == fp1_repeat.fingerprint_id
-    assert fp1.fingerprint_id != fp2.fingerprint_id
-
     env_cache_dir = tmp_path / "env_cache"
     with patch.dict(os.environ, {"SPROUTLY_CACHE_DIR": str(env_cache_dir)}):
         cache = EmbeddingCache()
@@ -384,40 +357,38 @@ def test_hardware_presets_autoload_and_repro_cudnn(tmp_path: Path) -> None:
     assert fake_cudnn.benchmark is False
 
 
-def test_adapter_hub_traversal_guard_and_tmp_cleanup(tmp_path: Path) -> None:
-    hub = AdapterHub(repo_id="org/repo", cache_dir=tmp_path, offline=False)
+def test_hf_hub_traversal_guard_and_tmp_cleanup(tmp_path: Path) -> None:
+    hub = HFHubManager(repo_id="org/repo", cache_dir=tmp_path, offline=False)
+    src_dir = tmp_path / "src_artifacts"
+    src_dir.mkdir(parents=True, exist_ok=True)
 
-    for bad_fp in ("../escape", "a/b", "a\\b", "..", ".", "", "foo/../bar"):
-        _assert_raises(ValueError, hub.local_adapter_dir, bad_fp)
-        _assert_raises(ValueError, hub.exists_locally, bad_fp)
-        _assert_raises(ValueError, hub.pull, bad_fp)
+    for bad_path in ("../escape", "a\\b", "/abs", "..", "foo/../bar"):
+        _assert_raises(ValueError, hub.has_remote_path, bad_path)
+        _assert_raises(ValueError, hub.download_artifacts, bad_path, tmp_path / "out")
+        _assert_raises(ValueError, hub.upload_artifacts, src_dir, path_in_repo=bad_path)
 
     def _fake_snapshot_download(
         repo_id: str,
         token: str | None,
         allow_patterns: list[str],
         local_dir: str,
-        repo_type: str = "model",
+        repo_type: str = "dataset",
     ) -> str:
-        assert repo_type == "model"
+        assert repo_type == "dataset"
         root = Path(local_dir)
-        adapter_sub = root / "adapters" / "valid_fp_123"
-        adapter_sub.mkdir(parents=True, exist_ok=True)
-        (adapter_sub / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
+        sub = root / "runs" / "valid_run"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "artifact.json").write_text('{"ok": true}', encoding="utf-8")
         return str(root)
 
     fake_hf_hub = types.ModuleType("huggingface_hub")
     fake_hf_hub.snapshot_download = _fake_snapshot_download  # type: ignore[attr-defined]
     with patch.dict(sys.modules, {"huggingface_hub": fake_hf_hub}):
-        pulled_dir = hub.pull("valid_fp_123")
+        pulled_dir = hub.download_artifacts("runs/valid_run", tmp_path / "downloaded")
 
-    assert (pulled_dir / "adapter_config.json").is_file()
+    assert pulled_dir is not None
+    assert (pulled_dir / "artifact.json").is_file()
     assert not (tmp_path / "hub_tmp").exists()
-
-    # Pulling with target_dir equal to local_dir must not fail with SameFileError.
-    same_dir = hub.pull("valid_fp_123", target_dir=pulled_dir)
-    assert same_dir.resolve() == pulled_dir.resolve()
-    assert (same_dir / "adapter_config.json").is_file()
 
 
 def test_vector_index_add_id_mismatch_does_not_corrupt_index() -> None:
@@ -624,6 +595,16 @@ def test_bloom_config_extended_fields_and_validation() -> None:
     assert default_cfg.cluster_backend == "auto"
     assert default_cfg.hdbscan_max_dim == 64
     assert default_cfg.hdbscan_max_samples == 1000
+    assert default_cfg.ensemble_mode == "softmax"
+    assert abs(default_cfg.ensemble_temperature - 0.10) < 1e-9
+    assert default_cfg.ensemble_weights is None
+    assert abs(default_cfg.ensemble_agreement_threshold - 0.75) < 1e-9
+    assert default_cfg.rollback_mode == "cluster_soft"
+    assert default_cfg.adaptive_cluster_size is True
+    assert default_cfg.high_conf_bypass is True
+    assert default_cfg.adaptive_probe_weight is True
+    assert abs(default_cfg.probe_weight_max - 0.60) < 1e-9
+    assert default_cfg.audit_min_samples == 3
 
     # Validation guards on new fields.
     _assert_raises(ValueError, BloomConfig, audit_error_mode="invalid")
@@ -633,32 +614,65 @@ def test_bloom_config_extended_fields_and_validation() -> None:
     _assert_raises(ValueError, BloomConfig, cluster_backend="dbscan")
     _assert_raises(ValueError, BloomConfig, hdbscan_max_dim=0)
     _assert_raises(ValueError, BloomConfig, hdbscan_max_samples=1)
+    _assert_raises(ValueError, BloomConfig, ensemble_mode="average")
+    _assert_raises(ValueError, BloomConfig, ensemble_temperature=0.0)
+    _assert_raises(ValueError, BloomConfig, ensemble_temperature=-0.1)
+    _assert_raises(ValueError, BloomConfig, ensemble_weights=[])
+    _assert_raises(ValueError, BloomConfig, ensemble_weights=[0.5, 0.0])
+    _assert_raises(ValueError, BloomConfig, ensemble_weights=[0.5, -0.2])
+    _assert_raises(ValueError, BloomConfig, ensemble_agreement_threshold=-0.01)
+    _assert_raises(ValueError, BloomConfig, ensemble_agreement_threshold=1.01)
+    _assert_raises(ValueError, BloomConfig, rollback_mode="hard")
+    _assert_raises(ValueError, BloomConfig, probe_weight=0.7, probe_weight_max=0.6)
+    _assert_raises(ValueError, BloomConfig, probe_weight=-0.1, probe_weight_max=0.6)
+    _assert_raises(ValueError, BloomConfig, probe_weight=0.3, probe_weight_max=1.1)
+    _assert_raises(ValueError, BloomConfig, audit_min_samples=-1)
 
-    # Verify updated Configs/bloom.yaml and Configs/adapt.yaml load cleanly when PyYAML is available.
+    weighted_cfg = BloomConfig(
+        ensemble_mode="vote",
+        ensemble_temperature=0.25,
+        ensemble_weights=[1.0, 2.0],
+        rollback_mode="round",
+        probe_weight=0.2,
+        probe_weight_max=0.8,
+        audit_min_samples=0,
+    )
+    assert weighted_cfg.ensemble_mode == "vote"
+    assert weighted_cfg.ensemble_weights == [1.0, 2.0]
+    assert weighted_cfg.rollback_mode == "round"
+    assert weighted_cfg.audit_min_samples == 0
+
+    # Verify updated Configs/bloom.yaml loads cleanly when PyYAML is available.
     repo_root = Path(__file__).resolve().parents[1]
     if getattr(repro_mod, "yaml", None) is not None:
         bloom_yaml = BloomConfig.from_yaml(repo_root / "Configs" / "bloom.yaml")
         assert abs(bloom_yaml.tau_min - 0.15) < 1e-9
-        assert abs(bloom_yaml.tau_step_down - 0.06) < 1e-9
+        assert abs(bloom_yaml.tau_step_down - 0.05) < 1e-9
+        assert abs(bloom_yaml.tau_step_up - 0.03) < 1e-9
         assert abs(bloom_yaml.tau_margin - 0.03) < 1e-9
         assert abs(bloom_yaml.rho - 0.70) < 1e-9
         assert abs(bloom_yaml.calibrate_quantile - 0.70) < 1e-9
-        assert bloom_yaml.audit_sample_size == 10
-        assert abs(bloom_yaml.audit_ratio - 0.10) < 1e-9
-        assert abs(bloom_yaml.audit_boundary_ratio - 0.30) < 1e-9
+        assert bloom_yaml.max_consecutive_rollbacks == 3
+        assert bloom_yaml.audit_sample_size == 8
+        assert abs(bloom_yaml.audit_ratio - 0.05) < 1e-9
+        assert bloom_yaml.audit_min_samples == 3
+        assert abs(bloom_yaml.audit_boundary_ratio - 0.25) < 1e-9
         assert bloom_yaml.audit_error_mode == "random_only"
         assert bloom_yaml.scoring_mode == "centroid_max"
         assert abs(bloom_yaml.centroid_weight - 0.5) < 1e-9
         assert bloom_yaml.cluster_backend == "auto"
         assert bloom_yaml.hdbscan_max_dim == 64
         assert bloom_yaml.hdbscan_max_samples == 1000
-
-        adapt_yaml = AdaptConfig.from_yaml(repo_root / "Configs" / "adapt.yaml")
-        assert abs(adapt_yaml.training.lr - 5.0e-5) < 1e-12
-        assert abs(adapt_yaml.training.backbone_lr_scale - 0.2) < 1e-9
-        assert abs(adapt_yaml.guard.min_knn_stability - 0.55) < 1e-9
-        assert abs(adapt_yaml.guard.max_silhouette_drop - 0.02) < 1e-9
-        assert abs(adapt_yaml.guard.max_loso_drop - 0.03) < 1e-9
+        assert abs(bloom_yaml.probe_weight - 0.30) < 1e-9
+        assert abs(bloom_yaml.probe_weight_max - 0.60) < 1e-9
+        assert bloom_yaml.adaptive_probe_weight is True
+        assert bloom_yaml.rollback_mode == "cluster_soft"
+        assert bloom_yaml.adaptive_cluster_size is True
+        assert bloom_yaml.high_conf_bypass is True
+        assert bloom_yaml.ensemble_mode == "softmax"
+        assert abs(bloom_yaml.ensemble_temperature - 0.10) < 1e-9
+        assert bloom_yaml.ensemble_weights is None
+        assert abs(bloom_yaml.ensemble_agreement_threshold - 0.75) < 1e-9
 
 
 def test_oracle_and_callback_auditor_random_only_rollback_error_mode() -> None:

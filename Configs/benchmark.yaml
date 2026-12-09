@@ -17,10 +17,11 @@ ablation_grid:
   max_prototypes_per_class: [1, 3, 5]
   anchor_seeds: [true, false]
   allow_unknown: [true, false]
-  lora_enabled: [false, true]
-  vision_objective: ["simmim", "mae"]
-  mask_schedule: ["curriculum", "fixed"]
-  lora_rank: [4, 8, 16]
+  ensemble_mode: ["softmax", "vote", "concat"]
+  ensemble_temperature: [0.07, 0.10, 0.20]
+  rollback_mode: ["round", "cluster_soft"]
+  adaptive_cluster_size: [false, true]
+  probe_weight_max: [0.30, 0.50, 0.65]
 
 output:
   results_dir: "Docs/Results"

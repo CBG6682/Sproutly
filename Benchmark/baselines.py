@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import copy
-import gc
 import time
 import warnings
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 import torch
 
 from Sproutly.Core.schemas import (
-    AdaptConfig,
     BloomConfig,
     LabelAssignment,
     LabelMode,
@@ -24,7 +22,9 @@ from Sproutly.Engine.oracle import OracleAuditor
 from Sproutly.Modules.bloom_ops import (
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
+    concat_ensemble_embeddings,
     cosine_prototype_scores,
+    fuse_ensemble_scores,
     l2_normalize_fp32,
     select_candidates_multi_label,
     select_candidates_single_label,
@@ -134,63 +134,6 @@ def _collect_classes(
         for lbls in ground_truth.values():
             classes.update(str(lbl) for lbl in lbls if str(lbl))
     return sorted(classes)
-
-
-def _clone_task_for_adapt(task: Any) -> Any:
-    """Create an isolated task clone so LoRA adaptation does not mutate the caller's backbone."""
-    if task is None:
-        return None
-
-    # Temporarily detach non-deepcopyable handles (HF fast tokenizer, word segmenter, cache).
-    task_tok = getattr(task, "tokenizer", None)
-    task_cache = getattr(task, "cache", None)
-    backbone = getattr(task, "_backbone", None)
-    bb_tok = getattr(backbone, "tokenizer", None) if backbone is not None else None
-    bb_seg = getattr(backbone, "word_segmenter", None) if backbone is not None else None
-
-    def _detach() -> None:
-        if hasattr(task, "tokenizer"):
-            task.tokenizer = None
-        if hasattr(task, "cache"):
-            task.cache = None
-        if backbone is not None:
-            if hasattr(backbone, "tokenizer"):
-                backbone.tokenizer = None
-            if hasattr(backbone, "word_segmenter"):
-                backbone.word_segmenter = None
-
-    def _restore(target_task: Any, *, restore_cache: bool) -> None:
-        if hasattr(target_task, "tokenizer"):
-            target_task.tokenizer = task_tok
-        if restore_cache and hasattr(target_task, "cache"):
-            target_task.cache = task_cache
-        target_bb = getattr(target_task, "_backbone", None)
-        if target_bb is not None:
-            if hasattr(target_bb, "tokenizer"):
-                target_bb.tokenizer = bb_tok
-            if hasattr(target_bb, "word_segmenter"):
-                target_bb.word_segmenter = bb_seg
-
-    _detach()
-    try:
-        cloned = copy.deepcopy(task)
-        _restore(cloned, restore_cache=False)
-        return cloned
-    except Exception:
-        cloned = copy.copy(task)
-        if hasattr(cloned, "cache"):
-            cloned.cache = None
-        if backbone is not None:
-            try:
-                cloned._backbone = copy.deepcopy(backbone)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"Failed to isolate backbone clone for {type(task).__name__}: {exc}"
-                ) from exc
-        _restore(cloned, restore_cache=False)
-        return cloned
-    finally:
-        _restore(task, restore_cache=True)
 
 
 def _kmeans_cluster_ids(
@@ -512,7 +455,7 @@ def _normalize_cost_curve_on_domain(
 def _run_bloom_with_trajectory(
     engine: BloomEngine,
     *,
-    embeddings: torch.Tensor,
+    embeddings: torch.Tensor | Sequence[torch.Tensor],
     sample_ids: Sequence[str],
     seed_labels: Mapping[str, Sequence[str]],
     ground_truth: Mapping[str, Sequence[str]],
@@ -525,19 +468,42 @@ def _run_bloom_with_trajectory(
     if n_total == 0:
         return {}, [], [], []
 
-    if getattr(engine.config, "center_embeddings", False):
-        emb_norm, _ = center_and_normalize_fp32(embeddings)
+    raw_emb_list = [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
+    if not raw_emb_list:
+        raise ValueError("embeddings must contain at least one backbone tensor.")
+
+    per_backbone_norms: list[torch.Tensor] = []
+    center_flag = bool(getattr(engine.config, "center_embeddings", False))
+    for emb in raw_emb_list:
+        if center_flag:
+            e_norm, _ = center_and_normalize_fp32(emb)
+        else:
+            e_norm = l2_normalize_fp32(emb)
+        per_backbone_norms.append(e_norm)
+
+    ensemble_mode = str(getattr(engine.config, "ensemble_mode", "softmax"))
+    if len(per_backbone_norms) >= 2 and ensemble_mode == "concat":
+        model_embs: list[torch.Tensor] = [
+            concat_ensemble_embeddings(
+                per_backbone_norms,
+                weights=engine.config.ensemble_weights,
+            )
+        ]
     else:
-        emb_norm = l2_normalize_fp32(embeddings)
-    bank = PrototypeBank(
-        max_prototypes_per_class=engine.config.max_prototypes_per_class,
-        update_mode=engine.config.prototype_update_mode,
-        ema_momentum=engine.config.ema_momentum,
-        anchor_seeds=engine.config.anchor_seeds,
-        scoring_mode=engine.config.scoring_mode,
-        centroid_weight=engine.config.centroid_weight,
-    )
-    bank.init_anchors(emb_norm, sample_id_list, seed_labels)
+        model_embs = per_backbone_norms
+
+    banks: list[PrototypeBank] = []
+    for e_norm in model_embs:
+        bank_m = PrototypeBank(
+            max_prototypes_per_class=engine.config.max_prototypes_per_class,
+            update_mode=engine.config.prototype_update_mode,
+            ema_momentum=engine.config.ema_momentum,
+            anchor_seeds=engine.config.anchor_seeds,
+            scoring_mode=engine.config.scoring_mode,
+            centroid_weight=engine.config.centroid_weight,
+        )
+        bank_m.init_anchors(e_norm, sample_id_list, seed_labels)
+        banks.append(bank_m)
 
     assignments: dict[str, LabelAssignment] = {}
     for sid in sample_id_list:
@@ -572,7 +538,23 @@ def _run_bloom_with_trajectory(
             if assignments[sid].status in ("unknown", "review_queue")
         ]
         if unlabeled_indices:
-            init_scores = bank.compute_class_scores(emb_norm[unlabeled_indices]).clamp(0.0, 1.0)
+            per_scores = [
+                b_m.compute_class_scores(e_m[unlabeled_indices]).clamp(0.0, 1.0)
+                for b_m, e_m in zip(banks, model_embs)
+            ]
+            if len(per_scores) == 1:
+                init_scores = per_scores[0]
+            else:
+                fuse_mode: Literal["softmax", "vote"] = (
+                    "vote" if ensemble_mode == "vote" else "softmax"
+                )
+                init_scores, _ = fuse_ensemble_scores(
+                    per_backbone_scores=per_scores,
+                    mode=fuse_mode,
+                    weights=engine.config.ensemble_weights,
+                    temperature=float(engine.config.ensemble_temperature),
+                    label_mode=label_mode.value,
+                )
             tau_sim, eff_tau_margin = calibrate_tau_thresholds(
                 init_scores,
                 tau_min=float(engine.config.tau_min),
@@ -582,6 +564,12 @@ def _run_bloom_with_trajectory(
                 label_mode=label_mode.value,
             )
     consecutive_rollbacks = 0
+    step_embs: torch.Tensor | Sequence[torch.Tensor] = (
+        model_embs[0] if len(model_embs) == 1 else model_embs
+    )
+    step_banks: PrototypeBank | Sequence[PrototypeBank] = (
+        banks[0] if len(banks) == 1 else banks
+    )
 
     for round_idx in range(1, engine.config.max_rounds + 1):
         has_pool = any(
@@ -593,9 +581,9 @@ def _run_bloom_with_trajectory(
 
         step_res = engine.step_round(
             round_idx=round_idx,
-            embeddings=emb_norm,
+            embeddings=step_embs,
             sample_ids=sample_id_list,
-            bank=bank,
+            bank=step_banks,
             assignments=assignments,
             current_tau_sim=tau_sim,
             auditor=auditor,
@@ -623,11 +611,9 @@ class BaselineRunner:
         self,
         label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
         bloom_cfg: BloomConfig | None = None,
-        adapt_cfg: AdaptConfig | None = None,
     ) -> None:
         self.label_mode = _normalize_label_mode(label_mode)
         self.bloom_cfg = copy.deepcopy(bloom_cfg) if bloom_cfg is not None else BloomConfig()
-        self.adapt_cfg = copy.deepcopy(adapt_cfg) if adapt_cfg is not None else AdaptConfig()
 
     def run_baseline(
         self,
@@ -641,6 +627,8 @@ class BaselineRunner:
         samples: Sequence[SampleRecord] | None = None,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         class_embeddings: torch.Tensor | None = None,
+        ensemble_embeddings: Sequence[torch.Tensor] | None = None,
+        ensemble_backbone_names: Sequence[str] | None = None,
         seed: int = 42,
         smoke_test: bool = False,
     ) -> dict[str, Any]:
@@ -726,17 +714,15 @@ class BaselineRunner:
             cost_curve_costs.extend(step_costs)
             cost_curve_accs.extend(step_accs)
         else:  # B8
-            assignments, rounds, extra, step_costs, step_accs = self._run_b8_sproutly_lora(
+            assignments, rounds, extra, step_costs, step_accs = self._run_b8_sproutly_ensemble(
                 emb_fp32=emb_fp32,
+                ensemble_embeddings=ensemble_embeddings,
+                ensemble_backbone_names=ensemble_backbone_names,
                 sample_ids=sample_id_list,
                 ground_truth=ground_truth,
                 seed_labels=seed_labels,
                 auditor=auditor,
                 cfg=cfg,
-                task=task,
-                samples=samples,
-                synthetic_images=synthetic_images,
-                smoke_test=smoke_test,
             )
             cost_curve_costs.extend(step_costs)
             cost_curve_accs.extend(step_accs)
@@ -790,6 +776,8 @@ class BaselineRunner:
         samples: Sequence[SampleRecord] | None = None,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         class_embeddings: torch.Tensor | None = None,
+        ensemble_embeddings: Sequence[torch.Tensor] | None = None,
+        ensemble_backbone_names: Sequence[str] | None = None,
         seed: int = 42,
         smoke_test: bool = False,
     ) -> list[dict[str, Any]]:
@@ -807,6 +795,8 @@ class BaselineRunner:
                     samples=samples,
                     synthetic_images=synthetic_images,
                     class_embeddings=class_embeddings,
+                    ensemble_embeddings=ensemble_embeddings,
+                    ensemble_backbone_names=ensemble_backbone_names,
                     seed=seed,
                     smoke_test=smoke_test,
                 )
@@ -1245,111 +1235,47 @@ class BaselineRunner:
 
         return assignments, round_logs
 
-    def _run_b8_sproutly_lora(
+    def _run_b8_sproutly_ensemble(
         self,
         *,
         emb_fp32: torch.Tensor,
+        ensemble_embeddings: Sequence[torch.Tensor] | None,
+        ensemble_backbone_names: Sequence[str] | None,
         sample_ids: Sequence[str],
         ground_truth: Mapping[str, Sequence[str]],
         seed_labels: Mapping[str, Sequence[str]],
         auditor: OracleAuditor,
         cfg: BloomConfig,
-        task: Any | None,
-        samples: Sequence[SampleRecord] | None,
-        synthetic_images: Mapping[str, torch.Tensor] | None,
-        smoke_test: bool,
     ) -> tuple[dict[str, LabelAssignment], list[Any], dict[str, Any], list[int], list[float]]:
-        adapted_embeddings = emb_fp32
-        extra: dict[str, Any] = {
-            "adapted": False,
-            "guard_passed": False,
-            "error": None,
-            "fallback_reason": "",
-            "peak_vram_mb": 0.0,
-        }
-
-        if task is not None and samples is not None and hasattr(task, "adapt") and hasattr(task, "featurize"):
-            variant_task = _clone_task_for_adapt(task)
-            adapt_cfg = copy.deepcopy(self.adapt_cfg)
-            adapt_cfg.training.seed = int(cfg.seed)
-            if smoke_test:
-                adapt_cfg.training.epochs = 1
-                adapt_cfg.training.batch_size = min(adapt_cfg.training.batch_size, max(2, len(samples)))
-
-            id_to_idx = {sid: i for i, sid in enumerate(sample_ids)}
-            seed_indices: list[int] = []
-            filtered_seed_labels: dict[str, list[str]] = {}
-            for sid, lbls in seed_labels.items():
-                if sid in id_to_idx and lbls:
-                    seed_indices.append(id_to_idx[sid])
-                    filtered_seed_labels[sid] = [str(x) for x in lbls if str(x)]
-
-            adapt_kwargs: dict[str, Any] = {
-                "samples": samples,
-                "adapt_cfg": adapt_cfg,
-                "seed_indices": seed_indices if len(seed_indices) >= 2 else None,
-                "seed_labels": filtered_seed_labels if len(seed_indices) >= 2 else None,
-                "use_lora": True,
-                "smoke_test": smoke_test,
+        """Run B8 Sproutly Multi-Backbone Ensemble via BloomEngine."""
+        backbone_list = list(ensemble_backbone_names or [])
+        if ensemble_embeddings is not None and len(ensemble_embeddings) >= 2:
+            norm_embs = [l2_normalize_fp32(e.detach().cpu()) for e in ensemble_embeddings]
+            run_embs: torch.Tensor | Sequence[torch.Tensor] = norm_embs
+            extra: dict[str, Any] = {
+                "n_backbones": len(norm_embs),
+                "ensemble_mode": str(cfg.ensemble_mode),
+                "ensemble_backbones": backbone_list,
+                "not_applicable": False,
+                "peak_vram_mb": 0.0,
             }
-            if synthetic_images is not None:
-                adapt_kwargs["synthetic_images"] = synthetic_images
-
-            task_device = getattr(variant_task, "device", None)
-            measure_cuda = torch.cuda.is_available() and (
-                task_device is None or str(task_device).startswith("cuda")
-            )
-            if measure_cuda:
-                torch.cuda.synchronize()
-                torch.cuda.reset_peak_memory_stats()
-
-            try:
-                adapt_out = variant_task.adapt(**adapt_kwargs)
-                guard_metrics = adapt_out.get("guard")
-                extra["adapted"] = bool(adapt_out.get("adapted", False))
-                extra["rolled_back_adapt"] = bool(adapt_out.get("rolled_back", False))
-                extra["guard_passed"] = (
-                    bool(getattr(guard_metrics, "passed", False))
-                    if guard_metrics is not None
-                    else bool(extra["adapted"])
-                )
-                if not extra["adapted"]:
-                    extra["fallback_reason"] = str(adapt_out.get("reason", ""))
-                if bool(adapt_out.get("adapted", False)) and not bool(adapt_out.get("rolled_back", False)):
-                    featurize_kwargs: dict[str, Any] = {}
-                    if synthetic_images is not None:
-                        featurize_kwargs["synthetic_images"] = synthetic_images
-                    new_emb, _ = variant_task.featurize(samples, **featurize_kwargs)
-                    adapted_embeddings = l2_normalize_fp32(new_emb.detach().cpu())
-            except (ImportError, FloatingPointError, RuntimeError) as exc:
-                err_msg = f"{type(exc).__name__}: {exc}"
-                extra["adapted"] = False
-                extra["guard_passed"] = False
-                extra["error"] = err_msg
-                extra["fallback_reason"] = str(exc)
-                warnings.warn(
-                    f"B8 LoRA adaptation fell back to frozen embeddings ({err_msg}).",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            finally:
-                if measure_cuda:
-                    torch.cuda.synchronize()
-                    extra["peak_vram_mb"] = float(torch.cuda.max_memory_allocated()) / (1024.0 ** 2)
-                del variant_task
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
         else:
-            err_msg = "B8 LoRA adaptation requires a TaskPlugin (adapt/featurize) and samples."
-            extra["error"] = err_msg
-            extra["fallback_reason"] = err_msg
+            run_embs = emb_fp32
+            err_msg = "B8 multi-backbone ensemble requires >= 2 backbones; fell back to single-backbone embeddings."
             warnings.warn(err_msg, RuntimeWarning, stacklevel=2)
+            extra = {
+                "n_backbones": 1,
+                "ensemble_mode": str(cfg.ensemble_mode),
+                "ensemble_backbones": backbone_list,
+                "not_applicable": True,
+                "fallback_reason": err_msg,
+                "peak_vram_mb": 0.0,
+            }
 
         engine = BloomEngine(config=cfg, label_mode=self.label_mode)
         assignments, rounds, step_costs, step_accs = _run_bloom_with_trajectory(
             engine,
-            embeddings=adapted_embeddings,
+            embeddings=run_embs,
             sample_ids=sample_ids,
             seed_labels=seed_labels,
             ground_truth=ground_truth,

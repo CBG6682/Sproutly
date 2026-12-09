@@ -32,7 +32,7 @@ from Benchmark.baselines import (
     sample_k_seeds,
 )
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware, resolve_amp_dtype
-from Sproutly.Core.schemas import AdaptConfig, BloomConfig, LabelMode, SampleRecord
+from Sproutly.Core.schemas import BloomConfig, LabelMode, SampleRecord
 from Sproutly.Data.importers import (
     _select_sample_indices,
     default_hf_cache_dir,
@@ -40,11 +40,12 @@ from Sproutly.Data.importers import (
     import_image_folder,
     import_tabular,
 )
+from Sproutly.Engine.bloom_loop import SecondaryLinearProbe
 from Sproutly.Models.text_backbone import TfidfSvdTextBackbone, TinySyntheticTextEncoder
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.Tasks.text_cls import TextClassificationTask
-from Sproutly.Utils.adapter_hub import AdapterHub
+from Sproutly.Utils.hf_hub import HFHubManager
 from Sproutly.Utils.repro import load_yaml_config, seed_everything
 from Sproutly.Utils.secrets import get_hf_token
 from Sproutly.Utils.visualize import plot_benchmark_comparison
@@ -58,6 +59,17 @@ _DEFAULT_BENCHMARK_DATASETS: dict[str, list[str]] = {
 _DEFAULT_REAL_BACKBONES: dict[str, str] = {
     "image_cls": "vit_small_patch14_dinov2.lvd142m",
     "text_cls": "sentence-transformers/all-MiniLM-L6-v2",
+}
+
+_DEFAULT_ENSEMBLE_BACKBONES: dict[str, list[str]] = {
+    "image_cls": [
+        "vit_small_patch14_dinov2.lvd142m",
+        "vit_base_patch16_clip_224.openai",
+    ],
+    "text_cls": [
+        "sentence-transformers/all-MiniLM-L6-v2",
+        "intfloat/multilingual-e5-small",
+    ],
 }
 
 REAL_DATASET_SPECS: dict[str, dict[str, Any]] = {
@@ -359,6 +371,8 @@ def _aggregate_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
         "micro_f1",
         "coverage",
         "auto_accuracy",
+        "selective_risk",
+        "effective_auto_yield",
         "human_cost",
         "cost_curve_auc",
         "latency_ms",
@@ -418,6 +432,37 @@ def _resolve_default_backbone(
             if isinstance(first, Mapping) and first.get("name"):
                 return str(first["name"])
     return _DEFAULT_REAL_BACKBONES[task_name]
+
+
+def _resolve_ensemble_backbones(
+    task_name: str,
+    *,
+    is_synthetic: bool,
+    models_cfg: Mapping[str, Any],
+    primary_backbone: str,
+    override: Sequence[str] | str | None = None,
+) -> list[str]:
+    """Resolve multi-backbone ensemble list for B8 from override, models.yaml, or defaults."""
+    if override is not None:
+        if isinstance(override, str):
+            parsed = _parse_csv_strs(override) or []
+        else:
+            parsed = [str(x).strip() for x in override if str(x).strip()]
+        if parsed:
+            return parsed
+
+    if is_synthetic:
+        if task_name == "image_cls":
+            return [primary_backbone, "TinySyntheticViT_32"]
+        return [primary_backbone, "TinySyntheticTextEncoder_32"]
+
+    ens_cfg = models_cfg.get("ensemble_defaults") if isinstance(models_cfg, Mapping) else None
+    section = "vision" if task_name == "image_cls" else "text"
+    if isinstance(ens_cfg, Mapping) and isinstance(ens_cfg.get(section), Sequence):
+        configured = [str(x).strip() for x in ens_cfg[section] if str(x).strip()]
+        if configured:
+            return configured
+    return list(_DEFAULT_ENSEMBLE_BACKBONES[task_name])
 
 
 def _infer_tabular_columns(
@@ -525,7 +570,7 @@ def _load_benchmark_dataset(
                 if isinstance(hf_dataset_split, str) and hf_dataset_split.strip()
                 else "train"
             )
-            hub = AdapterHub(
+            hub = HFHubManager(
                 repo_id=clean_repo,
                 secret_name=hf_secret_name,
                 repo_type="dataset",
@@ -713,7 +758,7 @@ def _lookup_model_spec(
     task_name: str,
     backbone_name: str,
 ) -> dict[str, Any]:
-    """Look up model metadata (pooling, max_length, mlm_capable) in Configs/models.yaml."""
+    """Look up model metadata (pooling, max_length, pool_mode) in Configs/models.yaml."""
     section = "vision" if task_name == "image_cls" else "text"
     sec_map = models_cfg.get(section)
     if not isinstance(sec_map, Mapping):
@@ -749,6 +794,83 @@ def _clone_backbone_for_timing(backbone: Any) -> Any | None:
             backbone.word_segmenter = bb_seg
 
 
+def _build_synthetic_backbone_variant(task_name: str, name: str, idx: int) -> Any:
+    """Create a deterministic synthetic backbone with distinct seed/dim for offline ensemble."""
+    seed_everything(42 + (idx + 1) * 97)
+    dim = 32 if ("_32" in name or idx % 2 == 1) else 64
+    if task_name == "image_cls":
+        return TinySyntheticViT(image_size=32, patch_size=8, embed_dim=dim)
+    return TinySyntheticTextEncoder(vocab_size=256, embed_dim=dim, max_length=64)
+
+
+def _featurize_ensemble_for_benchmark(
+    *,
+    task: Any,
+    task_name: str,
+    samples: Sequence[SampleRecord],
+    synthetic_images: Mapping[str, torch.Tensor] | None,
+    primary_backbone: str,
+    primary_embeddings: torch.Tensor,
+    ensemble_names: Sequence[str],
+    is_synthetic: bool,
+) -> list[torch.Tensor]:
+    """Extract L2-normalized embeddings per backbone, reusing primary embeddings when aligned."""
+    feat_kwargs: dict[str, Any] = {}
+    if task_name == "image_cls" and synthetic_images is not None:
+        feat_kwargs["synthetic_images"] = synthetic_images
+
+    if is_synthetic or any(n.startswith("TinySynthetic") for n in ensemble_names):
+        embs: list[torch.Tensor] = []
+        for idx, name in enumerate(ensemble_names):
+            if name == primary_backbone:
+                embs.append(primary_embeddings)
+                continue
+            sec_bb = _build_synthetic_backbone_variant(task_name, name, idx)
+            emb_sec, _ = task.featurize(samples, backbone=sec_bb, use_cache=False, **feat_kwargs)
+            embs.append(emb_sec)
+        return embs
+
+    if len(ensemble_names) >= 2 and ensemble_names[0] == primary_backbone:
+        rest_embs, _ = task.featurize_ensemble(
+            samples,
+            backbone_names=list(ensemble_names[1:]),
+            **feat_kwargs,
+        )
+        return [primary_embeddings, *rest_embs]
+
+    all_embs, _ = task.featurize_ensemble(
+        samples,
+        backbone_names=list(ensemble_names),
+        **feat_kwargs,
+    )
+    return all_embs
+
+
+def _measure_probe_train_step(
+    embeddings: torch.Tensor,
+    ground_truth: Mapping[str, Sequence[str]],
+    sample_ids: Sequence[str],
+    label_mode: LabelMode,
+) -> float:
+    """Measure SecondaryLinearProbe fit latency in milliseconds."""
+    if len(sample_ids) < 2 or embeddings.shape[0] < 2:
+        return 0.0
+    probe = SecondaryLinearProbe(
+        label_mode=label_mode,
+        seed=42,
+        max_iter=15,
+    )
+    classes = sorted({str(lbl) for lbls in ground_truth.values() for lbl in lbls if str(lbl)})
+    if len(classes) < 2:
+        return 0.0
+    train_n = min(len(sample_ids), 64)
+    train_embs = embeddings[:train_n].detach().cpu().float()
+    train_labels = [list(ground_truth.get(sid, [])) for sid in sample_ids[:train_n]]
+    t0 = time.perf_counter()
+    probe.fit(train_embs, train_labels, classes)
+    return float((time.perf_counter() - t0) * 1000.0)
+
+
 def _build_task_and_timing_inputs(
     *,
     task_name: str,
@@ -759,7 +881,6 @@ def _build_task_and_timing_inputs(
     hw_device: str,
     hw_amp_dtype: str,
     hw_batch_size: int,
-    adapt_cfg: AdaptConfig,
     is_synthetic: bool,
     hardware: HardwareProfile | None = None,
     model_spec: Mapping[str, Any] | None = None,
@@ -772,7 +893,7 @@ def _build_task_and_timing_inputs(
     timing_bs = min(4, max(1, len(samples)))
 
     if task_name == "image_cls":
-        if backbone_name == "TinySyntheticViT":
+        if backbone_name == "TinySyntheticViT" or backbone_name.startswith("TinySyntheticViT_"):
             init_backbone: Any = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
             img_size = (32, 32)
         else:
@@ -794,25 +915,20 @@ def _build_task_and_timing_inputs(
         active_backbone = task.backbone
         if spec.get("pool_mode") and hasattr(active_backbone, "pool_mode"):
             active_backbone.pool_mode = str(spec["pool_mode"])
-        if backbone_name != "TinySyntheticViT":
+        if not backbone_name.startswith("TinySyntheticViT"):
             img_size = _infer_vision_image_size(active_backbone, preferred_size=preferred_image_size)
             task.image_size = img_size
-        patch_size = int(getattr(active_backbone, "patch_size", 16))
         in_chans = int(getattr(active_backbone, "in_chans", 3))
-        adapt_cfg.vision.patch_size = patch_size
         timing_inputs: Any = torch.randn(timing_bs, in_chans, img_size[0], img_size[1])
         return task, active_backbone, timing_inputs
 
     if task_name == "text_cls":
-        if backbone_name == "TinySyntheticTextEncoder":
+        if backbone_name == "TinySyntheticTextEncoder" or backbone_name.startswith("TinySyntheticTextEncoder_"):
             max_len = int(spec.get("max_length", 64))
             init_backbone = TinySyntheticTextEncoder(vocab_size=256, embed_dim=64, max_length=max_len)
         else:
             init_backbone = None
             max_len = int(spec.get("max_length", preferred_max_length))
-
-        if spec.get("mlm_capable") is False and adapt_cfg.nlp.objective.lower() == "mlm":
-            adapt_cfg.nlp.objective = "simcse"
 
         task = TextClassificationTask(
             label_mode=mode,
@@ -865,10 +981,12 @@ def run_benchmark(
     label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
     dataset: str | None = None,
     backbone_name: str | None = None,
+    ensemble_backbones: Sequence[str] | str | None = None,
+    ensemble_mode: str | None = None,
+    ensemble_temperature: float | None = None,
     dataset_split: str | None = None,
     config_path: str | Path | None = None,
     bloom_config_path: str | Path | None = None,
-    adapt_config_path: str | Path | None = None,
     k_seeds_list: Sequence[int] | None = None,
     random_seeds: Sequence[int] | None = None,
     baselines: Sequence[str] | None = None,
@@ -881,8 +999,6 @@ def run_benchmark(
     batch_size: int | None = None,
     image_size: int | None = None,
     max_length: int | None = None,
-    adapt_epochs: int | None = None,
-    lora_rank: int | None = None,
     text_col: str | None = None,
     label_col: str | None = None,
     amp_dtype: str | None = None,
@@ -891,7 +1007,6 @@ def run_benchmark(
     hf_dataset_split: str = "train",
     hf_secret_name: str = "HF_TOKEN",
     use_filtered_dataset: bool = False,
-    enable_lora: bool = True,
 ) -> dict[str, Any]:
     """Execute full B0-B8 benchmark, timing/VRAM measurement, ablation, and plotting."""
     hw = detect_hardware()
@@ -906,21 +1021,19 @@ def run_benchmark(
         bloom_config_path if bloom_config_path is not None else (_PROJECT_ROOT / "Configs" / "bloom.yaml"),
         required=bloom_config_path is not None,
     )
-    adapt_dict = _load_optional_yaml(
-        adapt_config_path if adapt_config_path is not None else (_PROJECT_ROOT / "Configs" / "adapt.yaml"),
-        required=adapt_config_path is not None,
-    )
 
     bloom_cfg = BloomConfig.from_dict(bloom_dict) if bloom_dict else BloomConfig()
-    adapt_cfg = AdaptConfig.from_dict(adapt_dict) if adapt_dict else AdaptConfig()
-    if not enable_lora:
-        adapt_cfg.enabled = False
+    if ensemble_mode is not None and str(ensemble_mode).strip():
+        bloom_cfg.ensemble_mode = str(ensemble_mode).strip()  # type: ignore[assignment]
+    if ensemble_temperature is not None:
+        bloom_cfg.ensemble_temperature = float(ensemble_temperature)
+    bloom_cfg.__post_init__()
+
     resolved_amp_override = (
         amp_dtype.strip() if isinstance(amp_dtype, str) and amp_dtype.strip() else None
     )
     if resolved_amp_override is not None:
         hw_for_run = replace(hw_for_run, amp_dtype=resolved_amp_override)
-        adapt_cfg.training.amp_dtype = resolved_amp_override
     mode = label_mode if isinstance(label_mode, LabelMode) else LabelMode(str(label_mode))
 
     presets_map = presets_cfg.get("presets", {}) if isinstance(presets_cfg, Mapping) else {}
@@ -970,9 +1083,6 @@ def run_benchmark(
         else:
             target_datasets = [dataset]
 
-    if not enable_lora:
-        baseline_list = [b for b in baseline_list if b.strip().upper() != "B8"]
-
     output_cfg = cfg_dict.get("output") if isinstance(cfg_dict.get("output"), Mapping) else {}
     out_dir = Path(output_dir if output_dir is not None else output_cfg.get("results_dir", "Docs/Results"))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1013,14 +1123,6 @@ def run_benchmark(
             use_filtered_dataset=bool(use_filtered_dataset) and not is_synth_ds,
         )
 
-        ds_adapt_cfg = copy.deepcopy(adapt_cfg).resolve_with_hardware(hw_for_run)
-        if batch_size is not None:
-            ds_adapt_cfg.training.batch_size = int(batch_size)
-        if adapt_epochs is not None:
-            ds_adapt_cfg.training.epochs = int(adapt_epochs)
-        if lora_rank is not None:
-            ds_adapt_cfg.lora.rank = int(lora_rank)
-
         task, active_backbone, timing_inputs = _build_task_and_timing_inputs(
             task_name=task_name,
             mode=mode,
@@ -1030,7 +1132,6 @@ def run_benchmark(
             hw_device=hw_for_run.device,
             hw_amp_dtype=hw_for_run.amp_dtype,
             hw_batch_size=hw_for_run.batch_size,
-            adapt_cfg=ds_adapt_cfg,
             is_synthetic=is_synth_ds,
             hardware=hw_for_run,
             model_spec=model_spec,
@@ -1042,6 +1143,27 @@ def run_benchmark(
             embeddings, sample_ids = task.featurize(samples, synthetic_images=synthetic_images)
         else:
             embeddings, sample_ids = task.featurize(samples)
+
+        resolved_ensemble_names = _resolve_ensemble_backbones(
+            task_name,
+            is_synthetic=is_synth_ds,
+            models_cfg=models_cfg,
+            primary_backbone=resolved_backbone,
+            override=ensemble_backbones,
+        )
+        need_ensemble = ("B8" in [b.strip().upper() for b in baseline_list]) or run_ablation_study
+        ensemble_embs: list[torch.Tensor] | None = None
+        if need_ensemble and len(resolved_ensemble_names) >= 2:
+            ensemble_embs = _featurize_ensemble_for_benchmark(
+                task=task,
+                task_name=task_name,
+                samples=samples,
+                synthetic_images=synthetic_images,
+                primary_backbone=resolved_backbone,
+                primary_embeddings=embeddings,
+                ensemble_names=resolved_ensemble_names,
+                is_synthetic=is_synth_ds,
+            )
 
         # Measure step latency & peak VRAM on an isolated backbone copy; snapshot/restore if un-cloneable.
         timing_backbone = _clone_backbone_for_timing(active_backbone)
@@ -1078,10 +1200,13 @@ def run_benchmark(
                 active_backbone.eval()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+        timing_metrics["probe_train_latency_ms"] = _measure_probe_train_step(
+            embeddings, ground_truth, sample_ids, mode
+        )
         timing_by_dataset[ds_label] = timing_metrics
 
         # Run baselines B0-B8 across k_seeds and random_seeds with incremental CSV persistence.
-        runner = BaselineRunner(label_mode=mode, bloom_cfg=bloom_cfg, adapt_cfg=ds_adapt_cfg)
+        runner = BaselineRunner(label_mode=mode, bloom_cfg=bloom_cfg)
         for k in k_list:
             for seed in seed_list:
                 seed_everything(int(seed))
@@ -1097,6 +1222,8 @@ def run_benchmark(
                     task=task,
                     samples=samples,
                     synthetic_images=synthetic_images,
+                    ensemble_embeddings=ensemble_embs,
+                    ensemble_backbone_names=resolved_ensemble_names,
                     seed=int(seed),
                     smoke_test=smoke_test,
                 )
@@ -1118,6 +1245,8 @@ def run_benchmark(
                             "micro_f1": float(m["micro_f1"]),
                             "coverage": float(m["coverage"]),
                             "auto_accuracy": float(m["auto_accuracy"]),
+                            "selective_risk": float(m["selective_risk"]),
+                            "effective_auto_yield": float(m["effective_auto_yield"]),
                             "auto_count": int(m["auto_count"]),
                             "unknown_count": int(m["unknown_count"]),
                             "human_cost": int(res["human_cost"]),
@@ -1125,8 +1254,8 @@ def run_benchmark(
                             "latency_ms": float(res["latency_ms"]),
                             "throughput_samples_per_sec": float(res["throughput_samples_per_sec"]),
                             "peak_vram_mb": float(max(res["peak_vram_mb"], timing_metrics["peak_vram_mb"])),
-                            "adapted": bool(extra.get("adapted", False)),
-                            "guard_passed": extra.get("guard_passed"),
+                            "n_backbones": int(extra.get("n_backbones", 1)),
+                            "ensemble_mode": str(extra.get("ensemble_mode", "single")),
                             "not_applicable": bool(extra.get("not_applicable", False)),
                             "error": extra.get("error"),
                         }
@@ -1147,11 +1276,8 @@ def run_benchmark(
                 task_name=task_name,
                 label_mode=mode,
                 bloom_cfg=bloom_cfg,
-                adapt_cfg=ds_adapt_cfg,
                 ablation_grid=cfg_dict.get("ablation_grid"),
-                task=task,
-                samples=samples,
-                synthetic_images=synthetic_images,
+                ensemble_embeddings=ensemble_embs,
                 seed=int(first_seed),
                 k_seeds=int(first_k),
                 smoke_test=smoke_test,
@@ -1267,7 +1393,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--backbone",
         type=str,
         default=None,
-        help="Backbone name (e.g. vit_small_patch14_dinov2.lvd142m, sentence-transformers/all-MiniLM-L6-v2, TinySyntheticViT).",
+        help="Primary backbone name (e.g. vit_small_patch14_dinov2.lvd142m, sentence-transformers/all-MiniLM-L6-v2, TinySyntheticViT).",
+    )
+    parser.add_argument(
+        "--ensemble-backbones",
+        type=str,
+        default=None,
+        help="Comma-separated ensemble backbone names for B8 (defaults to Configs/models.yaml ensemble_defaults).",
+    )
+    parser.add_argument(
+        "--ensemble-mode",
+        type=str,
+        default=None,
+        choices=["softmax", "vote", "concat"],
+        help="Ensemble score fusion mode for B8 (default from Configs/bloom.yaml).",
+    )
+    parser.add_argument(
+        "--ensemble-temperature",
+        type=float,
+        default=None,
+        help="Softmax temperature for B8 ensemble score fusion.",
     )
     parser.add_argument("--split", type=str, default=None, help="Optional dataset split override.")
     parser.add_argument("--text-col", type=str, default=None, help="Optional text/image column name override for tabular/HF datasets.")
@@ -1277,11 +1422,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--random-seeds", type=str, default=None, help="Comma-separated random seeds (e.g. '42' or '42,43').")
     parser.add_argument("--k-seeds", type=str, default=None, help="Comma-separated k-seed values (e.g. '1,3,5,10').")
     parser.add_argument("--baselines", type=str, default=None, help="Comma-separated baseline IDs (e.g. 'B0,B1,B7,B8').")
-    parser.add_argument("--batch-size", type=int, default=None, help="Override inference/adapt batch size.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override inference batch size.")
     parser.add_argument("--image-size", type=int, default=None, help="Override vision input image size.")
     parser.add_argument("--max-length", type=int, default=None, help="Override text sequence max length.")
-    parser.add_argument("--adapt-epochs", type=int, default=None, help="Override LoRA adaptation epochs.")
-    parser.add_argument("--lora-rank", type=int, default=None, help="Override LoRA rank.")
     parser.add_argument("--amp-dtype", type=str, default=None, help="Optional AMP dtype override (e.g. auto, fp32, fp16, bf16).")
     parser.add_argument("--hf-dataset-repo-id", type=str, default=None, help="Optional Hugging Face Dataset repo ID for filtered datasets.")
     parser.add_argument("--hf-dataset-subset", type=str, default=None, help="Optional subset/config name inside the HF Dataset repo (defaults to task name).")
@@ -1289,7 +1432,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hf-secret-name", type=str, default="HF_TOKEN", help="Environment/Colab secret name for Hugging Face token.")
     parser.add_argument("--use-filtered-dataset", action="store_true", help="Load pre-filtered dataset from HF Dataset repo when available.")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast synthetic CPU smoke benchmark.")
-    parser.add_argument("--no-lora", action="store_true", help="Disable LoRA adaptation and skip the B8 baseline.")
     parser.add_argument("--no-ablation", action="store_true", help="Skip ablation sweep.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory for CSV/JSON outputs (defaults to Configs/benchmark.yaml output.results_dir).")
     parser.add_argument("--assets-dir", type=str, default=None, help="Directory for matplotlib plots (defaults to Configs/benchmark.yaml output.assets_dir).")
@@ -1304,6 +1446,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         label_mode=args.label_mode,
         dataset=args.dataset,
         backbone_name=args.backbone,
+        ensemble_backbones=_parse_csv_strs(args.ensemble_backbones),
+        ensemble_mode=args.ensemble_mode,
+        ensemble_temperature=args.ensemble_temperature,
         dataset_split=args.split,
         config_path=args.config,
         k_seeds_list=_parse_csv_ints(args.k_seeds),
@@ -1318,8 +1463,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         batch_size=args.batch_size,
         image_size=args.image_size,
         max_length=args.max_length,
-        adapt_epochs=args.adapt_epochs,
-        lora_rank=args.lora_rank,
         text_col=args.text_col,
         label_col=args.label_col,
         amp_dtype=args.amp_dtype,
@@ -1328,7 +1471,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         hf_dataset_split=args.hf_dataset_split,
         hf_secret_name=args.hf_secret_name,
         use_filtered_dataset=bool(args.use_filtered_dataset),
-        enable_lora=not bool(args.no_lora),
     )
     print(
         json.dumps(

@@ -1,9 +1,8 @@
-"""Standalone training, adaptation, and Bloom expansion script for Sproutly."""
+"""Standalone training and Bloom expansion script for Sproutly."""
 
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 from pathlib import Path
 from typing import Any, Sequence
@@ -16,15 +15,9 @@ from Sproutly.cli import DEFAULT_DB_NAME, run_train_pipeline
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Create CLI argument parser for training and Bloom expansion."""
-    parser = argparse.ArgumentParser(description="Run Sproutly LoRA adaptation and Bloom loop.")
+    """Create CLI argument parser for feature extraction and Bloom expansion."""
+    parser = argparse.ArgumentParser(description="Run Sproutly featurization and Bloom loop.")
     parser.add_argument("--config", type=str, default=None, help="Path to YAML or JSON config file.")
-    parser.add_argument(
-        "--adapt-config",
-        type=str,
-        default=None,
-        help="Optional separate YAML/JSON config file for LoRA domain adaptation.",
-    )
     parser.add_argument(
         "--task",
         type=str,
@@ -52,23 +45,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Sample up to K seeds per class from file labels when --seeds is omitted.",
     )
-    parser.add_argument("--backbone", type=str, default=None, help="Backbone model name.")
+    parser.add_argument("--backbone", type=str, default=None, help="Primary backbone model name.")
     parser.add_argument(
-        "--adapt",
-        dest="adapt",
-        action="store_true",
+        "--backbones",
+        type=str,
         default=None,
-        help="Enable unsupervised domain adaptation before Bloom loop.",
+        help="Comma-separated backbone model names for multi-backbone ensemble.",
     )
     parser.add_argument(
-        "--no-adapt",
-        dest="adapt",
-        action="store_false",
-        help="Disable domain adaptation.",
+        "--ensemble-mode",
+        type=str,
+        choices=["softmax", "vote", "concat"],
+        default=None,
+        help="Multi-backbone ensemble fusion mode (softmax, vote, concat).",
     )
-    parser.add_argument("--no-lora", action="store_true", help="Adapt full/head without LoRA adapters.")
-    parser.add_argument("--no-bloom", action="store_true", help="Skip Bloom expansion after adaptation.")
-    parser.add_argument("--output-dir", type=str, default=None, help="Directory for session, checkpoints, and exports.")
+    parser.add_argument(
+        "--ensemble-temperature",
+        type=float,
+        default=None,
+        help="Temperature for softmax ensemble score fusion.",
+    )
+    parser.add_argument("--no-bloom", action="store_true", help="Skip Bloom expansion after featurization.")
+    parser.add_argument("--output-dir", type=str, default=None, help="Directory for session, state, and exports.")
     parser.add_argument(
         "--db-name",
         type=str,
@@ -91,13 +89,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--text-col", type=str, default="text", help="Text/URI column for tabular datasets.")
     parser.add_argument("--label-col", type=str, default="label", help="Label column for tabular datasets.")
     parser.add_argument("--id-col", type=str, default="id", help="Sample ID column for tabular datasets.")
-    parser.add_argument("--batch-size", type=int, default=None, help="Override training/featurize batch size.")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override featurize batch size.")
     parser.add_argument("--image-size", type=int, default=None, help="Override vision input image size (square).")
     parser.add_argument("--max-length", type=int, default=None, help="Override text tokenizer max_length.")
-    parser.add_argument("--adapt-epochs", type=int, default=None, help="Override adaptation epochs.")
-    parser.add_argument("--lora-rank", type=int, default=None, help="Override LoRA rank r.")
-    parser.add_argument("--lora-alpha", type=int, default=None, help="Override LoRA alpha.")
-    parser.add_argument("--lr", type=float, default=None, help="Override adaptation learning rate.")
     parser.add_argument(
         "--amp-dtype",
         type=str,
@@ -115,27 +109,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stratified fraction (0.0, 1.0] to sample from hf:// dataset.",
     )
     parser.add_argument(
-        "--hf-repo-id",
-        type=str,
-        default=None,
-        help="Hugging Face model repo ID for loading pretrained LoRA weights.",
-    )
-    parser.add_argument(
-        "--hf-path-in-repo",
-        type=str,
-        default=None,
-        help="Subpath inside the Hugging Face model repo hosting adapter artifacts.",
-    )
-    parser.add_argument(
         "--hf-secret-name",
         type=str,
         default="HF_TOKEN",
         help="Environment/secret variable name containing the Hugging Face token.",
-    )
-    parser.add_argument(
-        "--use-pretrained-lora",
-        action="store_true",
-        help="Reuse pretrained LoRA adapter from Hugging Face Hub instead of fine-tuning when available.",
     )
     parser.add_argument(
         "--hf-dataset-repo-id",
@@ -172,20 +149,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     """Parse arguments and execute the Sproutly training pipeline."""
     args = build_parser().parse_args(list(argv) if argv is not None else None)
-    run_adapt = bool(args.smoke_test) if args.adapt is None else bool(args.adapt)
     out_dir = args.output_dir or (f"Outputs/smoke_{args.task}" if args.smoke_test else f"Outputs/train_{args.task}")
 
     result = run_train_pipeline(
         task_name=args.task,
         label_mode=args.label_mode,
         config_path=args.config,
-        adapt_config_path=args.adapt_config,
         data_path=args.data,
         seeds_path=args.seeds,
         seeds_per_class=args.seeds_per_class,
         backbone_name=args.backbone,
-        adapt=run_adapt,
-        use_lora=not args.no_lora,
+        backbone_names=args.backbones,
+        ensemble_mode=args.ensemble_mode,
+        ensemble_temperature=args.ensemble_temperature,
         run_bloom=not args.no_bloom,
         output_dir=out_dir,
         assets_dir=args.assets_dir,
@@ -202,20 +178,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         batch_size=args.batch_size,
         image_size=args.image_size,
         max_length=args.max_length,
-        adapt_epochs=args.adapt_epochs,
-        lora_rank=args.lora_rank,
-        lora_alpha=args.lora_alpha,
-        lr=args.lr,
         amp_dtype=args.amp_dtype,
         hf_split=args.hf_split,
         hf_subset=args.hf_subset,
         image_col=args.image_col,
         max_samples=args.max_samples,
         sample_fraction=args.sample_fraction,
-        hf_repo_id=args.hf_repo_id,
-        hf_path_in_repo=args.hf_path_in_repo,
         hf_secret_name=args.hf_secret_name,
-        use_pretrained_lora=args.use_pretrained_lora,
         hf_dataset_repo_id=args.hf_dataset_repo_id,
         hf_dataset_subset=args.hf_dataset_subset,
         hf_dataset_split=args.hf_dataset_split,
@@ -223,18 +192,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         filtered_min_confidence=args.filtered_min_confidence,
     )
 
-    if args.smoke_test:
-        adapt_res = result.get("adapt_result") or {}
-        train_res = adapt_res.get("train_result") or {}
-        final_loss = train_res.get("final_loss")
-        if final_loss is not None and not math.isfinite(float(final_loss)):
-            raise RuntimeError(f"Smoke test failed: non-finite loss {final_loss}")
-
     bloom_res = result.get("bloom_result") or {}
     print(
         f"[train] task={result['task']} device={result['device']} "
-        f"samples={result['num_samples']} emb={result['embeddings_shape']} "
-        f"coverage={bloom_res.get('coverage', 0.0):.3f} exported={result.get('exported_path')}"
+        f"backbones={result.get('n_backbones', 1)} samples={result['num_samples']} "
+        f"emb={result['embeddings_shape']} coverage={bloom_res.get('coverage', 0.0):.3f} "
+        f"exported={result.get('exported_path')}"
     )
     return result
 

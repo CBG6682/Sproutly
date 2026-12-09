@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sproutly"
 version = "0.1.0"
-description = "Local-first seed-to-bloom annotation toolkit for CV and NLP with optional LoRA domain adaptation."
+description = "Local-first seed-to-bloom annotation toolkit for CV and NLP with multi-backbone ensemble."
 readme = "readme.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -30,7 +30,6 @@ vision = [
 ]
 nlp = [
     "transformers>=5.0,<5.25",
-    "peft>=0.18,<1.0",
     "sentence-transformers>=6.0,<7.0",
     "datasets>=5.0,<5.1",
     "pyarrow>=21.0.0,<24",

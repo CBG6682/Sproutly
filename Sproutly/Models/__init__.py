@@ -1,6 +1,5 @@
-"""Vision, text, and LoRA model exports for Sproutly."""
+"""Vision and text model exports for Sproutly."""
 
-from Sproutly.Models.lora_adapter import LoRAManager, TextAdaptWrapper, VisionAdaptWrapper
 from Sproutly.Models.text_backbone import (
     BaseTextBackbone,
     HFTextBackbone,
@@ -21,7 +20,4 @@ __all__ = [
     "HFTextBackbone",
     "TfidfSvdTextBackbone",
     "TinySyntheticTextEncoder",
-    "LoRAManager",
-    "VisionAdaptWrapper",
-    "TextAdaptWrapper",
 ]

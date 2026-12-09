@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from Sproutly.Engine.adapt_guard import AdaptGuard, GuardMetrics
-from Sproutly.Engine.adapt_trainer import LoRAAdaptTrainer
 from Sproutly.Engine.bloom_loop import (
     BloomClusterer,
     BloomEngine,
@@ -15,14 +13,11 @@ from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictio
 from Sproutly.Engine.oracle import BaseAuditor, InteractiveCallbackAuditor, OracleAuditor
 
 __all__ = [
-    "AdaptGuard",
     "BaseAuditor",
     "BloomClusterer",
     "BloomEngine",
     "ClusterFilterResult",
-    "GuardMetrics",
     "InteractiveCallbackAuditor",
-    "LoRAAdaptTrainer",
     "OracleAuditor",
     "PrototypeBank",
     "SecondaryLinearProbe",

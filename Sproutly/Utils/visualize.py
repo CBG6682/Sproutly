@@ -92,72 +92,157 @@ def plot_training_curves(
     history: dict[str, list[float]],
     save_path: str | Path,
 ) -> Path:
-    """Plot 2x1 training loss and grad norm / guard metric curves."""
+    """Plot 2x1 Bloom Loop expansion curves or generic training progress."""
     out_path = _prepare_save_path(save_path, "training_curves.png")
     fig, axes = plt.subplots(2, 1, figsize=(8, 6), dpi=150)
 
-    # Subplot 1: Training loss
-    ax_loss = axes[0]
-    step_losses = history.get("step_losses") or []
-    epoch_losses = history.get("train_loss") or []
-    has_loss = False
-    if len(step_losses) > 0:
-        ax_loss.plot(range(1, len(step_losses) + 1), step_losses, label="Step Loss", linewidth=1.8)
-        has_loss = True
-    if len(epoch_losses) > 0:
-        x_ep = (
-            np.linspace(1, len(step_losses), len(epoch_losses))
-            if len(step_losses) > 0
-            else range(1, len(epoch_losses) + 1)
-        )
-        ax_loss.plot(x_ep, epoch_losses, marker="o", label="Epoch Loss", linewidth=2.0)
-        has_loss = True
+    bloom_keys = ("coverage", "accepted_count", "audit_error_rate", "tau_sim")
+    is_bloom_history = any(bool(history.get(k)) for k in bloom_keys)
 
-    ax_loss.set_title("LoRA Domain Adaptation Loss")
-    ax_loss.set_xlabel("Step / Epoch")
-    ax_loss.set_ylabel("Loss")
-    ax_loss.grid(True, linestyle="--", alpha=0.4)
-    if has_loss:
-        ax_loss.legend(loc="best")
+    if is_bloom_history:
+        # Subplot 1: Bloom Coverage & Accepted Count per Round
+        ax_cov = axes[0]
+        cov_vals = history.get("coverage") or []
+        acc_vals = history.get("accepted_count") or []
+        handles: list[Any] = []
+        labels: list[str] = []
+
+        if len(cov_vals) > 0:
+            line_cov = ax_cov.plot(
+                range(1, len(cov_vals) + 1),
+                cov_vals,
+                marker="o",
+                color="tab:blue",
+                linewidth=2.0,
+                label="Coverage",
+            )
+            handles.extend(line_cov)
+            labels.append("Coverage")
+            ax_cov.set_ylabel("Coverage", color="tab:blue")
+
+        if len(acc_vals) > 0:
+            ax_cnt = ax_cov.twinx() if len(cov_vals) > 0 else ax_cov
+            line_cnt = ax_cnt.plot(
+                range(1, len(acc_vals) + 1),
+                acc_vals,
+                marker="s",
+                linestyle="--",
+                color="tab:green",
+                linewidth=1.8,
+                label="Accepted Count",
+            )
+            handles.extend(line_cnt)
+            labels.append("Accepted Count")
+            ax_cnt.set_ylabel("Accepted Count", color="tab:green")
+
+        ax_cov.set_title("Bloom Coverage & Accepted Count per Round")
+        ax_cov.set_xlabel("Round")
+        ax_cov.grid(True, linestyle="--", alpha=0.4)
+        if handles:
+            ax_cov.legend(handles, labels, loc="best")
+        else:
+            ax_cov.text(0.5, 0.5, "No Bloom coverage data", ha="center", va="center", transform=ax_cov.transAxes)
+
+        # Subplot 2: Audit Error Rate & Tau Threshold Schedule
+        ax_sched = axes[1]
+        err_vals = history.get("audit_error_rate") or []
+        tau_vals = history.get("tau_sim") or []
+        has_sched = False
+        if len(err_vals) > 0:
+            ax_sched.plot(
+                range(1, len(err_vals) + 1),
+                err_vals,
+                marker="o",
+                color="tab:red",
+                linewidth=1.8,
+                label="Audit Error Rate",
+            )
+            has_sched = True
+        if len(tau_vals) > 0:
+            ax_sched.plot(
+                range(1, len(tau_vals) + 1),
+                tau_vals,
+                marker="^",
+                color="tab:purple",
+                linewidth=1.8,
+                label="Tau Sim",
+            )
+            has_sched = True
+
+        ax_sched.set_title("Audit Error Rate & Tau Threshold Schedule")
+        ax_sched.set_xlabel("Round")
+        ax_sched.set_ylabel("Rate / Threshold")
+        ax_sched.grid(True, linestyle="--", alpha=0.4)
+        if has_sched:
+            ax_sched.legend(loc="best")
+        else:
+            ax_sched.text(0.5, 0.5, "No audit/tau metrics recorded", ha="center", va="center", transform=ax_sched.transAxes)
     else:
-        ax_loss.text(0.5, 0.5, "No loss values recorded", ha="center", va="center", transform=ax_loss.transAxes)
+        # Subplot 1: Generic loss / progress
+        ax_loss = axes[0]
+        step_losses = history.get("step_losses") or []
+        epoch_losses = history.get("train_loss") or []
+        has_loss = False
+        if len(step_losses) > 0:
+            ax_loss.plot(range(1, len(step_losses) + 1), step_losses, label="Step Loss", linewidth=1.8)
+            has_loss = True
+        if len(epoch_losses) > 0:
+            x_ep = (
+                np.linspace(1, len(step_losses), len(epoch_losses))
+                if len(step_losses) > 0
+                else range(1, len(epoch_losses) + 1)
+            )
+            ax_loss.plot(x_ep, epoch_losses, marker="o", label="Epoch Loss", linewidth=2.0)
+            has_loss = True
 
-    # Subplot 2: Grad norm and optional guard/LR metrics
-    ax_aux = axes[1]
-    grad_norms = history.get("grad_norms") or []
-    guard_keys = [
-        k for k in ("knn_stability", "silhouette_score", "effective_rank", "loso_accuracy")
-        if history.get(k)
-    ]
-    has_aux = False
-    if len(grad_norms) > 0:
-        ax_aux.plot(range(1, len(grad_norms) + 1), grad_norms, color="tab:orange", label="Grad Norm", linewidth=1.6)
-        has_aux = True
-    for g_key in guard_keys:
-        vals = history[g_key]
-        ax_aux.plot(range(1, len(vals) + 1), vals, marker="s", label=g_key, linewidth=1.5)
-        has_aux = True
+        ax_loss.set_title("Training / Expansion Progress")
+        ax_loss.set_xlabel("Step / Epoch")
+        ax_loss.set_ylabel("Loss")
+        ax_loss.grid(True, linestyle="--", alpha=0.4)
+        if has_loss:
+            ax_loss.legend(loc="best")
+        else:
+            ax_loss.text(0.5, 0.5, "No loss values recorded", ha="center", va="center", transform=ax_loss.transAxes)
 
-    lrs = history.get("lrs") or []
-    if len(lrs) > 0 and not guard_keys:
-        ax_lr = ax_aux.twinx()
-        ax_lr.plot(range(1, len(lrs) + 1), lrs, color="tab:green", linestyle=":", label="Learning Rate")
-        ax_lr.set_ylabel("LR", color="tab:green")
-        has_aux = True
+        # Subplot 2: Auxiliary metrics
+        ax_aux = axes[1]
+        grad_norms = history.get("grad_norms") or []
+        aux_keys = [
+            k for k in ("knn_stability", "silhouette_score", "effective_rank", "loso_accuracy")
+            if history.get(k)
+        ]
+        has_aux = False
+        if len(grad_norms) > 0:
+            ax_aux.plot(range(1, len(grad_norms) + 1), grad_norms, color="tab:orange", label="Grad Norm", linewidth=1.6)
+            has_aux = True
+        for a_key in aux_keys:
+            vals = history[a_key]
+            ax_aux.plot(range(1, len(vals) + 1), vals, marker="s", label=a_key, linewidth=1.5)
+            has_aux = True
 
-    ax_aux.set_title("Gradient Norm & AdaptGuard Metrics")
-    ax_aux.set_xlabel("Step / Checkpoint")
-    ax_aux.set_ylabel("Value")
-    ax_aux.grid(True, linestyle="--", alpha=0.4)
-    if has_aux:
-        ax_aux.legend(loc="best")
-    else:
-        ax_aux.text(0.5, 0.5, "No auxiliary metrics recorded", ha="center", va="center", transform=ax_aux.transAxes)
+        lrs = history.get("lrs") or []
+        if len(lrs) > 0 and not aux_keys:
+            ax_lr = ax_aux.twinx()
+            ax_lr.plot(range(1, len(lrs) + 1), lrs, color="tab:green", linestyle=":", label="Learning Rate")
+            ax_lr.set_ylabel("LR", color="tab:green")
+            has_aux = True
+
+        ax_aux.set_title("Auxiliary Metrics")
+        ax_aux.set_xlabel("Step / Checkpoint")
+        ax_aux.set_ylabel("Value")
+        ax_aux.grid(True, linestyle="--", alpha=0.4)
+        if has_aux:
+            ax_aux.legend(loc="best")
+        else:
+            ax_aux.text(0.5, 0.5, "No auxiliary metrics recorded", ha="center", va="center", transform=ax_aux.transAxes)
 
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
     return out_path
+
+
+plot_bloom_curves = plot_training_curves
 
 
 def plot_embedding_projection(

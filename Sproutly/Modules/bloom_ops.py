@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
+from typing import Literal
+
 import torch
+import torch.nn.functional as F
 
 
 def l2_normalize_fp32(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -428,3 +433,195 @@ def calibrate_tau_thresholds(
     q_tau = float(torch.quantile(row_max, q=q_val).item())
     cal_tau = min(tau_max_f, max(tau_min_f, q_tau))
     return float(cal_tau), float(tau_margin_f)
+
+
+def _normalize_ensemble_weights(
+    num_backbones: int,
+    weights: Sequence[float] | None,
+) -> list[float]:
+    """Validate and normalize positive backbone weights so they sum to 1.0."""
+    if num_backbones <= 0:
+        raise ValueError("Expected at least one backbone tensor.")
+    if weights is None:
+        return [1.0 / float(num_backbones)] * num_backbones
+    if len(weights) != num_backbones:
+        raise ValueError(
+            f"weights length ({len(weights)}) must match number of backbones ({num_backbones})."
+        )
+    w_list = [float(w) for w in weights]
+    if any(w <= 0.0 or not math.isfinite(w) for w in w_list):
+        raise ValueError("All ensemble weights must be finite and > 0.0.")
+    total = sum(w_list)
+    return [w / total for w in w_list]
+
+
+def fuse_ensemble_scores(
+    per_backbone_scores: Sequence[torch.Tensor],
+    mode: Literal["softmax", "vote"] = "softmax",
+    weights: Sequence[float] | None = None,
+    temperature: float = 0.10,
+    label_mode: str = "single_label",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse per-backbone class scores into unified FP32 confidence scores and agreement.
+
+    Args:
+        per_backbone_scores: Sequence of M >= 1 score tensors, each of shape [N, C]
+            in any floating dtype with matching N and C >= 1.
+        mode: Fusion strategy, either "softmax" (temperature-scaled probability average)
+            or "vote" (confidence-weighted majority voting).
+        weights: Optional positive weights of length M (normalized to sum to 1.0).
+            Defaults to uniform 1/M weights.
+        temperature: Positive temperature for softmax/sigmoid scaling (> 0.0).
+        label_mode: Either "single_label" or "multi_label".
+
+    Returns:
+        Tuple (fused_scores, agreement):
+            fused_scores: Fused scores of shape [N, C] (torch.float32) in [0.0, 1.0].
+            agreement: Per-sample backbone consensus in [0.0, 1.0] of shape [N]
+                (torch.float32).
+    """
+    num_backbones = len(per_backbone_scores)
+    norm_weights = _normalize_ensemble_weights(num_backbones, weights)
+    if mode not in ("softmax", "vote"):
+        raise ValueError(f"Invalid mode '{mode}'. Expected 'softmax' or 'vote'.")
+    if float(temperature) <= 0.0 or not math.isfinite(float(temperature)):
+        raise ValueError(f"temperature must be finite and > 0.0, got {temperature}.")
+    if label_mode not in ("single_label", "multi_label"):
+        raise ValueError(
+            f"Invalid label_mode '{label_mode}'. Expected 'single_label' or 'multi_label'."
+        )
+
+    first = per_backbone_scores[0]
+    if first.ndim != 2 or first.shape[1] <= 0:
+        raise ValueError(
+            f"Each score tensor must be 2D [N, C] with C >= 1, got {tuple(first.shape)}."
+        )
+    num_samples, num_classes = first.shape
+    device = first.device
+    for idx, scores in enumerate(per_backbone_scores[1:], start=1):
+        if scores.ndim != 2 or scores.shape != (num_samples, num_classes):
+            raise ValueError(
+                f"Score tensor {idx} shape {tuple(scores.shape)} does not match expected {(num_samples, num_classes)}."
+            )
+
+    if num_samples == 0:
+        return (
+            torch.empty((0, num_classes), device=device, dtype=torch.float32),
+            torch.empty((0,), device=device, dtype=torch.float32),
+        )
+
+    if num_backbones == 1:
+        return (
+            first.float().clamp(0.0, 1.0),
+            torch.ones(num_samples, device=device, dtype=torch.float32),
+        )
+
+    temp = float(temperature)
+    scores_f_list = [s.to(device=device, dtype=torch.float32) for s in per_backbone_scores]
+
+    if mode == "softmax":
+        probs_list: list[torch.Tensor] = []
+        fused = torch.zeros((num_samples, num_classes), device=device, dtype=torch.float32)
+        for s_f, w_m in zip(scores_f_list, norm_weights):
+            if label_mode == "single_label":
+                p_m = (
+                    s_f.clamp(0.0, 1.0)
+                    if num_classes == 1
+                    else F.softmax(s_f / temp, dim=-1)
+                )
+            else:
+                ref_m = s_f.median(dim=-1, keepdim=True).values
+                p_m = torch.sigmoid((s_f - ref_m) / temp)
+            probs_list.append(p_m)
+            fused = fused + w_m * p_m
+
+        fused = fused.clamp(0.0, 1.0)
+        agreement = torch.zeros(num_samples, device=device, dtype=torch.float32)
+        if label_mode == "single_label":
+            top_pred = fused.argmax(dim=-1)
+            for s_f, w_m in zip(scores_f_list, norm_weights):
+                pred_m = s_f.argmax(dim=-1)
+                agreement = agreement + w_m * (pred_m == top_pred).to(torch.float32)
+        else:
+            fused_bin = fused >= 0.5
+            for p_m, w_m in zip(probs_list, norm_weights):
+                match_m = ((p_m >= 0.5) == fused_bin).to(torch.float32).mean(dim=-1)
+                agreement = agreement + w_m * match_m
+        return fused, agreement.clamp(0.0, 1.0)
+
+    # Weighted majority voting mode.
+    vote_scores = torch.zeros((num_samples, num_classes), device=device, dtype=torch.float32)
+    if label_mode == "single_label":
+        preds_m: list[torch.Tensor] = []
+        for s_f, w_m in zip(scores_f_list, norm_weights):
+            top_vals, pred_m = s_f.max(dim=-1)
+            preds_m.append(pred_m)
+            vote_strength = w_m * (0.5 + 0.5 * top_vals.clamp(0.0, 1.0))
+            vote_scores.scatter_add_(1, pred_m.unsqueeze(-1), vote_strength.unsqueeze(-1))
+
+        vote_scores = vote_scores.clamp(0.0, 1.0)
+        top_pred = vote_scores.argmax(dim=-1)
+        agreement = torch.zeros(num_samples, device=device, dtype=torch.float32)
+        for pred_m, w_m in zip(preds_m, norm_weights):
+            agreement = agreement + w_m * (pred_m == top_pred).to(torch.float32)
+        return vote_scores, agreement.clamp(0.0, 1.0)
+
+    vote_masks_m: list[torch.Tensor] = []
+    for s_f, w_m in zip(scores_f_list, norm_weights):
+        ref_m = s_f.median(dim=-1, keepdim=True).values
+        vote_mask = s_f >= ref_m
+        vote_masks_m.append(vote_mask)
+        vote_weight = w_m * (0.5 + 0.5 * s_f.clamp(0.0, 1.0))
+        vote_scores = vote_scores + vote_weight * vote_mask.to(torch.float32)
+
+    vote_scores = vote_scores.clamp(0.0, 1.0)
+    fused_bin = vote_scores >= 0.5
+    agreement = torch.zeros(num_samples, device=device, dtype=torch.float32)
+    for vote_mask, w_m in zip(vote_masks_m, norm_weights):
+        match_m = (vote_mask == fused_bin).to(torch.float32).mean(dim=-1)
+        agreement = agreement + w_m * match_m
+    return vote_scores, agreement.clamp(0.0, 1.0)
+
+
+def concat_ensemble_embeddings(
+    embeddings_list: Sequence[torch.Tensor],
+    weights: Sequence[float] | None = None,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """L2-normalize per-backbone embeddings, scale by sqrt(weight), concatenate, and re-normalize in FP32.
+
+    Args:
+        embeddings_list: Sequence of M >= 1 tensors, each of shape [N, D_m] with matching N
+            and D_m >= 1.
+        weights: Optional positive weights of length M (normalized to sum to 1.0).
+        eps: Minimum norm floor for L2 normalization.
+
+    Returns:
+        Concatenated unit-norm embeddings of shape [N, sum(D_m)] with dtype torch.float32.
+    """
+    num_backbones = len(embeddings_list)
+    norm_weights = _normalize_ensemble_weights(num_backbones, weights)
+
+    first = embeddings_list[0]
+    if first.ndim != 2 or first.shape[1] <= 0:
+        raise ValueError(
+            f"Each embedding tensor must be 2D [N, D_m] with D_m >= 1, got {tuple(first.shape)}."
+        )
+    num_samples = first.shape[0]
+    device = first.device
+    total_dim = 0
+    for idx, emb in enumerate(embeddings_list):
+        if emb.ndim != 2 or emb.shape[0] != num_samples or emb.shape[1] <= 0:
+            raise ValueError(
+                f"Embedding tensor {idx} must have shape [{num_samples}, D_m] with D_m >= 1, got {tuple(emb.shape)}."
+            )
+        total_dim += emb.shape[1]
+
+    if num_samples == 0:
+        return torch.empty((0, total_dim), device=device, dtype=torch.float32)
+
+    scaled = [
+        l2_normalize_fp32(emb.to(device=device), eps=eps) * math.sqrt(w_m)
+        for emb, w_m in zip(embeddings_list, norm_weights)
+    ]
+    return l2_normalize_fp32(torch.cat(scaled, dim=-1), eps=eps)
