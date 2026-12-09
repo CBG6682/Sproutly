@@ -23,13 +23,19 @@ from Sproutly.Data.collators import VisionCollator
 from Sproutly.Data.datasets import ImageClassificationDataset
 from Sproutly.Engine.oracle import BaseAuditor
 from Sproutly.Models.vision_backbone import BaseVisionBackbone, TimmVisionBackbone
-from Sproutly.Modules.bloom_ops import l2_normalize_fp32
+from Sproutly.Modules.bloom_ops import cosine_prototype_scores, l2_normalize_fp32
 from Sproutly.Tasks.base import TaskPlugin
 
 
 def _is_timm_backbone(model: Any) -> bool:
     """Check whether model is a TimmVisionBackbone."""
     return isinstance(model, TimmVisionBackbone)
+
+
+def _is_clip_backbone_name(backbone_name: str) -> bool:
+    """Check whether a backbone identifier refers to an HF CLIP vision-language model."""
+    lower = str(backbone_name).strip().lower()
+    return backbone_name == "HFClipVisionBackbone" or lower.startswith(("openai/clip", "laion/clip"))
 
 
 def _build_vision_backbone(
@@ -42,6 +48,11 @@ def _build_vision_backbone(
         cls = REGISTRY.get("vision_backbone", "TinySyntheticViT")
         img_sz = image_size[0] if isinstance(image_size, tuple) else int(image_size)
         return cls(image_size=img_sz)
+    if _is_clip_backbone_name(backbone_name):
+        clip_cls = REGISTRY.get("vision_backbone", "HFClipVisionBackbone")
+        if backbone_name == "HFClipVisionBackbone":
+            return clip_cls(pretrained=pretrained)
+        return clip_cls(model_name=backbone_name, pretrained=pretrained)
     if REGISTRY.has("vision_backbone", backbone_name):
         cls = REGISTRY.get("vision_backbone", backbone_name)
         return cls()
@@ -345,6 +356,137 @@ class ImageClassificationTask(TaskPlugin):
 
         return embeddings_list, aligned_ids
 
+    def _resolve_clip_backbone(
+        self,
+        names: Sequence[str],
+        max_index: int | None = None,
+    ) -> tuple[int, Any, bool] | None:
+        """Locate a text-capable vision backbone and report whether it needs cleanup."""
+        limit = len(names) if max_index is None else min(len(names), max_index)
+        if self._backbones is not None:
+            for idx, bb in enumerate(self._backbones[:limit]):
+                if callable(getattr(bb, "encode_class_prompts", None)) or callable(
+                    getattr(bb, "encode_text", None)
+                ):
+                    return idx, bb, False
+
+        if self._backbone is not None and (
+            callable(getattr(self._backbone, "encode_class_prompts", None))
+            or callable(getattr(self._backbone, "encode_text", None))
+        ):
+            for idx, name in enumerate(names[:limit]):
+                if name == self.backbone_name:
+                    return idx, self._backbone, False
+            if limit > 0:
+                return 0, self._backbone, False
+
+        for idx, name in enumerate(names[:limit]):
+            if _is_clip_backbone_name(name):
+                if idx == 0 and name == self.backbone_name and self._backbone is not None:
+                    return idx, self._backbone, False
+                with torch.inference_mode(False):
+                    clip_model = _build_vision_backbone(
+                        backbone_name=name,
+                        image_size=self.image_size,
+                        pretrained=self.pretrained,
+                    )
+                return idx, clip_model, True
+        return None
+
+    def encode_text(
+        self,
+        texts: Sequence[str],
+        batch_size: int = 64,
+    ) -> torch.Tensor | None:
+        """Encode text prompts into L2-normalized FP32 embeddings [N, D] via a CLIP backbone."""
+        resolved = self._resolve_clip_backbone(self.backbone_names)
+        if resolved is None:
+            return None
+        _, clip_model, should_cleanup = resolved
+        target_device = self._resolve_target_device()
+        try:
+            clip_model = clip_model.to(target_device)
+            clip_model.eval()
+            if len(texts) == 0:
+                embed_dim = int(getattr(clip_model, "embed_dim", 512))
+                return torch.empty((0, embed_dim), dtype=torch.float32)
+            with torch.inference_mode():
+                try:
+                    feats = clip_model.encode_text(list(texts), batch_size=batch_size)
+                except TypeError:
+                    feats = clip_model.encode_text(list(texts))
+            return l2_normalize_fp32(feats.detach().cpu())
+        finally:
+            if should_cleanup:
+                try:
+                    clip_model.to("cpu")
+                except Exception:
+                    pass
+                del clip_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+    def compute_zero_shot_scores(
+        self,
+        embeddings: torch.Tensor | Sequence[torch.Tensor],
+        classes: Sequence[str],
+        *,
+        backbone_names: Sequence[str] | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute zero-shot class scores [N, C] and class embeddings [C, D] when CLIP is present."""
+        if len(classes) == 0:
+            return None, None
+        emb_list = [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
+        if not emb_list:
+            return None, None
+
+        names = (
+            [str(n).strip() for n in backbone_names if str(n).strip()]
+            if backbone_names is not None
+            else list(self.backbone_names)
+        )
+        if not names:
+            names = list(self.backbone_names)
+
+        resolved = self._resolve_clip_backbone(names, max_index=len(emb_list))
+        if resolved is None:
+            return None, None
+
+        clip_idx, clip_model, should_cleanup = resolved
+        target_device = self._resolve_target_device()
+        try:
+            clip_model = clip_model.to(target_device)
+            clip_model.eval()
+            with torch.inference_mode():
+                if callable(getattr(clip_model, "encode_class_prompts", None)):
+                    class_embs = clip_model.encode_class_prompts(list(classes))
+                else:
+                    prompts = [f"a photo of a {str(c).replace('_', ' ').strip()}." for c in classes]
+                    class_embs = clip_model.encode_text(prompts)
+            class_embs = l2_normalize_fp32(class_embs.detach().cpu())
+        finally:
+            if should_cleanup:
+                try:
+                    clip_model.to("cpu")
+                except Exception:
+                    pass
+                del clip_model
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        clip_emb = emb_list[clip_idx]
+        if clip_emb.ndim != 2 or clip_emb.shape[1] != class_embs.shape[1]:
+            return None, None
+        if clip_emb.shape[0] == 0:
+            return torch.empty((0, len(classes)), dtype=torch.float32), class_embs
+
+        cos = cosine_prototype_scores(clip_emb.detach().cpu(), class_embs)
+        if self.label_mode == LabelMode.SINGLE_LABEL and len(classes) >= 2:
+            scores = torch.softmax(cos / 0.05, dim=-1).to(dtype=torch.float32)
+        else:
+            scores = cos.clamp(0.0, 1.0).to(dtype=torch.float32)
+        return scores, class_embs
+
     def propose(
         self,
         embeddings: torch.Tensor | Sequence[torch.Tensor] | None,
@@ -353,6 +495,7 @@ class ImageClassificationTask(TaskPlugin):
         auditor: BaseAuditor | None = None,
         bloom_cfg: BloomConfig | None = None,
         session: SessionStore | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
         *,
         samples: Sequence[SampleRecord] | None = None,
         **kwargs: Any,
@@ -376,6 +519,7 @@ class ImageClassificationTask(TaskPlugin):
             auditor=auditor,
             bloom_cfg=bloom_cfg,
             session=session,
+            zero_shot_scores=zero_shot_scores,
         )
 
     def export(

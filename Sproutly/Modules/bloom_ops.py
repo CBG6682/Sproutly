@@ -455,12 +455,231 @@ def _normalize_ensemble_weights(
     return [w / total for w in w_list]
 
 
+def blend_proto_and_probe_scores(
+    proto_scores: torch.Tensor,
+    probe_probs: torch.Tensor,
+    weight: float,
+    probe_mode: Literal["blend", "calibrated_blend", "gate"] = "calibrated_blend",
+    label_mode: str = "single_label",
+) -> torch.Tensor:
+    """Blend prototype similarity scores and linear probe probabilities in FP32.
+
+    Args:
+        proto_scores: Prototype similarity matrix of shape [N, C].
+        probe_probs: Probe probability matrix of shape [N, C].
+        weight: Blending weight in [0.0, 1.0] assigned to probe_probs.
+        probe_mode: Blending strategy ("blend", "calibrated_blend", or "gate").
+        label_mode: Either "single_label" or "multi_label".
+
+    Returns:
+        Blended score matrix of shape [N, C] with dtype torch.float32 in [0.0, 1.0].
+    """
+    if proto_scores.ndim != 2 or probe_probs.ndim != 2:
+        raise ValueError(
+            f"proto_scores and probe_probs must be 2D [N, C], got {tuple(proto_scores.shape)} and {tuple(probe_probs.shape)}."
+        )
+    if proto_scores.shape != probe_probs.shape:
+        raise ValueError(
+            f"Shape mismatch between proto_scores {tuple(proto_scores.shape)} and probe_probs {tuple(probe_probs.shape)}."
+        )
+    num_samples, num_classes = proto_scores.shape
+    if num_classes <= 0:
+        raise ValueError("Scores must have at least one class column (C >= 1).")
+    if probe_mode not in ("blend", "calibrated_blend", "gate"):
+        raise ValueError(
+            f"Invalid probe_mode '{probe_mode}'. Expected 'blend', 'calibrated_blend', or 'gate'."
+        )
+    if label_mode not in ("single_label", "multi_label"):
+        raise ValueError(
+            f"Invalid label_mode '{label_mode}'. Expected 'single_label' or 'multi_label'."
+        )
+    w = float(weight)
+    if not math.isfinite(w) or not (0.0 <= w <= 1.0):
+        raise ValueError(f"weight must be finite and in [0.0, 1.0], got {weight}.")
+
+    if num_samples == 0:
+        return torch.empty(
+            (0, num_classes), device=proto_scores.device, dtype=torch.float32
+        )
+
+    proto_f = proto_scores.float()
+    probe_f = probe_probs.to(device=proto_scores.device, dtype=torch.float32)
+
+    if probe_mode == "calibrated_blend":
+        if label_mode == "single_label" and num_classes >= 2:
+            inv_c = 1.0 / float(num_classes)
+            excess = ((probe_f - inv_c) / max(1.0 - inv_c, 1e-6)).clamp(0.0, 1.0)
+            gamma = 1.0 / (1.0 + math.log2(float(num_classes)))
+            cal_p = torch.pow(excess, gamma)
+        else:
+            cal_p = probe_f.clamp(0.0, 1.0)
+        return ((1.0 - w) * proto_f + w * cal_p).clamp(0.0, 1.0)
+
+    if probe_mode == "gate":
+        if label_mode == "single_label":
+            probe_argmax = torch.argmax(probe_f, dim=-1, keepdim=True)
+            proto_argmax = torch.argmax(proto_f, dim=-1, keepdim=True)
+            agree = (probe_argmax == proto_argmax).to(dtype=torch.float32)
+            return (proto_f * ((1.0 - w) + w * agree)).clamp(0.0, 1.0)
+        cal_p = probe_f.clamp(0.0, 1.0)
+        return (proto_f * ((1.0 - w) + w * cal_p)).clamp(0.0, 1.0)
+
+    return ((1.0 - w) * proto_f + w * probe_f.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+
+
+def estimate_backbone_weights(
+    embeddings_list: Sequence[torch.Tensor],
+    labeled_indices: Sequence[int],
+    labeled_targets: Sequence[int],
+    num_classes: int,
+    *,
+    unlabeled_indices: Sequence[int] | None = None,
+    temperature: float = 0.15,
+    min_weight_floor: float = 0.20,
+) -> list[float]:
+    """Estimate per-backbone reliability weights in FP32 using LOO accuracy or spatial separation.
+
+    Args:
+        embeddings_list: Sequence of M >= 1 embedding tensors of shape [N, D_m].
+        labeled_indices: Clean labeled sample indices into dim 0 of embeddings_list.
+        labeled_targets: Integer class targets in [0, num_classes) matching labeled_indices.
+        num_classes: Total number of classes (C >= 1).
+        unlabeled_indices: Optional pool indices used for margin estimation when k=1.
+        temperature: Positive softmax temperature for converting qualities to weights.
+        min_weight_floor: Total minimum weight mass distributed uniformly in [0.0, 1.0].
+
+    Returns:
+        List of M positive floats summing to 1.0.
+    """
+    num_backbones = len(embeddings_list)
+    if num_backbones == 0:
+        raise ValueError("Expected at least one backbone embedding tensor.")
+    if num_classes <= 0:
+        raise ValueError(f"num_classes must be >= 1, got {num_classes}.")
+    temp = float(temperature)
+    if not math.isfinite(temp) or temp <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0.0, got {temperature}.")
+    floor = float(min_weight_floor)
+    if not math.isfinite(floor) or not (0.0 <= floor <= 1.0):
+        raise ValueError(
+            f"min_weight_floor must be finite and in [0.0, 1.0], got {min_weight_floor}."
+        )
+    if len(labeled_indices) != len(labeled_targets):
+        raise ValueError(
+            f"labeled_indices ({len(labeled_indices)}) and labeled_targets ({len(labeled_targets)}) must have the same length."
+        )
+
+    first = embeddings_list[0]
+    if first.ndim != 2 or first.shape[1] <= 0:
+        raise ValueError(
+            f"Each embedding tensor must be 2D [N, D_m] with D_m >= 1, got {tuple(first.shape)}."
+        )
+    num_samples = first.shape[0]
+    for idx, emb in enumerate(embeddings_list[1:], start=1):
+        if emb.ndim != 2 or emb.shape[0] != num_samples or emb.shape[1] <= 0:
+            raise ValueError(
+                f"Embedding tensor {idx} must have shape [{num_samples}, D_m] with D_m >= 1, got {tuple(emb.shape)}."
+            )
+
+    if num_backbones == 1:
+        return [1.0]
+
+    if len(labeled_indices) == 0 or num_samples == 0 or num_classes == 1:
+        return [1.0 / float(num_backbones)] * num_backbones
+
+    lab_idx_list = [int(i) for i in labeled_indices]
+    lab_tgt_list = [int(t) for t in labeled_targets]
+    if any(i < 0 or i >= num_samples for i in lab_idx_list):
+        raise ValueError("labeled_indices contains out-of-range index.")
+    if any(t < 0 or t >= num_classes for t in lab_tgt_list):
+        raise ValueError("labeled_targets contains out-of-range class index.")
+
+    class_counts_map: dict[int, int] = {}
+    for t in lab_tgt_list:
+        class_counts_map[t] = class_counts_map.get(t, 0) + 1
+
+    present_classes = sorted(class_counts_map.keys())
+    num_present = len(present_classes)
+    if num_present < 2:
+        return [1.0 / float(num_backbones)] * num_backbones
+
+    min_count_per_present = min(class_counts_map[c] for c in present_classes)
+    local_map = {c: idx for idx, c in enumerate(present_classes)}
+    local_targets_list = [local_map[t] for t in lab_tgt_list]
+
+    eval_unlabeled_list: list[int] | None = None
+    if min_count_per_present < 2 and unlabeled_indices is not None and len(unlabeled_indices) > 0:
+        valid_unlabeled = [int(i) for i in unlabeled_indices if 0 <= int(i) < num_samples]
+        if len(valid_unlabeled) > 512:
+            gen = torch.Generator(device="cpu").manual_seed(0)
+            perm = torch.randperm(len(valid_unlabeled), generator=gen)[:512].tolist()
+            eval_unlabeled_list = [valid_unlabeled[p] for p in perm]
+        elif len(valid_unlabeled) > 0:
+            eval_unlabeled_list = valid_unlabeled
+
+    qualities: list[float] = []
+    for emb in embeddings_list:
+        device = emb.device
+        emb_norm = l2_normalize_fp32(emb)
+        lab_idx_t = torch.tensor(lab_idx_list, device=device, dtype=torch.long)
+        lab_tgt_t = torch.tensor(local_targets_list, device=device, dtype=torch.long)
+        lab_emb = emb_norm.index_select(0, lab_idx_t)
+
+        class_sums = torch.zeros(
+            (num_present, emb_norm.shape[1]), device=device, dtype=torch.float32
+        )
+        class_sums.index_add_(0, lab_tgt_t, lab_emb)
+        centroids = l2_normalize_fp32(class_sums)
+
+        if min_count_per_present >= 2:
+            sims = lab_emb @ centroids.transpose(0, 1)
+            loo_sums = class_sums.index_select(0, lab_tgt_t) - lab_emb
+            loo_centroids = l2_normalize_fp32(loo_sums)
+            loo_self_sim = (lab_emb * loo_centroids).sum(dim=-1)
+            row_idx = torch.arange(lab_emb.shape[0], device=device, dtype=torch.long)
+            sims[row_idx, lab_tgt_t] = loo_self_sim
+
+            top2_vals, top2_idx = torch.topk(sims, k=2, dim=-1)
+            acc_m = float((top2_idx[:, 0] == lab_tgt_t).float().mean().item())
+            margin_m = float(
+                (top2_vals[:, 0] - top2_vals[:, 1]).clamp(0.0, 1.0).mean().item()
+            )
+            quality_m = 0.75 * acc_m + 0.25 * margin_m
+        else:
+            centroid_sim = centroids @ centroids.transpose(0, 1)
+            off_diag = ~torch.eye(num_present, device=device, dtype=torch.bool)
+            mean_off_diag = float(centroid_sim[off_diag].mean().item())
+            inter_sep = min(1.0, max(0.0, 1.0 - mean_off_diag))
+
+            if eval_unlabeled_list is not None:
+                eval_idx_t = torch.tensor(eval_unlabeled_list, device=device, dtype=torch.long)
+                eval_emb = emb_norm.index_select(0, eval_idx_t)
+            else:
+                eval_emb = centroids
+            eval_sims = eval_emb @ centroids.transpose(0, 1)
+            top2_vals = torch.topk(eval_sims, k=2, dim=-1).values
+            pool_margin = float(
+                (top2_vals[:, 0] - top2_vals[:, 1]).clamp_min(0.0).mean().item()
+            )
+            quality_m = 0.5 * inter_sep + 0.5 * min(1.0, max(0.0, pool_margin * 2.0))
+
+        qualities.append(quality_m)
+
+    q_tensor = torch.tensor(qualities, dtype=torch.float32)
+    soft_weights = F.softmax(q_tensor / temp, dim=0)
+    floor_each = floor / float(num_backbones)
+    weights_t = floor_each + (1.0 - floor) * soft_weights
+    weights_t = weights_t / weights_t.sum()
+    return [float(w) for w in weights_t.tolist()]
+
+
 def fuse_ensemble_scores(
     per_backbone_scores: Sequence[torch.Tensor],
     mode: Literal["softmax", "vote"] = "softmax",
     weights: Sequence[float] | None = None,
-    temperature: float = 0.10,
+    temperature: float = 0.25,
     label_mode: str = "single_label",
+    calibrate_confidence: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse per-backbone class scores into unified FP32 confidence scores and agreement.
 
@@ -473,6 +692,8 @@ def fuse_ensemble_scores(
             Defaults to uniform 1/M weights.
         temperature: Positive temperature for softmax/sigmoid scaling (> 0.0).
         label_mode: Either "single_label" or "multi_label".
+        calibrate_confidence: When True in single-label softmax mode with M >= 2,
+            blends with weighted raw scores and scales by backbone agreement.
 
     Returns:
         Tuple (fused_scores, agreement):
@@ -542,6 +763,18 @@ def fuse_ensemble_scores(
             for s_f, w_m in zip(scores_f_list, norm_weights):
                 pred_m = s_f.argmax(dim=-1)
                 agreement = agreement + w_m * (pred_m == top_pred).to(torch.float32)
+            agreement = agreement.clamp(0.0, 1.0)
+            if calibrate_confidence:
+                weighted_raw = torch.zeros(
+                    (num_samples, num_classes), device=device, dtype=torch.float32
+                )
+                for s_f, w_m in zip(scores_f_list, norm_weights):
+                    weighted_raw = weighted_raw + w_m * s_f.clamp(0.0, 1.0)
+                calibrated_scale = 0.65 + 0.35 * agreement.unsqueeze(-1)
+                fused = ((0.85 * fused + 0.15 * weighted_raw) * calibrated_scale).clamp(
+                    0.0, 1.0
+                )
+            return fused, agreement
         else:
             fused_bin = fused >= 0.5
             for p_m, w_m in zip(probs_list, norm_weights):

@@ -64,7 +64,7 @@ _DEFAULT_REAL_BACKBONES: dict[str, str] = {
 _DEFAULT_ENSEMBLE_BACKBONES: dict[str, list[str]] = {
     "image_cls": [
         "vit_small_patch14_dinov2.lvd142m",
-        "vit_base_patch16_clip_224.openai",
+        "openai/clip-vit-base-patch16",
     ],
     "text_cls": [
         "sentence-transformers/all-MiniLM-L6-v2",
@@ -962,6 +962,64 @@ def _build_task_and_timing_inputs(
     raise ValueError(f"Unsupported task_name '{task_name}'. Expected 'image_cls' or 'text_cls'.")
 
 
+def _measure_backbone_infer_vram(
+    *,
+    task_name: str,
+    mode: LabelMode,
+    backbone_name: str,
+    samples: Sequence[SampleRecord],
+    synthetic_images: Mapping[str, torch.Tensor] | None,
+    hw_for_run: HardwareProfile,
+    is_synth_ds: bool,
+    models_cfg: Mapping[str, Any],
+    preferred_image_size: int,
+    preferred_max_length: int,
+    warmup_steps: int,
+    num_iters: int,
+) -> float:
+    """Measure inference Peak VRAM (MB) for an auxiliary backbone and release it."""
+    if is_synth_ds or backbone_name.startswith("TinySynthetic"):
+        return 0.0
+    spec = _lookup_model_spec(models_cfg, task_name, backbone_name)
+    sec_task = None
+    sec_backbone = None
+    try:
+        sec_task, sec_backbone, sec_inputs = _build_task_and_timing_inputs(
+            task_name=task_name,
+            mode=mode,
+            backbone_name=backbone_name,
+            samples=samples,
+            synthetic_images=synthetic_images,
+            hw_device=hw_for_run.device,
+            hw_amp_dtype=hw_for_run.amp_dtype,
+            hw_batch_size=hw_for_run.batch_size,
+            is_synthetic=is_synth_ds,
+            hardware=hw_for_run,
+            model_spec=spec,
+            preferred_image_size=preferred_image_size,
+            preferred_max_length=preferred_max_length,
+        )
+        sec_timing = measure_step_latency_and_vram(
+            sec_backbone,
+            sec_inputs,
+            device=hw_for_run.device,
+            amp_dtype=hw_for_run.amp_dtype,
+            warmup_steps=warmup_steps,
+            num_iters=num_iters,
+        )
+        return float(sec_timing.get("infer_peak_vram_mb", sec_timing.get("peak_vram_mb", 0.0)))
+    except Exception:
+        return 0.0
+    finally:
+        if sec_backbone is not None:
+            del sec_backbone
+        if sec_task is not None:
+            del sec_task
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
 def _flush_benchmark_outputs(
     *,
     raw_rows: Sequence[Mapping[str, Any]],
@@ -1165,6 +1223,33 @@ def run_benchmark(
                 is_synthetic=is_synth_ds,
             )
 
+        all_classes = sorted(
+            {str(lbl) for lbls in ground_truth.values() for lbl in lbls if str(lbl)}
+        )
+        zs_scores: torch.Tensor | None = None
+        zs_class_embs: torch.Tensor | None = None
+        zs_embeddings: torch.Tensor | None = None
+        if hasattr(task, "compute_zero_shot_scores") and all_classes:
+            if task_name == "image_cls" and ensemble_embs is not None and len(ensemble_embs) >= 2:
+                zs_scores, zs_class_embs = task.compute_zero_shot_scores(
+                    ensemble_embs,
+                    all_classes,
+                    backbone_names=resolved_ensemble_names,
+                )
+                if zs_scores is not None:
+                    clip_idx = next(
+                        (i for i, n in enumerate(resolved_ensemble_names) if "clip" in n.lower()),
+                        None,
+                    )
+                    if clip_idx is not None and clip_idx != 0 and clip_idx < len(ensemble_embs):
+                        zs_embeddings = ensemble_embs[clip_idx]
+            else:
+                zs_scores, zs_class_embs = task.compute_zero_shot_scores(
+                    embeddings,
+                    all_classes,
+                    backbone_names=[resolved_backbone],
+                )
+
         # Measure step latency & peak VRAM on an isolated backbone copy; snapshot/restore if un-cloneable.
         timing_backbone = _clone_backbone_for_timing(active_backbone)
         if timing_backbone is not None:
@@ -1203,6 +1288,36 @@ def run_benchmark(
         timing_metrics["probe_train_latency_ms"] = _measure_probe_train_step(
             embeddings, ground_truth, sample_ids, mode
         )
+
+        primary_infer_vram = float(
+            timing_metrics.get("infer_peak_vram_mb", timing_metrics.get("peak_vram_mb", 0.0))
+        )
+        backbone_vram_map: dict[str, float] = {resolved_backbone: primary_infer_vram}
+        if ensemble_embs is not None and len(resolved_ensemble_names) >= 2:
+            for sec_name in resolved_ensemble_names:
+                if sec_name in backbone_vram_map:
+                    continue
+                backbone_vram_map[sec_name] = _measure_backbone_infer_vram(
+                    task_name=task_name,
+                    mode=mode,
+                    backbone_name=sec_name,
+                    samples=samples,
+                    synthetic_images=synthetic_images,
+                    hw_for_run=hw_for_run,
+                    is_synth_ds=is_synth_ds,
+                    models_cfg=models_cfg,
+                    preferred_image_size=preferred_image_size,
+                    preferred_max_length=preferred_max_length,
+                    warmup_steps=int(timing_cfg.get("warmup_steps", 5)),
+                    num_iters=int(timing_cfg.get("num_iters", 20)),
+                )
+        max_ensemble_infer_vram = max(backbone_vram_map.values()) if backbone_vram_map else primary_infer_vram
+        clip_infer_vram = next(
+            (v for k, v in backbone_vram_map.items() if "clip" in k.lower()),
+            primary_infer_vram if (task_name == "text_cls" and zs_scores is not None) else 0.0,
+        )
+        timing_metrics["ensemble_infer_peak_vram_mb"] = float(max_ensemble_infer_vram)
+        timing_metrics["clip_infer_peak_vram_mb"] = float(clip_infer_vram)
         timing_by_dataset[ds_label] = timing_metrics
 
         # Run baselines B0-B8 across k_seeds and random_seeds with incremental CSV persistence.
@@ -1222,6 +1337,9 @@ def run_benchmark(
                     task=task,
                     samples=samples,
                     synthetic_images=synthetic_images,
+                    class_embeddings=zs_class_embs,
+                    zero_shot_embeddings=zs_embeddings,
+                    zero_shot_scores=zs_scores,
                     ensemble_embeddings=ensemble_embs,
                     ensemble_backbone_names=resolved_ensemble_names,
                     seed=int(seed),
@@ -1230,6 +1348,17 @@ def run_benchmark(
                 for res in results:
                     m = res["metrics"]
                     extra = res.get("extra", {})
+                    method_name = str(res["method"]).upper()
+                    is_na = bool(extra.get("not_applicable", False))
+                    if method_name == "B0":
+                        method_vram_mb = 0.0
+                    elif method_name == "B4":
+                        method_vram_mb = 0.0 if is_na else float(clip_infer_vram)
+                    elif method_name == "B8":
+                        method_vram_mb = float(primary_infer_vram if is_na else max_ensemble_infer_vram)
+                    else:
+                        method_vram_mb = float(primary_infer_vram)
+                    method_vram_mb = max(float(res.get("peak_vram_mb", 0.0)), method_vram_mb)
                     raw_rows.append(
                         {
                             "dataset": ds_label,
@@ -1253,10 +1382,10 @@ def run_benchmark(
                             "cost_curve_auc": float(res["cost_curve_auc"]),
                             "latency_ms": float(res["latency_ms"]),
                             "throughput_samples_per_sec": float(res["throughput_samples_per_sec"]),
-                            "peak_vram_mb": float(max(res["peak_vram_mb"], timing_metrics["peak_vram_mb"])),
+                            "peak_vram_mb": float(method_vram_mb),
                             "n_backbones": int(extra.get("n_backbones", 1)),
                             "ensemble_mode": str(extra.get("ensemble_mode", "single")),
-                            "not_applicable": bool(extra.get("not_applicable", False)),
+                            "not_applicable": is_na,
                             "error": extra.get("error"),
                         }
                     )
@@ -1278,6 +1407,7 @@ def run_benchmark(
                 bloom_cfg=bloom_cfg,
                 ablation_grid=cfg_dict.get("ablation_grid"),
                 ensemble_embeddings=ensemble_embs,
+                zero_shot_scores=zs_scores,
                 seed=int(first_seed),
                 k_seeds=int(first_k),
                 smoke_test=smoke_test,

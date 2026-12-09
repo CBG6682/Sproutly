@@ -1,4 +1,5 @@
 from .bloom_ops import (
+    blend_proto_and_probe_scores,
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
     compute_medoid,
@@ -6,6 +7,7 @@ from .bloom_ops import (
     cosine_prototype_scores,
     effective_rank_fp32,
     ema_update_prototype,
+    estimate_backbone_weights,
     fuse_ensemble_scores,
     l2_normalize_fp32,
     select_candidates_multi_label,
@@ -13,6 +15,7 @@ from .bloom_ops import (
 )
 
 __all__ = [
+    "blend_proto_and_probe_scores",
     "calibrate_tau_thresholds",
     "center_and_normalize_fp32",
     "compute_medoid",
@@ -20,6 +23,7 @@ __all__ = [
     "cosine_prototype_scores",
     "effective_rank_fp32",
     "ema_update_prototype",
+    "estimate_backbone_weights",
     "fuse_ensemble_scores",
     "l2_normalize_fp32",
     "select_candidates_multi_label",

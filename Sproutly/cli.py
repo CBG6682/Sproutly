@@ -38,12 +38,13 @@ from Sproutly.Data.importers import (
     import_tabular,
     parse_labels,
 )
-from Sproutly.Engine.bloom_loop import PrototypeBank
+from Sproutly.Engine.bloom_loop import PrototypeBank, SecondaryLinearProbe
 from Sproutly.Engine.evaluator import compute_cost_curve_auc, evaluate_predictions
 from Sproutly.Engine.oracle import InteractiveCallbackAuditor, OracleAuditor
 from Sproutly.Models.text_backbone import TinySyntheticTextEncoder
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Modules.bloom_ops import (
+    blend_proto_and_probe_scores,
     center_and_normalize_fp32,
     concat_ensemble_embeddings,
     fuse_ensemble_scores,
@@ -1002,8 +1003,11 @@ def save_inference_state(
     backbones: Sequence[torch.nn.Module | None] | None = None,
     per_backbone_centers: Sequence[torch.Tensor | None] | None = None,
     per_backbone_banks: Sequence[PrototypeBank] | None = None,
+    per_backbone_probes: Sequence[SecondaryLinearProbe | None] | None = None,
+    per_backbone_probe_weights: Sequence[float] | None = None,
+    learned_ensemble_weights: Sequence[float] | None = None,
 ) -> tuple[Path, Path]:
-    """Persist prototype tensors, optional embedding centers, backbone weights, and metadata."""
+    """Persist prototype tensors, optional embedding centers, probe params, backbone weights, and metadata."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -1023,12 +1027,13 @@ def save_inference_state(
 
     n_backbones = max(len(resolved_names), len(raw_emb_list))
     ensemble_mode = str(getattr(bloom_cfg, "ensemble_mode", "softmax"))
-    ensemble_temperature = float(getattr(bloom_cfg, "ensemble_temperature", 0.10))
-    ensemble_weights = (
-        [float(w) for w in bloom_cfg.ensemble_weights]
-        if getattr(bloom_cfg, "ensemble_weights", None) is not None
-        else None
-    )
+    ensemble_temperature = float(getattr(bloom_cfg, "ensemble_temperature", 0.25))
+    if learned_ensemble_weights is not None and len(learned_ensemble_weights) > 0:
+        ensemble_weights = [float(w) for w in learned_ensemble_weights]
+    elif getattr(bloom_cfg, "ensemble_weights", None) is not None:
+        ensemble_weights = [float(w) for w in bloom_cfg.ensemble_weights]
+    else:
+        ensemble_weights = None
 
     used_centers: list[torch.Tensor | None] = []
     normed_list: list[torch.Tensor] = []
@@ -1131,6 +1136,15 @@ def save_inference_state(
                 proto_tensors[f"backbone::{key}"] = cpu_t
             proto_tensors[f"backbone_b{m_idx}::{key}"] = cpu_t
 
+    if per_backbone_probes is not None:
+        for p_idx, probe in enumerate(per_backbone_probes):
+            if probe is not None and callable(getattr(probe, "export_linear_params", None)):
+                exported = probe.export_linear_params()
+                if exported is not None:
+                    w_t, b_t = exported
+                    proto_tensors[f"probe_weight_b{p_idx}"] = w_t.detach().cpu().to(dtype=torch.float32)
+                    proto_tensors[f"probe_bias_b{p_idx}"] = b_t.detach().cpu().to(dtype=torch.float32)
+
     state_path = out / "infer_state.pt"
     torch.save(proto_tensors, state_path)
 
@@ -1146,8 +1160,13 @@ def save_inference_state(
         "ensemble_mode": ensemble_mode,
         "ensemble_temperature": ensemble_temperature,
         "ensemble_weights": ensemble_weights,
+        "ensemble_calibrate_confidence": bool(getattr(bloom_cfg, "ensemble_calibrate_confidence", True)),
         "per_backbone_dims": [int(emb.shape[1]) for emb in raw_emb_list],
         "has_per_backbone_centers": [c is not None for c in used_centers],
+        "per_backbone_probe_weights": (
+            [float(w) for w in per_backbone_probe_weights] if per_backbone_probe_weights is not None else []
+        ),
+        "probe_mode": str(getattr(bloom_cfg, "probe_mode", "blend")),
         "label_mode": LabelMode(label_mode).value,
         "classes": list(primary_bank.classes),
         "tau_sim": eff_tau_sim,
@@ -1188,6 +1207,8 @@ def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch
     indexed_protos: dict[int, dict[str, torch.Tensor]] = {}
     indexed_centers: dict[int, torch.Tensor] = {}
     indexed_backbones: dict[int, dict[str, torch.Tensor]] = {}
+    indexed_probe_weights: dict[int, torch.Tensor] = {}
+    indexed_probe_biases: dict[int, torch.Tensor] = {}
 
     for key, tensor in raw_tensors.items():
         if key == "meta::embedding_center":
@@ -1210,6 +1231,14 @@ def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch
             idx_str, sep, param_key = rest.partition("::")
             if sep and idx_str.isdigit():
                 indexed_backbones.setdefault(int(idx_str), {})[param_key] = tensor
+        elif key.startswith("probe_weight_b"):
+            idx_str = key[len("probe_weight_b") :]
+            if idx_str.isdigit():
+                indexed_probe_weights[int(idx_str)] = tensor.detach().cpu().to(dtype=torch.float32)
+        elif key.startswith("probe_bias_b"):
+            idx_str = key[len("probe_bias_b") :]
+            if idx_str.isdigit():
+                indexed_probe_biases[int(idx_str)] = tensor.detach().cpu().to(dtype=torch.float32)
 
     if not prototypes and 0 in indexed_protos:
         prototypes = dict(indexed_protos[0])
@@ -1237,6 +1266,13 @@ def load_inference_state(state_dir_or_file: str | Path) -> tuple[dict[str, torch
         meta["_per_backbone_states"] = [backbone_state]
     else:
         meta["_per_backbone_states"] = [{} for _ in range(n_backbones)]
+
+    meta["_per_backbone_probe_params"] = [
+        (indexed_probe_weights[i], indexed_probe_biases[i])
+        if i in indexed_probe_weights and i in indexed_probe_biases
+        else None
+        for i in range(n_backbones)
+    ]
 
     return prototypes, backbone_state, meta
 
@@ -1485,6 +1521,22 @@ def run_train_pipeline(
                 rollback_error_mode=bloom_cfg.audit_error_mode,
             )
 
+        seed_class_counts: dict[str, int] = {}
+        for lbls in seed_labels.values():
+            for lbl in lbls:
+                seed_class_counts[lbl] = seed_class_counts.get(lbl, 0) + 1
+        min_seeds_per_class = min(seed_class_counts.values()) if seed_class_counts else 0
+        zero_shot_scores: torch.Tensor | None = None
+        if (
+            not smoke_test
+            and min_seeds_per_class <= 2
+            and float(getattr(bloom_cfg, "zero_shot_prior_weight", 0.0)) > 0.0
+            and seed_class_counts
+        ):
+            compute_zs = getattr(task, "compute_zero_shot_scores", None)
+            if callable(compute_zs):
+                zero_shot_scores, _ = compute_zs(embeddings_for_bloom, sorted(seed_class_counts.keys()))
+
         propose_result = task.propose(
             embeddings_for_bloom,
             sample_ids,
@@ -1492,6 +1544,7 @@ def run_train_pipeline(
             auditor=auditor,
             bloom_cfg=bloom_cfg,
             session=session,
+            zero_shot_scores=zero_shot_scores,
         )
         session.close()
         rounds: list[RoundSummary] = list(propose_result.get("rounds") or [])
@@ -1507,9 +1560,11 @@ def run_train_pipeline(
 
         assignments: dict[str, LabelAssignment] = propose_result["assignments"]
         exported_path = task.export(samples, assignments, out_dir, fmt=export_format)
-        final_tau_sim = propose_result.get("final_tau_sim")
-        if final_tau_sim is None:
-            final_tau_sim = propose_result.get("calibrated_tau_sim")
+        infer_tau_sim = propose_result.get("infer_tau_sim")
+        if infer_tau_sim is None:
+            infer_tau_sim = propose_result.get("final_tau_sim")
+        if infer_tau_sim is None:
+            infer_tau_sim = propose_result.get("calibrated_tau_sim")
         backbone_modules = (
             list(task._backbones)
             if getattr(task, "_backbones", None) is not None
@@ -1530,8 +1585,11 @@ def run_train_pipeline(
             embedding_center=propose_result.get("embedding_center"),
             per_backbone_centers=propose_result.get("per_backbone_centers"),
             per_backbone_banks=propose_result.get("per_backbone_banks"),
-            calibrated_tau_sim=final_tau_sim,
+            calibrated_tau_sim=infer_tau_sim,
             calibrated_tau_margin=propose_result.get("calibrated_tau_margin"),
+            per_backbone_probes=propose_result.get("final_probes"),
+            per_backbone_probe_weights=propose_result.get("final_probe_weights"),
+            learned_ensemble_weights=propose_result.get("learned_ensemble_weights"),
         )
         filtered_summary = export_filtered_dataset(
             samples,
@@ -1977,6 +2035,19 @@ def run_infer_pipeline(
     per_backbone_states: list[dict[str, torch.Tensor]] = list(
         meta.get("_per_backbone_states") or ([backbone_state] if backbone_state else [])
     )
+    per_backbone_probe_params: list[tuple[torch.Tensor, torch.Tensor] | None] = list(
+        meta.get("_per_backbone_probe_params") or []
+    )
+    per_backbone_probe_weights: list[float] = [
+        float(w) for w in (meta.get("per_backbone_probe_weights") or [])
+    ]
+    probe_mode = str(meta.get("probe_mode", getattr(bloom_cfg, "probe_mode", "blend")))
+    ensemble_calibrate_confidence = bool(
+        meta.get(
+            "ensemble_calibrate_confidence",
+            getattr(bloom_cfg, "ensemble_calibrate_confidence", True),
+        )
+    )
 
     def _build_bank_from_proto_dict(
         proto_dict: Mapping[str, torch.Tensor],
@@ -2014,6 +2085,43 @@ def run_infer_pipeline(
     eff_centroid_weight = float(
         bloom_cfg.centroid_weight if raw_centroid_weight is None else raw_centroid_weight
     )
+
+    def _score_with_optional_probe(
+        bank_obj: PrototypeBank,
+        emb_tensor: torch.Tensor,
+        backbone_idx: int,
+        cls_list: Sequence[str],
+    ) -> torch.Tensor:
+        proto_scores = bank_obj.compute_class_scores(emb_tensor)
+        if backbone_idx < len(per_backbone_probe_params) and per_backbone_probe_params[backbone_idx] is not None:
+            w_t, b_t = per_backbone_probe_params[backbone_idx]
+            if (
+                w_t.ndim == 2
+                and b_t.ndim == 1
+                and w_t.shape[0] == len(cls_list)
+                and w_t.shape[1] == emb_tensor.shape[1]
+            ):
+                probe = SecondaryLinearProbe.from_linear_params(
+                    w_t,
+                    b_t,
+                    cls_list,
+                    label_mode=eff_mode,
+                )
+                probe_probs = probe.predict_proba(emb_tensor)
+                p_weight = (
+                    float(per_backbone_probe_weights[backbone_idx])
+                    if backbone_idx < len(per_backbone_probe_weights)
+                    else float(bloom_cfg.probe_weight)
+                )
+                if probe_probs is not None and p_weight > 0.0:
+                    return blend_proto_and_probe_scores(
+                        proto_scores,
+                        probe_probs,
+                        weight=p_weight,
+                        probe_mode=probe_mode,  # type: ignore[arg-type]
+                        label_mode=eff_mode.value,
+                    )
+        return proto_scores
 
     amp_torch_dtype = resolve_amp_dtype(resolved_amp_dtype, resolved_device)
     amp_ctx = (
@@ -2083,8 +2191,8 @@ def run_infer_pipeline(
         if ensemble_mode == "concat":
             embeddings = concat_ensemble_embeddings(normed_list, weights=ensemble_weights)
             bank = _build_bank_from_proto_dict(per_backbone_protos[0], raw_scoring_mode, eff_centroid_weight)
-            scores = bank.compute_class_scores(embeddings)
             classes_list = list(bank.classes)
+            scores = _score_with_optional_probe(bank, embeddings, 0, classes_list)
         else:
             if len(per_backbone_protos) != len(normed_list):
                 raise ValueError(
@@ -2101,13 +2209,14 @@ def run_infer_pipeline(
                 )
                 if idx == 0:
                     classes_list = list(bank_i.classes)
-                per_scores.append(bank_i.compute_class_scores(emb_norm))
+                per_scores.append(_score_with_optional_probe(bank_i, emb_norm, idx, classes_list))
             scores, _ = fuse_ensemble_scores(
                 per_scores,
                 mode="vote" if ensemble_mode == "vote" else "softmax",
                 weights=ensemble_weights,
                 temperature=ensemble_temperature,
                 label_mode=eff_mode.value,
+                calibrate_confidence=ensemble_calibrate_confidence,
             )
             embeddings = concat_ensemble_embeddings(normed_list, weights=ensemble_weights)
     else:
@@ -2147,8 +2256,8 @@ def run_infer_pipeline(
             embeddings, _ = center_and_normalize_fp32(embeddings, center=center)
 
         bank = _build_bank_from_proto_dict(prototypes, raw_scoring_mode, eff_centroid_weight)
-        scores = bank.compute_class_scores(embeddings)
         classes_list = list(bank.classes)
+        scores = _score_with_optional_probe(bank, embeddings, 0, classes_list)
 
     tau_sim = float(meta.get("tau_sim", bloom_cfg.tau_sim))
     tau_margin = float(meta.get("tau_margin", bloom_cfg.tau_margin))
@@ -2227,12 +2336,15 @@ def run_infer_pipeline(
         plot_paths["infer_projection"] = str(p_proj)
 
     accepted_count = sum(1 for a in assignments.values() if a.status == "auto")
+    num_samples = len(sample_ids)
+    coverage = float(accepted_count) / float(num_samples) if num_samples > 0 else 0.0
     return {
         "task": eff_task,
         "label_mode": eff_mode.value,
-        "num_samples": len(sample_ids),
+        "num_samples": num_samples,
         "accepted_count": accepted_count,
-        "unknown_count": len(sample_ids) - accepted_count,
+        "unknown_count": num_samples - accepted_count,
+        "coverage": coverage,
         "embeddings_shape": tuple(embeddings.shape),
         "embeddings_dtype": str(embeddings.dtype),
         "exported_path": str(exported_path),

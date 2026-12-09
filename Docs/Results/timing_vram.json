@@ -1,12 +1,14 @@
 {
-  "train_latency_ms": 10.129063666681759,
-  "train_throughput_samples_per_sec": 394.9032340627378,
+  "train_latency_ms": 5.601213666674691,
+  "train_throughput_samples_per_sec": 714.1309434058255,
   "train_peak_vram_mb": 0.0,
-  "infer_latency_ms": 0.8773786667006789,
-  "infer_throughput_samples_per_sec": 4559.034943306429,
+  "infer_latency_ms": 0.8131100000052053,
+  "infer_throughput_samples_per_sec": 4919.3836012032725,
   "infer_peak_vram_mb": 0.0,
-  "latency_ms": 0.8773786667006789,
-  "throughput_samples_per_sec": 4559.034943306429,
+  "latency_ms": 0.8131100000052053,
+  "throughput_samples_per_sec": 4919.3836012032725,
   "peak_vram_mb": 0.0,
-  "probe_train_latency_ms": 5.8058839999830525
+  "probe_train_latency_ms": 7.598139000037918,
+  "ensemble_infer_peak_vram_mb": 0.0,
+  "clip_infer_peak_vram_mb": 0.0
 }

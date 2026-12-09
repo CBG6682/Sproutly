@@ -109,6 +109,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     print(
         f"[infer] task={result['task']} samples={result['num_samples']} "
         f"accepted={result['accepted_count']} unknown={result['unknown_count']} "
+        f"coverage={result.get('coverage', 0.0):.3f} "
         f"exported={result['exported_path']}"
     )
     return result

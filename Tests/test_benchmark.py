@@ -1393,15 +1393,16 @@ class BenchmarkSuiteTests(unittest.TestCase):
             auditor_modes.append(str(kwargs.get("rollback_error_mode")))
             return _RealAuditor(*args, **kwargs)
 
-        def _spy_bank(*args: Any, **kwargs: Any) -> _RealBank:
-            bank_configs.append(
-                (str(kwargs.get("scoring_mode")), float(kwargs.get("centroid_weight")))
-            )
-            return _RealBank(*args, **kwargs)
+        class _SpyBank(_RealBank):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                bank_configs.append(
+                    (str(kwargs.get("scoring_mode")), float(kwargs.get("centroid_weight")))
+                )
+                super().__init__(*args, **kwargs)
 
         with (
             patch("Benchmark.baselines.OracleAuditor", side_effect=_spy_auditor),
-            patch("Benchmark.baselines.PrototypeBank", side_effect=_spy_bank),
+            patch("Sproutly.Engine.bloom_loop.PrototypeBank", _SpyBank),
         ):
             BaselineRunner(label_mode=LabelMode.SINGLE_LABEL, bloom_cfg=cfg).run_baseline(
                 "B7",
@@ -1492,7 +1493,7 @@ class BenchmarkSuiteTests(unittest.TestCase):
             patch("Benchmark.ablation.BloomEngine", _SpyBloomEngine),
             patch("Benchmark.ablation.OracleAuditor", side_effect=_spy_auditor),
             patch(
-                "Benchmark.baselines.calibrate_tau_thresholds",
+                "Sproutly.Engine.bloom_loop.calibrate_tau_thresholds",
                 return_value=(0.7777, 0.0123),
             ) as mock_calibrate,
         ):
@@ -1543,6 +1544,141 @@ class BenchmarkSuiteTests(unittest.TestCase):
         # Verify OracleAuditor received rollback_error_mode=cfg.audit_error_mode.
         self.assertEqual(seen_auditor_modes, ["random_only"] * 5)
         self.assertEqual(set(df["factor"].tolist()), {"tau_sim", "tau_margin", "rho"})
+
+    def test_b4_b7_b8_zero_shot_scores_and_new_ablation_sweeps(self) -> None:
+        samples, _, gt, synth_imgs = build_synthetic_smoke_dataset(
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            num_samples=16,
+            seed=42,
+        )
+        backbone = TinySyntheticViT(image_size=32, patch_size=8, embed_dim=64)
+        task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone=backbone,
+            backbone_name="TinySyntheticViT",
+            image_size=(32, 32),
+            batch_size=8,
+            device="cpu",
+            amp_dtype="fp32",
+            synthetic_images=synth_imgs,
+            allow_synthetic_fallback=True,
+        )
+        emb, sample_ids = task.featurize(samples, synthetic_images=synth_imgs)
+        sec_emb = torch.randn_like(emb)
+        all_classes = sorted({lbl for lbls in gt.values() for lbl in lbls})
+        zs_scores = torch.zeros((len(sample_ids), len(all_classes)), dtype=torch.float32)
+        for i, sid in enumerate(sample_ids):
+            c_idx = all_classes.index(gt[sid][0])
+            zs_scores[i, c_idx] = 0.95
+        seed_labels = sample_k_seeds(sample_ids, gt, k=1, seed=42)
+
+        seen_zs_by_method: dict[str, bool] = {}
+        from Sproutly.Engine.bloom_loop import BloomEngine as _RealBloomEngine
+
+        class _CaptureZSEngine(_RealBloomEngine):
+            def run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                n_bb = 1 if isinstance(kwargs.get("embeddings"), torch.Tensor) else len(kwargs.get("embeddings", []))
+                method_tag = "B8" if n_bb >= 2 else "B7"
+                seen_zs_by_method[method_tag] = kwargs.get("zero_shot_scores") is not None
+                return super().run(*args, **kwargs)
+
+        cfg = BloomConfig(min_cluster_size=3, audit_sample_size=4, max_rounds=2)
+        runner = BaselineRunner(label_mode=LabelMode.SINGLE_LABEL, bloom_cfg=cfg)
+        with patch("Benchmark.baselines.BloomEngine", _CaptureZSEngine):
+            res_list = runner.run_all(
+                embeddings=emb,
+                sample_ids=sample_ids,
+                ground_truth=gt,
+                seed_labels=seed_labels,
+                baselines=("B4", "B7", "B8"),
+                zero_shot_embeddings=sec_emb,
+                zero_shot_scores=zs_scores,
+                ensemble_embeddings=[emb, sec_emb],
+                ensemble_backbone_names=["TinySyntheticViT", "TinySyntheticViT_32"],
+                seed=42,
+            )
+
+        res_map = {r["method"]: r for r in res_list}
+        self.assertFalse(res_map["B4"]["extra"]["not_applicable"])
+        self.assertGreater(res_map["B4"]["metrics"]["accuracy"], 0.9)
+        self.assertFalse(seen_zs_by_method["B7"])
+        self.assertTrue(seen_zs_by_method["B8"])
+
+        ablation_df = run_ablation(
+            embeddings=emb,
+            sample_ids=sample_ids,
+            ground_truth=gt,
+            seed_labels=seed_labels,
+            task_name="image_cls",
+            label_mode=LabelMode.SINGLE_LABEL,
+            bloom_cfg=cfg,
+            ablation_grid={
+                "adaptive_ensemble_weights": [False, True],
+                "zero_shot_prior_weight": [0.0, 0.35],
+            },
+            ensemble_embeddings=[emb, sec_emb],
+            zero_shot_scores=zs_scores,
+            seed=42,
+            k_seeds=1,
+            smoke_test=False,
+        )
+        self.assertEqual(
+            set(ablation_df["factor"].tolist()),
+            {"adaptive_ensemble_weights", "zero_shot_prior_weight"},
+        )
+
+    def test_per_method_vram_clip_default_and_plot_legend(self) -> None:
+        import pandas as pd
+        from Benchmark.run_benchmark import _DEFAULT_ENSEMBLE_BACKBONES
+        from Sproutly.Utils.visualize import plot_benchmark_comparison
+
+        self.assertIn("openai/clip-vit-base-patch16", _DEFAULT_ENSEMBLE_BACKBONES["image_cls"])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            df = pd.DataFrame(
+                [
+                    {"method": "B0", "human_cost": 10, "accuracy": 0.5, "latency_ms": 1.0, "peak_vram_mb": 0.0, "coverage": 1.0},
+                    {"method": "B4", "human_cost": 0, "accuracy": 0.7, "latency_ms": 2.0, "peak_vram_mb": 350.0, "coverage": 1.0},
+                    {"method": "B7", "human_cost": 12, "accuracy": 0.8, "latency_ms": 5.0, "peak_vram_mb": 200.0, "coverage": 0.9},
+                    {"method": "B8", "human_cost": 12, "accuracy": 0.85, "latency_ms": 8.0, "peak_vram_mb": 350.0, "coverage": 0.95},
+                ]
+            )
+            plot_file = plot_benchmark_comparison(df, save_path=tmp_path / "bench_comp.png")
+            self.assertTrue(plot_file.exists())
+
+            with (
+                patch(
+                    "Benchmark.run_benchmark.measure_step_latency_and_vram",
+                    return_value={
+                        "train_latency_ms": 1.0,
+                        "infer_latency_ms": 1.0,
+                        "train_peak_vram_mb": 250.0,
+                        "infer_peak_vram_mb": 120.0,
+                        "peak_vram_mb": 250.0,
+                    },
+                ),
+                patch(
+                    "Benchmark.run_benchmark._measure_backbone_infer_vram",
+                    return_value=340.0,
+                ),
+            ):
+                res = run_benchmark(
+                    task_name="image_cls",
+                    baselines=("B0", "B4", "B7", "B8"),
+                    run_ablation_study=False,
+                    output_dir=tmp_path / "out",
+                    assets_dir=tmp_path / "assets",
+                    smoke_test=True,
+                    num_samples=16,
+                )
+            raw_df = res["raw_df"]
+            vram_by_method = dict(zip(raw_df["method"], raw_df["peak_vram_mb"]))
+            self.assertEqual(vram_by_method["B0"], 0.0)
+            self.assertEqual(vram_by_method["B4"], 0.0)
+            self.assertEqual(vram_by_method["B7"], 120.0)
+            self.assertEqual(vram_by_method["B8"], 340.0)
 
 
 if __name__ == "__main__":

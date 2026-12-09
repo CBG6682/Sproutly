@@ -372,6 +372,7 @@ def plot_benchmark_comparison(
     )
     vram_col = "peak_vram_mb" if "peak_vram_mb" in agg.columns else None
 
+    ax_vram = None
     if lat_col is not None:
         ax_lat.bar(x - 0.18 if vram_col else x, agg[lat_col].to_numpy(), width=0.35 if vram_col else 0.55, label="Latency (ms)", color="tab:blue")
         ax_lat.set_ylabel("Latency (ms)")
@@ -381,6 +382,14 @@ def plot_benchmark_comparison(
         ax_vram.set_ylabel("Peak VRAM (MB)", color="tab:red")
     if lat_col is None and vram_col is None:
         ax_lat.text(0.5, 0.5, "No latency/VRAM data", ha="center", va="center", transform=ax_lat.transAxes)
+    else:
+        handles, labels = ax_lat.get_legend_handles_labels()
+        if ax_vram is not None:
+            v_handles, v_labels = ax_vram.get_legend_handles_labels()
+            handles.extend(v_handles)
+            labels.extend(v_labels)
+        if handles:
+            ax_lat.legend(handles, labels, loc="upper left", fontsize=7)
     ax_lat.set_xticks(x)
     ax_lat.set_xticklabels(methods, rotation=30, ha="right", fontsize=8)
     ax_lat.set_title("Step Latency & Peak VRAM")

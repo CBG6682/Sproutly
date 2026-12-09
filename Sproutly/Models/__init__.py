@@ -8,12 +8,14 @@ from Sproutly.Models.text_backbone import (
 )
 from Sproutly.Models.vision_backbone import (
     BaseVisionBackbone,
+    HFClipVisionBackbone,
     TimmVisionBackbone,
     TinySyntheticViT,
 )
 
 __all__ = [
     "BaseVisionBackbone",
+    "HFClipVisionBackbone",
     "TimmVisionBackbone",
     "TinySyntheticViT",
     "BaseTextBackbone",

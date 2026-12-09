@@ -1,7 +1,7 @@
 ensemble_defaults:
   vision:
     - "vit_small_patch14_dinov2.lvd142m"
-    - "vit_base_patch16_clip_224.openai"
+    - "openai/clip-vit-base-patch16"
   text:
     - "sentence-transformers/all-MiniLM-L6-v2"
     - "intfloat/multilingual-e5-small"
@@ -28,6 +28,9 @@ vision:
   base:
     - name: "vit_base_patch14_dinov2.lvd142m"
       pool_mode: "token"
+    - name: "openai/clip-vit-base-patch16"
+      pool_mode: "token"
+      zero_shot: true
     - name: "vit_base_patch16_clip_224.openai"
       pool_mode: "token"
       zero_shot: true

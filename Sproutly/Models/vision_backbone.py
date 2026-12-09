@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 from abc import ABC, abstractmethod
 from typing import Any
@@ -11,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from Sproutly.Core.registry import register_component
+from Sproutly.Modules.bloom_ops import l2_normalize_fp32
 
 
 class BaseVisionBackbone(nn.Module, ABC):
@@ -322,3 +324,201 @@ class TinySyntheticViT(BaseVisionBackbone):
         """Extract CLS embeddings of shape ``[B, D]`` from ``[B, C, H, W]`` images."""
         cls_token, _ = self.forward_features(pixel_values)
         return cls_token
+
+
+_DEFAULT_CLIP_PROMPT_TEMPLATES: tuple[str, ...] = (
+    "a photo of a {}.",
+    "a centered photo of a {}.",
+    "a clear image of a {}.",
+    "a close-up photo of a {}.",
+)
+
+
+@register_component("vision_backbone", "HFClipVisionBackbone")
+class HFClipVisionBackbone(BaseVisionBackbone):
+    """HuggingFace CLIP vision-language backbone supporting image and text zero-shot encoding."""
+
+    def __init__(
+        self,
+        model_name: str = "openai/clip-vit-base-patch16",
+        pretrained: bool = True,
+        clip_model: nn.Module | None = None,
+        tokenizer: Any | None = None,
+    ) -> None:
+        super().__init__()
+        self.model_name = model_name
+
+        if clip_model is not None:
+            self.clip_model: Any = clip_model
+            self.tokenizer: Any = tokenizer
+        else:
+            try:
+                from transformers import AutoTokenizer, CLIPConfig, CLIPModel
+            except ImportError as exc:
+                raise ImportError(
+                    "transformers is required for HFClipVisionBackbone. "
+                    "Install with `pip install transformers`."
+                ) from exc
+
+            if pretrained:
+                self.clip_model = CLIPModel.from_pretrained(model_name)
+            else:
+                self.clip_model = CLIPModel(CLIPConfig())
+            self.tokenizer = (
+                tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(model_name)
+            )
+
+        config = getattr(self.clip_model, "config", None)
+        vision_cfg = getattr(config, "vision_config", None)
+
+        embed_dim = getattr(config, "projection_dim", None)
+        if embed_dim is None:
+            visual_proj = getattr(self.clip_model, "visual_projection", None)
+            embed_dim = getattr(visual_proj, "out_features", None)
+        if embed_dim is None:
+            embed_dim = getattr(vision_cfg, "hidden_size", None)
+        if embed_dim is None:
+            raise ValueError(f"Could not infer embedding dimension for CLIP model '{model_name}'.")
+        self.embed_dim = int(embed_dim)
+
+        raw_patch = getattr(vision_cfg, "patch_size", 16)
+        self.patch_size = int(raw_patch[0] if isinstance(raw_patch, (tuple, list)) else raw_patch)
+        self.in_chans = int(getattr(vision_cfg, "num_channels", 3))
+
+        self.register_buffer(
+            "clip_mean",
+            torch.tensor((0.48145466, 0.4578275, 0.40821073), dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "clip_std",
+            torch.tensor((0.26862954, 0.26130258, 0.27577711), dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+
+    def _get_model_device(self) -> torch.device:
+        """Resolve current device of model parameters or normalization buffers."""
+        for param in self.parameters():
+            return param.device
+        return self.clip_mean.device
+
+    def _normalize_pixels(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Normalize input images ``[B, C, H, W]`` in FP32 and cast back to input dtype."""
+        if pixel_values.ndim != 4:
+            raise ValueError(
+                f"Expected 4D pixel_values [B, C, H, W], got shape {tuple(pixel_values.shape)}."
+            )
+        if pixel_values.shape[1] == 3:
+            mean = self.clip_mean.to(device=pixel_values.device, dtype=torch.float32)
+            std = self.clip_std.to(device=pixel_values.device, dtype=torch.float32)
+            normed = (pixel_values.float() - mean) / std
+            return normed.to(dtype=pixel_values.dtype)
+        return pixel_values
+
+    def forward_features(
+        self,
+        pixel_values: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Extract projected CLIP pooled and patch embeddings.
+
+        Args:
+            pixel_values: Input images of shape ``[B, C, H, W]``.
+
+        Returns:
+            Tuple ``(pooled [B, D], patch_tokens [B, N_p, D])``.
+        """
+        normed = self._normalize_pixels(pixel_values)
+        vision_outputs = self.clip_model.vision_model(pixel_values=normed)
+        last_hidden = getattr(vision_outputs, "last_hidden_state", None)
+        pooler_out = getattr(vision_outputs, "pooler_output", None)
+        if pooler_out is None and last_hidden is not None:
+            pooler_out = last_hidden[:, 0, :]
+        if pooler_out is None:
+            raise ValueError(
+                "CLIP vision_model output must provide pooler_output or last_hidden_state."
+            )
+
+        visual_proj = getattr(self.clip_model, "visual_projection", None)
+        pooled = visual_proj(pooler_out) if visual_proj is not None else pooler_out
+
+        if last_hidden is None or last_hidden.ndim != 3:
+            patch_tokens = pooled.unsqueeze(1)
+        elif last_hidden.shape[1] <= 1:
+            patch_tokens = visual_proj(last_hidden) if visual_proj is not None else last_hidden
+        else:
+            raw_patches = last_hidden[:, 1:, :]
+            patch_tokens = visual_proj(raw_patches) if visual_proj is not None else raw_patches
+
+        return pooled, patch_tokens
+
+    def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Extract projected CLIP image embeddings of shape ``[B, D]``."""
+        pooled, _ = self.forward_features(pixel_values)
+        return pooled
+
+    @torch.inference_mode()
+    def encode_text(self, texts: Sequence[str], batch_size: int = 64) -> torch.Tensor:
+        """Encode text strings into L2-normalized FP32 embeddings ``[N, D]``."""
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}.")
+        device = self._get_model_device()
+        if len(texts) == 0:
+            return torch.empty((0, self.embed_dim), dtype=torch.float32, device=device)
+        if self.tokenizer is None:
+            raise RuntimeError(
+                "Tokenizer is not initialized for HFClipVisionBackbone.encode_text."
+            )
+
+        chunks: list[torch.Tensor] = []
+        for start in range(0, len(texts), batch_size):
+            batch_texts = [str(t) for t in texts[start : start + batch_size]]
+            encoded = self.tokenizer(
+                batch_texts,
+                padding=True,
+                truncation=True,
+                return_tensors="pt",
+            )
+            model_inputs = {
+                k: v.to(device) for k, v in encoded.items() if isinstance(v, torch.Tensor)
+            }
+            if hasattr(self.clip_model, "get_text_features"):
+                feats = self.clip_model.get_text_features(**model_inputs)
+            else:
+                text_out = self.clip_model.text_model(**model_inputs)
+                pooled = getattr(text_out, "pooler_output", None)
+                if pooled is None:
+                    pooled = text_out.last_hidden_state[:, 0, :]
+                text_proj = getattr(self.clip_model, "text_projection", None)
+                feats = text_proj(pooled) if text_proj is not None else pooled
+
+            if not isinstance(feats, torch.Tensor):
+                feats = getattr(feats, "text_embeds", getattr(feats, "pooler_output", feats))
+            chunks.append(l2_normalize_fp32(feats))
+
+        return torch.cat(chunks, dim=0)
+
+    @torch.inference_mode()
+    def encode_class_prompts(
+        self,
+        classes: Sequence[str],
+        templates: Sequence[str] | None = None,
+    ) -> torch.Tensor:
+        """Encode class names with prompt templates into L2-normalized FP32 ``[C, D]``."""
+        device = self._get_model_device()
+        if len(classes) == 0:
+            return torch.empty((0, self.embed_dim), dtype=torch.float32, device=device)
+
+        active_templates = _DEFAULT_CLIP_PROMPT_TEMPLATES if templates is None else tuple(templates)
+        if len(active_templates) == 0:
+            raise ValueError("templates must not be empty.")
+
+        prompts: list[str] = []
+        for cls_name in classes:
+            clean_name = str(cls_name).replace("_", " ").strip()
+            for tmpl in active_templates:
+                prompts.append(tmpl.format(clean_name))
+
+        prompt_embs = self.encode_text(prompts)
+        grouped = prompt_embs.view(len(classes), len(active_templates), self.embed_dim)
+        averaged = grouped.float().mean(dim=1)
+        return l2_normalize_fp32(averaged)

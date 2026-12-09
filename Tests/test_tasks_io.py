@@ -542,6 +542,147 @@ class TestTaskPlugins(unittest.TestCase):
         self.assertIsInstance(passed_auditor, InteractiveCallbackAuditor)
         self.assertEqual(passed_auditor.rollback_error_mode, "random_only")
 
+    def test_build_vision_backbone_routes_hf_clip(self) -> None:
+        from Sproutly.Tasks.image_cls import _build_vision_backbone
+
+        fake_clip_cls = MagicMock(return_value="mock_clip_instance")
+        orig_get = REGISTRY.get
+
+        def _mock_get(namespace: str, name: str) -> object:
+            if namespace == "vision_backbone" and name == "HFClipVisionBackbone":
+                return fake_clip_cls
+            return orig_get(namespace, name)
+
+        with patch.object(REGISTRY, "get", side_effect=_mock_get):
+            out1 = _build_vision_backbone("openai/clip-vit-base-patch16", (224, 224), pretrained=False)
+            out2 = _build_vision_backbone("laion/CLIP-ViT-B-32", (224, 224), pretrained=True)
+            out3 = _build_vision_backbone("HFClipVisionBackbone", (224, 224), pretrained=False)
+
+        self.assertEqual(out1, "mock_clip_instance")
+        self.assertEqual(out2, "mock_clip_instance")
+        self.assertEqual(out3, "mock_clip_instance")
+        fake_clip_cls.assert_any_call(model_name="openai/clip-vit-base-patch16", pretrained=False)
+        fake_clip_cls.assert_any_call(model_name="laion/CLIP-ViT-B-32", pretrained=True)
+        fake_clip_cls.assert_any_call(pretrained=False)
+
+    def test_image_task_encode_text_and_zero_shot_scores(self) -> None:
+        class MockClipVisionBackbone(torch.nn.Module):
+            def __init__(self, embed_dim: int = 16) -> None:
+                super().__init__()
+                self.model_name = "openai/clip-vit-base-patch16"
+                self.embed_dim = embed_dim
+
+            def encode_text(self, texts: list[str], batch_size: int = 64) -> torch.Tensor:
+                del batch_size
+                out = torch.zeros((len(texts), self.embed_dim), dtype=torch.float32)
+                for idx, txt in enumerate(texts):
+                    if "cat" in txt.lower():
+                        out[idx, 0] = 1.0
+                    elif "dog" in txt.lower():
+                        out[idx, 1] = 1.0
+                    else:
+                        out[idx, 2] = 1.0
+                return out
+
+            def encode_class_prompts(self, classes: list[str]) -> torch.Tensor:
+                return self.encode_text([f"a photo of a {c}." for c in classes])
+
+        # Non-CLIP vision task returns None / (None, None).
+        plain_task = ImageClassificationTask(backbone=TinySyntheticViT(image_size=32, embed_dim=16))
+        self.assertIsNone(plain_task.encode_text(["cat", "dog"]))
+        plain_zs, plain_cls = plain_task.compute_zero_shot_scores(
+            torch.randn(4, 16), ["cat", "dog"]
+        )
+        self.assertIsNone(plain_zs)
+        self.assertIsNone(plain_cls)
+
+        # Ensemble with secondary CLIP backbone finds CLIP index and computes scores.
+        vit_bb = TinySyntheticViT(image_size=32, embed_dim=32)
+        clip_bb = MockClipVisionBackbone(embed_dim=16)
+        ens_task = ImageClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone_names=["TinySyntheticViT", "openai/clip-vit-base-patch16"],
+            backbones=[vit_bb, clip_bb],
+        )
+        txt_emb = ens_task.encode_text(["cat", "dog"])
+        self.assertIsNotNone(txt_emb)
+        assert txt_emb is not None
+        self.assertEqual(txt_emb.shape, (2, 16))
+
+        emb_vit = torch.nn.functional.normalize(torch.randn(4, 32), dim=-1)
+        emb_clip = torch.zeros((4, 16), dtype=torch.float32)
+        emb_clip[0, 0] = 1.0
+        emb_clip[1, 0] = 1.0
+        emb_clip[2, 1] = 1.0
+        emb_clip[3, 1] = 1.0
+
+        zs_scores, cls_embs = ens_task.compute_zero_shot_scores([emb_vit, emb_clip], ["cat", "dog"])
+        self.assertIsNotNone(zs_scores)
+        self.assertIsNotNone(cls_embs)
+        assert zs_scores is not None and cls_embs is not None
+        self.assertEqual(zs_scores.shape, (4, 2))
+        self.assertEqual(cls_embs.shape, (2, 16))
+        self.assertTrue(torch.allclose(zs_scores.sum(dim=-1), torch.ones(4), atol=1e-5))
+        self.assertEqual(zs_scores[0].argmax().item(), 0)
+        self.assertEqual(zs_scores[2].argmax().item(), 1)
+
+        # Multi-label mode returns clamped [0, 1] cosine similarities.
+        ml_ens_task = ImageClassificationTask(
+            label_mode=LabelMode.MULTI_LABEL,
+            backbone_names=["TinySyntheticViT", "openai/clip-vit-base-patch16"],
+            backbones=[vit_bb, clip_bb],
+        )
+        ml_zs, _ = ml_ens_task.compute_zero_shot_scores([emb_vit, emb_clip], ["cat", "dog"])
+        assert ml_zs is not None
+        self.assertTrue(torch.all((ml_zs >= 0.0) & (ml_zs <= 1.0)))
+
+    def test_text_task_encode_text_and_zero_shot_scores(self) -> None:
+        from Sproutly.Models.text_backbone import TfidfSvdTextBackbone
+
+        samples, _ = _make_synthetic_text_samples(n_per_class=3)
+        txt_task = TextClassificationTask(
+            label_mode=LabelMode.SINGLE_LABEL,
+            backbone_name="TinySyntheticTextEncoder",
+            max_length=32,
+        )
+        emb, _ = txt_task.featurize(samples, use_cache=False)
+        zs_scores, cls_embs = txt_task.compute_zero_shot_scores(emb, ["tech", "sports"])
+        self.assertIsNotNone(zs_scores)
+        self.assertIsNotNone(cls_embs)
+        assert zs_scores is not None and cls_embs is not None
+        self.assertEqual(zs_scores.shape, (len(samples), 2))
+        self.assertEqual(cls_embs.shape, (2, emb.shape[1]))
+        self.assertEqual(zs_scores.dtype, torch.float32)
+        self.assertTrue(torch.allclose(zs_scores.sum(dim=-1), torch.ones(len(samples)), atol=1e-5))
+
+        # Unfitted TfidfSvdTextBackbone safely returns None.
+        tfidf_task = TextClassificationTask(backbone=TfidfSvdTextBackbone())
+        self.assertIsNone(tfidf_task.encode_text(["tech", "sports"]))
+        zs_none, cls_none = tfidf_task.compute_zero_shot_scores(torch.randn(3, 16), ["tech", "sports"])
+        self.assertIsNone(zs_none)
+        self.assertIsNone(cls_none)
+
+    def test_propose_forwards_zero_shot_scores_to_bloom_engine(self) -> None:
+        samples, images, gt = _make_synthetic_image_samples(n_per_class=2)
+        img_task = ImageClassificationTask(synthetic_images=images)
+        emb = torch.nn.functional.normalize(torch.randn(len(samples), 16), dim=-1)
+        ids = [s.id for s in samples]
+        zs_scores = torch.full((len(samples), 2), 0.5, dtype=torch.float32)
+        auditor = OracleAuditor(ground_truth=gt, sample_size=2, seed=42)
+
+        with patch("Sproutly.Tasks.base.BloomEngine") as mock_engine_cls:
+            mock_engine_cls.return_value.run.return_value = {"assignments": {}}
+            img_task.propose(
+                emb,
+                ids,
+                {ids[0]: ["cat"], ids[2]: ["dog"]},
+                auditor=auditor,
+                zero_shot_scores=zs_scores,
+            )
+
+        passed_zs = mock_engine_cls.return_value.run.call_args.kwargs["zero_shot_scores"]
+        self.assertIs(passed_zs, zs_scores)
+
 
 class TestHFHubManager(unittest.TestCase):
     def test_custom_secret_name_lookup_and_redaction(self) -> None:

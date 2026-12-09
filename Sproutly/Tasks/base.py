@@ -64,6 +64,7 @@ class TaskPlugin(ABC):
         auditor: BaseAuditor | None = None,
         bloom_cfg: BloomConfig | None = None,
         session: SessionStore | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Run label propagation/proposal on embeddings and return round results."""
@@ -87,6 +88,7 @@ class TaskPlugin(ABC):
         auditor: BaseAuditor | None = None,
         bloom_cfg: BloomConfig | None = None,
         session: SessionStore | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Execute shared BloomEngine expansion flow for classification tasks."""
         cfg = bloom_cfg or BloomConfig()
@@ -114,6 +116,7 @@ class TaskPlugin(ABC):
             seed_labels=normalized_seeds,
             auditor=active_auditor,
             session=session,
+            zero_shot_scores=zero_shot_scores,
         )
 
     def _export_task_predictions(

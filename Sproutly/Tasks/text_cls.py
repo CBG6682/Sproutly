@@ -24,7 +24,7 @@ from Sproutly.Data.collators import TextCollator
 from Sproutly.Data.datasets import TextClassificationDataset
 from Sproutly.Engine.oracle import BaseAuditor
 from Sproutly.Models.text_backbone import BaseTextBackbone, TfidfSvdTextBackbone
-from Sproutly.Modules.bloom_ops import l2_normalize_fp32
+from Sproutly.Modules.bloom_ops import cosine_prototype_scores, l2_normalize_fp32
 from Sproutly.Tasks.base import TaskPlugin
 
 
@@ -362,6 +362,68 @@ class TextClassificationTask(TaskPlugin):
 
         return embeddings_list, aligned_ids
 
+    def encode_text(
+        self,
+        texts: Sequence[str],
+        batch_size: int | None = None,
+    ) -> torch.Tensor | None:
+        """Encode text strings into L2-normalized FP32 embeddings [N, D] via primary backbone."""
+        model = self._backbones[0] if (self._backbones is not None and len(self._backbones) > 0) else self.backbone
+        if isinstance(model, TfidfSvdTextBackbone) and not getattr(model, "_is_fitted", False):
+            return None
+        if len(texts) == 0:
+            embed_dim = int(getattr(model, "embed_dim", getattr(model, "n_components", 64)))
+            return torch.empty((0, embed_dim), dtype=torch.float32)
+        records = [
+            SampleRecord(
+                id=f"_zs_txt_{idx}",
+                uri_or_text=str(text),
+                modality="text",
+                split="prompt",
+            )
+            for idx, text in enumerate(texts)
+        ]
+        embs, _ = self.featurize(
+            records,
+            backbone=model,
+            use_cache=False,
+            batch_size=batch_size,
+        )
+        return l2_normalize_fp32(embs.detach().cpu())
+
+    def compute_zero_shot_scores(
+        self,
+        embeddings: torch.Tensor | Sequence[torch.Tensor],
+        classes: Sequence[str],
+        *,
+        backbone_names: Sequence[str] | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute zero-shot class scores [N, C] and class embeddings [C, D] using primary text backbone."""
+        del backbone_names
+        if len(classes) == 0:
+            return None, None
+        emb_list = [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
+        if not emb_list:
+            return None, None
+
+        prompts = [f"Category: {str(c).replace('_', ' ').strip()}" for c in classes]
+        class_embs = self.encode_text(prompts)
+        if class_embs is None:
+            return None, None
+
+        primary_emb = emb_list[0]
+        if primary_emb.ndim != 2 or primary_emb.shape[1] != class_embs.shape[1]:
+            return None, None
+        if primary_emb.shape[0] == 0:
+            return torch.empty((0, len(classes)), dtype=torch.float32), class_embs
+
+        cos = cosine_prototype_scores(primary_emb.detach().cpu(), class_embs)
+        if self.label_mode == LabelMode.SINGLE_LABEL and len(classes) >= 2:
+            scores = torch.softmax(cos / 0.10, dim=-1).to(dtype=torch.float32)
+        else:
+            scores = cos.clamp(0.0, 1.0).to(dtype=torch.float32)
+        return scores, class_embs
+
     def propose(
         self,
         embeddings: torch.Tensor | Sequence[torch.Tensor] | None,
@@ -370,6 +432,7 @@ class TextClassificationTask(TaskPlugin):
         auditor: BaseAuditor | None = None,
         bloom_cfg: BloomConfig | None = None,
         session: SessionStore | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
         *,
         samples: Sequence[SampleRecord] | None = None,
         **kwargs: Any,
@@ -393,6 +456,7 @@ class TextClassificationTask(TaskPlugin):
             auditor=auditor,
             bloom_cfg=bloom_cfg,
             session=session,
+            zero_shot_scores=zero_shot_scores,
         )
 
     def export(

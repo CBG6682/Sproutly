@@ -80,6 +80,7 @@ def _evaluate_bloom_variant(
     k_seeds: int,
     anchor_seeds: bool = True,
     allow_unknown: bool = True,
+    zero_shot_scores: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Run one Bloom configuration variant and summarize its metrics."""
     sample_id_list = list(sample_ids)
@@ -114,6 +115,7 @@ def _evaluate_bloom_variant(
         ground_truth=ground_truth,
         auditor=auditor,
         label_mode=label_mode,
+        zero_shot_scores=zero_shot_scores,
     )
 
     if not allow_unknown:
@@ -165,6 +167,7 @@ def run_ablation(
     bloom_cfg: BloomConfig | None = None,
     ablation_grid: Mapping[str, Sequence[Any]] | None = None,
     ensemble_embeddings: Sequence[torch.Tensor] | None = None,
+    zero_shot_scores: torch.Tensor | None = None,
     seed: int = 42,
     k_seeds: int = 3,
     smoke_test: bool = False,
@@ -182,7 +185,9 @@ def run_ablation(
         "anchor_seeds": [True, False],
         "allow_unknown": [True, False],
         "ensemble_mode": ["softmax", "vote", "concat"],
-        "ensemble_temperature": [0.07, 0.10, 0.20],
+        "ensemble_temperature": [0.10, 0.25, 0.40],
+        "adaptive_ensemble_weights": [False, True],
+        "zero_shot_prior_weight": [0.0, 0.35],
         "rollback_mode": ["round", "cluster_soft"],
         "adaptive_cluster_size": [False, True],
         "probe_weight_max": [0.30, 0.50, 0.65],
@@ -383,6 +388,7 @@ def run_ablation(
                 label_mode=mode,
                 seed=seed,
                 k_seeds=k_seeds,
+                zero_shot_scores=zero_shot_scores,
             )
         )
 
@@ -401,6 +407,45 @@ def run_ablation(
                 label_mode=mode,
                 seed=seed,
                 k_seeds=k_seeds,
+                zero_shot_scores=zero_shot_scores,
+            )
+        )
+
+    for val in grid.get("adaptive_ensemble_weights", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.adaptive_ensemble_weights = bool(val)
+        records.append(
+            _evaluate_bloom_variant(
+                factor="adaptive_ensemble_weights",
+                value=bool(val),
+                embeddings=ens_input,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
+                zero_shot_scores=zero_shot_scores,
+            )
+        )
+
+    for val in grid.get("zero_shot_prior_weight", []):
+        cfg = copy.deepcopy(base_bloom)
+        cfg.zero_shot_prior_weight = float(val)
+        records.append(
+            _evaluate_bloom_variant(
+                factor="zero_shot_prior_weight",
+                value=float(val),
+                embeddings=ens_input,
+                sample_ids=sample_ids,
+                ground_truth=ground_truth,
+                seed_labels=seed_labels,
+                bloom_cfg=cfg,
+                label_mode=mode,
+                seed=seed,
+                k_seeds=k_seeds,
+                zero_shot_scores=zero_shot_scores,
             )
         )
 

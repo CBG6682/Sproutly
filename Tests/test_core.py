@@ -596,9 +596,18 @@ def test_bloom_config_extended_fields_and_validation() -> None:
     assert default_cfg.hdbscan_max_dim == 64
     assert default_cfg.hdbscan_max_samples == 1000
     assert default_cfg.ensemble_mode == "softmax"
-    assert abs(default_cfg.ensemble_temperature - 0.10) < 1e-9
+    assert abs(default_cfg.ensemble_temperature - 0.25) < 1e-9
     assert default_cfg.ensemble_weights is None
     assert abs(default_cfg.ensemble_agreement_threshold - 0.75) < 1e-9
+    assert default_cfg.adaptive_ensemble_weights is True
+    assert abs(default_cfg.ensemble_weight_floor - 0.20) < 1e-9
+    assert abs(default_cfg.ensemble_weight_temperature - 0.15) < 1e-9
+    assert default_cfg.ensemble_calibrate_confidence is True
+    assert abs(default_cfg.zero_shot_prior_weight - 0.35) < 1e-9
+    assert default_cfg.adaptive_audit_budget is True
+    assert default_cfg.audit_max_total_queries is None
+    assert default_cfg.max_probe_train_samples == 4000
+    assert abs(default_cfg.cold_start_soft_rollback_max_err - 0.60) < 1e-9
     assert default_cfg.rollback_mode == "cluster_soft"
     assert default_cfg.adaptive_cluster_size is True
     assert default_cfg.high_conf_bypass is True
@@ -627,6 +636,16 @@ def test_bloom_config_extended_fields_and_validation() -> None:
     _assert_raises(ValueError, BloomConfig, probe_weight=-0.1, probe_weight_max=0.6)
     _assert_raises(ValueError, BloomConfig, probe_weight=0.3, probe_weight_max=1.1)
     _assert_raises(ValueError, BloomConfig, audit_min_samples=-1)
+    _assert_raises(ValueError, BloomConfig, ensemble_weight_floor=-0.01)
+    _assert_raises(ValueError, BloomConfig, ensemble_weight_floor=1.01)
+    _assert_raises(ValueError, BloomConfig, ensemble_weight_temperature=0.0)
+    _assert_raises(ValueError, BloomConfig, ensemble_weight_temperature=-0.1)
+    _assert_raises(ValueError, BloomConfig, zero_shot_prior_weight=-0.01)
+    _assert_raises(ValueError, BloomConfig, zero_shot_prior_weight=1.01)
+    _assert_raises(ValueError, BloomConfig, audit_max_total_queries=-1)
+    _assert_raises(ValueError, BloomConfig, max_probe_train_samples=9)
+    _assert_raises(ValueError, BloomConfig, cold_start_soft_rollback_max_err=-0.01)
+    _assert_raises(ValueError, BloomConfig, cold_start_soft_rollback_max_err=1.01)
 
     weighted_cfg = BloomConfig(
         ensemble_mode="vote",
@@ -670,9 +689,31 @@ def test_bloom_config_extended_fields_and_validation() -> None:
         assert bloom_yaml.adaptive_cluster_size is True
         assert bloom_yaml.high_conf_bypass is True
         assert bloom_yaml.ensemble_mode == "softmax"
-        assert abs(bloom_yaml.ensemble_temperature - 0.10) < 1e-9
+        assert abs(bloom_yaml.ensemble_temperature - 0.25) < 1e-9
         assert bloom_yaml.ensemble_weights is None
         assert abs(bloom_yaml.ensemble_agreement_threshold - 0.75) < 1e-9
+        assert bloom_yaml.adaptive_ensemble_weights is True
+        assert abs(bloom_yaml.ensemble_weight_floor - 0.20) < 1e-9
+        assert abs(bloom_yaml.ensemble_weight_temperature - 0.15) < 1e-9
+        assert bloom_yaml.ensemble_calibrate_confidence is True
+        assert abs(bloom_yaml.zero_shot_prior_weight - 0.35) < 1e-9
+        assert bloom_yaml.adaptive_audit_budget is True
+        assert bloom_yaml.audit_max_total_queries is None
+        assert bloom_yaml.max_probe_train_samples == 4000
+        assert abs(bloom_yaml.cold_start_soft_rollback_max_err - 0.60) < 1e-9
+
+        models_yaml = repro_mod.load_yaml_config(repo_root / "Configs" / "models.yaml")
+        assert "openai/clip-vit-base-patch16" in models_yaml["ensemble_defaults"]["vision"]
+        base_vision_entries = {e["name"]: e for e in models_yaml["vision"]["base"]}
+        assert "openai/clip-vit-base-patch16" in base_vision_entries
+        assert base_vision_entries["openai/clip-vit-base-patch16"]["zero_shot"] is True
+        assert "vit_base_patch16_clip_224.openai" in base_vision_entries
+
+        bench_yaml = repro_mod.load_yaml_config(repo_root / "Configs" / "benchmark.yaml")
+        grid = bench_yaml["ablation_grid"]
+        assert grid["ensemble_temperature"] == [0.10, 0.25, 0.40]
+        assert grid["adaptive_ensemble_weights"] == [False, True]
+        assert grid["zero_shot_prior_weight"] == [0.0, 0.35]
 
 
 def test_oracle_and_callback_auditor_random_only_rollback_error_mode() -> None:

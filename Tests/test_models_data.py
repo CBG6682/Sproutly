@@ -27,6 +27,7 @@ from Sproutly.Data import (
     import_tabular,
 )
 from Sproutly.Models import (
+    HFClipVisionBackbone,
     HFTextBackbone,
     TfidfSvdTextBackbone,
     TimmVisionBackbone,
@@ -257,6 +258,159 @@ class TestModelsAndBackbones(unittest.TestCase):
             self.assertIs(seg, _underthesea_segmenter)
             reloaded = pickle.loads(pickle.dumps(seg))
             self.assertEqual(reloaded("hoc sinh di hoc"), "hoc_sinh_di_hoc")
+
+    def test_hf_clip_vision_backbone_offline_and_edge_cases(self) -> None:
+        class DummyClipVisionModel(torch.nn.Module):
+            def __init__(self, hidden_size: int = 24, num_patches: int = 4) -> None:
+                super().__init__()
+                self.hidden_size = hidden_size
+                self.num_patches = num_patches
+                self.conv = torch.nn.Conv2d(3, hidden_size, kernel_size=16, stride=16)
+
+            def forward(self, pixel_values: torch.Tensor) -> types.SimpleNamespace:
+                bsz = pixel_values.shape[0]
+                feat = self.conv(pixel_values).flatten(2).transpose(1, 2)
+                if self.num_patches == 0:
+                    cls_tok = feat.mean(dim=1, keepdim=True)
+                    return types.SimpleNamespace(
+                        last_hidden_state=cls_tok,
+                        pooler_output=cls_tok.squeeze(1),
+                    )
+                cls_tok = feat.mean(dim=1, keepdim=True)
+                last_hidden = torch.cat([cls_tok, feat[:, : self.num_patches, :]], dim=1)
+                return types.SimpleNamespace(
+                    last_hidden_state=last_hidden,
+                    pooler_output=cls_tok.squeeze(1),
+                )
+
+        class DummyClipModel(torch.nn.Module):
+            def __init__(
+                self,
+                hidden_size: int = 24,
+                proj_dim: int = 16,
+                num_patches: int = 4,
+            ) -> None:
+                super().__init__()
+                self.config = types.SimpleNamespace(
+                    projection_dim=proj_dim,
+                    vision_config=types.SimpleNamespace(
+                        hidden_size=hidden_size,
+                        patch_size=16,
+                        num_channels=3,
+                    ),
+                )
+                self.vision_model = DummyClipVisionModel(
+                    hidden_size=hidden_size, num_patches=num_patches
+                )
+                self.visual_projection = torch.nn.Linear(hidden_size, proj_dim, bias=False)
+                self.text_emb = torch.nn.Embedding(128, proj_dim)
+
+            def get_text_features(
+                self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+            ) -> torch.Tensor:
+                mask_f = attention_mask.float().unsqueeze(-1)
+                return (self.text_emb(input_ids) * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp_min(1.0)
+
+        def dummy_tokenizer(
+            texts: list[str],
+            padding: bool = True,
+            truncation: bool = True,
+            return_tensors: str = "pt",
+        ) -> dict[str, torch.Tensor]:
+            max_len = max(len(t.split()) for t in texts) if texts else 1
+            ids = torch.zeros((len(texts), max_len), dtype=torch.long)
+            mask = torch.zeros((len(texts), max_len), dtype=torch.long)
+            for row, txt in enumerate(texts):
+                tokens = txt.split()
+                for col, tok in enumerate(tokens):
+                    ids[row, col] = (sum(ord(ch) for ch in tok) % 127) + 1
+                    mask[row, col] = 1
+            return {"input_ids": ids, "attention_mask": mask}
+
+        self.assertIs(REGISTRY.get("vision_backbone", "HFClipVisionBackbone"), HFClipVisionBackbone)
+
+        dummy_model = DummyClipModel(hidden_size=24, proj_dim=16, num_patches=4)
+        bb = HFClipVisionBackbone(
+            "openai/clip-vit-base-patch16",
+            pretrained=False,
+            clip_model=dummy_model,
+            tokenizer=dummy_tokenizer,
+        )
+        self.assertEqual(bb.embed_dim, 16)
+        self.assertEqual(bb.patch_size, 16)
+        self.assertEqual(bb.in_chans, 3)
+        self.assertNotIn("clip_mean", bb.state_dict())
+        self.assertNotIn("clip_std", bb.state_dict())
+
+        # B=1 and B=3 in FP32
+        for bsz in (1, 3):
+            px = torch.rand((bsz, 3, 32, 32), dtype=torch.float32)
+            emb = bb(px)
+            pooled, patches = bb.forward_features(px)
+            self.assertEqual(emb.shape, (bsz, 16))
+            self.assertEqual(pooled.shape, (bsz, 16))
+            self.assertEqual(patches.shape, (bsz, 4, 16))
+            self.assertEqual(emb.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(emb).all().item())
+
+        # FP16 dtype preservation across normalization
+        bb_fp16 = HFClipVisionBackbone(
+            "openai/clip-vit-base-patch16",
+            pretrained=False,
+            clip_model=DummyClipModel(hidden_size=24, proj_dim=16, num_patches=4).half(),
+            tokenizer=dummy_tokenizer,
+        )
+        px_fp16 = torch.rand((1, 3, 32, 32), dtype=torch.float16)
+        emb_fp16 = bb_fp16(px_fp16)
+        self.assertEqual(emb_fp16.shape, (1, 16))
+        self.assertEqual(emb_fp16.dtype, torch.float16)
+        self.assertTrue(torch.isfinite(emb_fp16).all().item())
+
+        # last_hidden_state.shape[1] == 1 edge case
+        bb_no_patch = HFClipVisionBackbone(
+            "openai/clip-vit-base-patch16",
+            pretrained=False,
+            clip_model=DummyClipModel(hidden_size=24, proj_dim=16, num_patches=0),
+            tokenizer=dummy_tokenizer,
+        )
+        pooled_np, patches_np = bb_no_patch.forward_features(torch.rand((1, 3, 32, 32)))
+        self.assertEqual(pooled_np.shape, (1, 16))
+        self.assertEqual(patches_np.shape, (1, 1, 16))
+
+        # encode_text batching & empty input
+        empty_txt = bb.encode_text([])
+        self.assertEqual(empty_txt.shape, (0, 16))
+        self.assertEqual(empty_txt.dtype, torch.float32)
+
+        txt_embs = bb.encode_text(["cat", "dog", "bird", "car", "ship"], batch_size=2)
+        self.assertEqual(txt_embs.shape, (5, 16))
+        self.assertEqual(txt_embs.dtype, torch.float32)
+        self.assertTrue(torch.allclose(txt_embs.norm(dim=-1), torch.ones(5), atol=1e-5))
+
+        # encode_class_prompts (default 4 templates, custom templates, empty classes)
+        empty_cls = bb.encode_class_prompts([])
+        self.assertEqual(empty_cls.shape, (0, 16))
+        self.assertEqual(empty_cls.dtype, torch.float32)
+
+        cls_embs = bb.encode_class_prompts(["fire_truck", "airplane", "cat"])
+        self.assertEqual(cls_embs.shape, (3, 16))
+        self.assertEqual(cls_embs.dtype, torch.float32)
+        self.assertTrue(torch.allclose(cls_embs.norm(dim=-1), torch.ones(3), atol=1e-5))
+
+        # Lazy transformers import path
+        fake_transformers = types.SimpleNamespace(
+            CLIPConfig=lambda: types.SimpleNamespace(),
+            CLIPModel=types.SimpleNamespace(
+                from_pretrained=lambda *args, **kwargs: DummyClipModel(),
+            ),
+            AutoTokenizer=types.SimpleNamespace(
+                from_pretrained=lambda *args, **kwargs: dummy_tokenizer,
+            ),
+        )
+        with patch.dict(sys.modules, {"transformers": fake_transformers}):
+            lazy_bb = HFClipVisionBackbone("openai/clip-vit-base-patch16", pretrained=True)
+            self.assertEqual(lazy_bb.embed_dim, 16)
+            self.assertEqual(lazy_bb.encode_class_prompts(["cat", "dog"]).shape, (2, 16))
 
 
 class TestDataImportersDatasetsCollatorsExporters(unittest.TestCase):

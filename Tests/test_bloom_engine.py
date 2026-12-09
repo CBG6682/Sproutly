@@ -1601,6 +1601,252 @@ class TestBloomEngine(unittest.TestCase):
         self.assertAlmostEqual(metrics["selective_risk"], 0.5, places=6)
         self.assertAlmostEqual(metrics["effective_auto_yield"], 0.25, places=6)
 
+    def test_secondary_probe_export_import_and_subsampling(self) -> None:
+        torch.manual_seed(11)
+        # C=2 single-label (sklearn binary LogisticRegression).
+        x2 = torch.cat(
+            [
+                l2_normalize_fp32(torch.randn(10, 8) + torch.tensor([2.0, 0.0, 0, 0, 0, 0, 0, 0])),
+                l2_normalize_fp32(torch.randn(10, 8) + torch.tensor([-2.0, 0.0, 0, 0, 0, 0, 0, 0])),
+            ],
+            dim=0,
+        )
+        y2 = [["a"]] * 10 + [["b"]] * 10
+        probe2 = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, seed=42)
+        self.assertTrue(probe2.fit(x2, y2, ["a", "b"]))
+        params2 = probe2.export_linear_params()
+        self.assertIsNotNone(params2)
+        w2, b2 = params2
+        self.assertEqual(tuple(w2.shape), (2, 8))
+        self.assertEqual(tuple(b2.shape), (2,))
+        self.assertEqual(w2.dtype, torch.float32)
+        rebuilt2 = SecondaryLinearProbe.from_linear_params(w2, b2, ["a", "b"], LabelMode.SINGLE_LABEL)
+        self.assertTrue(torch.allclose(probe2.predict_proba(x2), rebuilt2.predict_proba(x2), atol=1e-4))
+
+        # C=3 single-label.
+        x3, _, _, _ = _make_clustered_embeddings(num_classes=3, samples_per_class=6, dim=12, seed=13)
+        y3 = [[f"class_{c}"] for c in range(3) for _ in range(6)]
+        probe3 = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, seed=42)
+        self.assertTrue(probe3.fit(x3, y3, ["class_0", "class_1", "class_2"]))
+        w3, b3 = probe3.export_linear_params()  # type: ignore[misc]
+        self.assertEqual(tuple(w3.shape), (3, 12))
+        rebuilt3 = SecondaryLinearProbe.from_linear_params(
+            w3, b3, ["class_0", "class_1", "class_2"], LabelMode.SINGLE_LABEL
+        )
+        self.assertTrue(torch.allclose(probe3.predict_proba(x3), rebuilt3.predict_proba(x3), atol=1e-4))
+
+        # Multi-label export/import.
+        ym = [["a"], ["b"], ["a", "b"], ["c"], ["a", "c"], ["b", "c"]] * 3
+        xm = l2_normalize_fp32(torch.randn(len(ym), 10))
+        probem = SecondaryLinearProbe(label_mode=LabelMode.MULTI_LABEL, seed=42)
+        self.assertTrue(probem.fit(xm, ym, ["a", "b", "c"]))
+        wm, bm = probem.export_linear_params()  # type: ignore[misc]
+        rebuiltm = SecondaryLinearProbe.from_linear_params(wm, bm, ["a", "b", "c"], LabelMode.MULTI_LABEL)
+        self.assertTrue(torch.allclose(probem.predict_proba(xm), rebuiltm.predict_proba(xm), atol=1e-4))
+
+        # Stratified subsampling preserves priority samples (weight >= 0.9) and fits cleanly.
+        x_sub = l2_normalize_fp32(torch.randn(30, 8))
+        y_sub = [[f"c{i % 3}"] for i in range(30)]
+        w_sub = [1.0 if i < 6 else 0.5 for i in range(30)]
+        probe_sub = SecondaryLinearProbe(
+            label_mode=LabelMode.SINGLE_LABEL, seed=42, max_train_samples=12
+        )
+        self.assertTrue(probe_sub.fit(x_sub, y_sub, ["c0", "c1", "c2"], sample_weights=w_sub))
+        self.assertEqual(probe_sub.predict_proba(x_sub[:4]).shape, (4, 3))
+
+    def test_probe_caching_and_final_probes_returned(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=8, dim=12, noise=0.05, seed=21
+        )
+        cfg = BloomConfig(
+            tau_sim=0.72,
+            tau_min=0.55,
+            max_rounds=3,
+            min_cluster_size=3,
+            use_secondary_probe=True,
+            probe_weight=0.3,
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+        assignments = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+        labeled_idx = [i for i, sid in enumerate(sids) if sid in seeds]
+        cache: dict[Any, SecondaryLinearProbe | None] = {}
+        p1, w1 = engine._fit_or_get_probe(
+            bank, embs, labeled_idx, sids, assignments, probe_cache=cache, backbone_idx=0
+        )
+        p2, w2 = engine._fit_or_get_probe(
+            bank, embs, labeled_idx, sids, assignments, probe_cache=cache, backbone_idx=0
+        )
+        self.assertIsNotNone(p1)
+        self.assertIs(p1, p2)
+        self.assertAlmostEqual(w1, w2, places=6)
+
+        auditor = OracleAuditor(gt, sample_size=4, seed=21)
+        res = engine.run(embs, sids, seeds, auditor=auditor)
+        self.assertIn("final_probes", res)
+        self.assertIn("final_probe_weights", res)
+        self.assertEqual(len(res["final_probes"]), 1)
+        self.assertIsNotNone(res["final_probes"][0])
+        self.assertGreater(res["final_probe_weights"][0], 0.0)
+
+    def test_k1_cold_start_anti_collapse_and_recovery(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=10, dim=12, noise=0.06, seed=33
+        )
+        # Start with tau_sim high enough that round 1 has 0 candidates and steps down,
+        # then verify recovery & on_round_end callback work cleanly.
+        cfg = BloomConfig(
+            tau_sim=0.90,
+            tau_min=0.60,
+            tau_step_down=0.05,
+            tau_margin=0.05,
+            max_rounds=2,
+            min_cluster_size=3,
+            use_secondary_probe=True,
+            cold_start_soft_rollback_max_err=0.60,
+        )
+        seen_rounds: list[int] = []
+        auditor = OracleAuditor(gt, sample_size=4, seed=33)
+        res = BloomEngine(cfg).run(
+            embs,
+            sids,
+            seeds,
+            auditor=auditor,
+            on_round_end=lambda step_res: seen_rounds.append(step_res["summary"].round_idx),
+        )
+        self.assertEqual(seen_rounds, [1, 2])
+        auto_count = sum(1 for item in res["assignments"].values() if item.status == "auto")
+        self.assertGreater(auto_count, 0)
+        self.assertIn("infer_tau_sim", res)
+        self.assertLessEqual(res["infer_tau_sim"], cfg.tau_sim)
+
+    def test_k1_rollback_collapse_triggers_recovery_and_strict_zero_cand_skips_recovery(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=10, dim=12, noise=0.06, seed=33
+        )
+        # (a) Rollback-collapsed k=1 run (0 < audit_error_rate < 1.0) triggers recovery pass.
+        non_seeds = [sid for sid in sids if sid not in seeds]
+        # Flip 3 non-seeds in each class so both clusters fail audit (0 < err < 1.0) while leaving clean pool items.
+        partial_bad_gt = dict(gt)
+        c0_non_seeds = [sid for sid in non_seeds if sid.startswith("c0_")]
+        c1_non_seeds = [sid for sid in non_seeds if sid.startswith("c1_")]
+        for sid in c0_non_seeds[:3] + c1_non_seeds[:3]:
+            partial_bad_gt[sid] = ["class_1"] if gt[sid][0] == "class_0" else ["class_0"]
+
+        cfg_collapse = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.55,
+            tau_step_up=0.05,
+            tau_step_down=0.05,
+            tau_margin=0.05,
+            eps=0.10,
+            max_rounds=1,
+            max_consecutive_rollbacks=1,
+            min_cluster_size=3,
+            use_secondary_probe=False,
+            audit_sample_size=6,
+            cold_start_soft_rollback_max_err=0.25,
+        )
+        auditor_collapse = OracleAuditor(partial_bad_gt, sample_size=6, seed=33)
+        res_collapse = BloomEngine(cfg_collapse).run(embs, sids, seeds, auditor=auditor_collapse)
+
+        self.assertEqual(len(res_collapse["rounds"]), 2)
+        self.assertTrue(res_collapse["rounds"][0].rolled_back)
+        self.assertFalse(res_collapse["rounds"][1].rolled_back)
+        self.assertGreater(res_collapse["rounds"][1].accepted_count, 0)
+        self.assertAlmostEqual(res_collapse["rounds"][1].tau_sim_used, cfg_collapse.tau_sim, places=5)
+        self.assertGreater(
+            sum(1 for item in res_collapse["assignments"].values() if item.status == "auto"),
+            0,
+        )
+
+        # (b) Strict non-rollback 0-candidate run with max_rounds=1 must NOT trigger recovery.
+        cfg_strict = BloomConfig(
+            tau_sim=0.9999,
+            tau_min=0.55,
+            tau_max=1.0,
+            tau_margin=0.9,
+            max_rounds=1,
+            min_cluster_size=2,
+            use_secondary_probe=False,
+        )
+        res_strict = BloomEngine(cfg_strict).run(
+            embs, sids, seeds, auditor=OracleAuditor(gt, sample_size=4, seed=33)
+        )
+        self.assertEqual(len(res_strict["rounds"]), 1)
+        self.assertEqual(res_strict["rounds"][0].accepted_count, 0)
+        self.assertFalse(res_strict["rounds"][0].rolled_back)
+        self.assertEqual(
+            sum(1 for item in res_strict["assignments"].values() if item.status == "auto"),
+            0,
+        )
+
+    def test_adaptive_audit_budget_and_max_total_queries(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=12, dim=12, noise=0.05, seed=44
+        )
+        cfg = BloomConfig(
+            tau_sim=0.72,
+            tau_min=0.55,
+            max_rounds=4,
+            min_cluster_size=3,
+            adaptive_audit_budget=True,
+            audit_max_total_queries=3,
+            audit_sample_size=12,
+        )
+        auditor = OracleAuditor(gt, sample_size=12, seed=44)
+        res = BloomEngine(cfg).run(embs, sids, seeds, auditor=auditor)
+        self.assertLessEqual(res["human_cost"], 3)
+        self.assertEqual(auditor.sample_size, 12)
+
+    def test_infer_tau_sim_and_zero_shot_warm_start(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=8, dim=12, noise=0.05, seed=55
+        )
+        classes = ["class_0", "class_1", "class_2"]
+        cls_to_idx = {c: i for i, c in enumerate(classes)}
+        zs_scores = torch.full((len(sids), 3), 0.1, dtype=torch.float32)
+        for i, sid in enumerate(sids):
+            zs_scores[i, cls_to_idx[gt[sid][0]]] = 0.95
+
+        cfg = BloomConfig(
+            tau_sim=0.75,
+            tau_min=0.55,
+            max_rounds=3,
+            min_cluster_size=3,
+            zero_shot_prior_weight=0.35,
+        )
+        auditor = OracleAuditor(gt, sample_size=4, seed=55)
+        res = BloomEngine(cfg).run(embs, sids, seeds, auditor=auditor, zero_shot_scores=zs_scores)
+        self.assertGreater(res["coverage"], 0.8)
+        self.assertAlmostEqual(res["infer_tau_sim"], 0.75, places=5)
+
+        # Verify zero-shot warm-start decays to zero once min_clean_per_class >= 5.
+        engine_zs = BloomEngine(cfg)
+        base_scores = torch.full((4, 3), 0.4, dtype=torch.float32)
+        zs_four = torch.tensor([[0.9, 0.05, 0.05]] * 4, dtype=torch.float32)
+        assigns_k1 = {f"s{i}": LabelAssignment(f"s{i}", [classes[i % 3]], "seed", 0, 1.0, "seed") for i in range(3)}
+        boosted = engine_zs._apply_zero_shot_prior(base_scores, zs_four, [0, 1, 2, 3], assigns_k1, classes)
+        self.assertGreater(float(boosted[0, 0].item()), 0.4)
+        assigns_k5 = {
+            f"s{c}_{j}": LabelAssignment(f"s{c}_{j}", [classes[c]], "seed", 0, 1.0, "seed")
+            for c in range(3)
+            for j in range(5)
+        }
+        no_boost = engine_zs._apply_zero_shot_prior(base_scores, zs_four, [0, 1, 2, 3], assigns_k5, classes)
+        self.assertTrue(torch.allclose(no_boost, base_scores))
+
 
 if __name__ == "__main__":
     unittest.main()

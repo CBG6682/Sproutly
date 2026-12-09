@@ -193,9 +193,18 @@ class BloomConfig:
     hdbscan_max_dim: int = 64
     hdbscan_max_samples: int = 1000
     ensemble_mode: Literal["softmax", "vote", "concat"] = "softmax"
-    ensemble_temperature: float = 0.10
+    ensemble_temperature: float = 0.25
     ensemble_weights: list[float] | None = None
     ensemble_agreement_threshold: float = 0.75
+    adaptive_ensemble_weights: bool = True
+    ensemble_weight_floor: float = 0.20
+    ensemble_weight_temperature: float = 0.15
+    ensemble_calibrate_confidence: bool = True
+    zero_shot_prior_weight: float = 0.35
+    adaptive_audit_budget: bool = True
+    audit_max_total_queries: int | None = None
+    max_probe_train_samples: int = 4000
+    cold_start_soft_rollback_max_err: float = 0.60
     rollback_mode: Literal["round", "cluster_soft"] = "cluster_soft"
     adaptive_cluster_size: bool = True
     high_conf_bypass: bool = True
@@ -274,6 +283,18 @@ class BloomConfig:
             raise ValueError("probe_weight and probe_weight_max must satisfy 0.0 <= probe_weight <= probe_weight_max <= 1.0.")
         if int(self.audit_min_samples) < 0:
             raise ValueError("audit_min_samples must be >= 0.")
+        if not (0.0 <= float(self.ensemble_weight_floor) <= 1.0):
+            raise ValueError("ensemble_weight_floor must be in [0.0, 1.0].")
+        if float(self.ensemble_weight_temperature) <= 0.0:
+            raise ValueError("ensemble_weight_temperature must be > 0.0.")
+        if not (0.0 <= float(self.zero_shot_prior_weight) <= 1.0):
+            raise ValueError("zero_shot_prior_weight must be in [0.0, 1.0].")
+        if self.audit_max_total_queries is not None and int(self.audit_max_total_queries) < 0:
+            raise ValueError("audit_max_total_queries must be >= 0 when provided.")
+        if int(self.max_probe_train_samples) < 10:
+            raise ValueError("max_probe_train_samples must be >= 10.")
+        if not (0.0 <= float(self.cold_start_soft_rollback_max_err) <= 1.0):
+            raise ValueError("cold_start_soft_rollback_max_err must be in [0.0, 1.0].")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

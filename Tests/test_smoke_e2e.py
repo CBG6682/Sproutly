@@ -21,6 +21,7 @@ from Scripts.eval import main as eval_main
 from Scripts.infer import main as infer_main
 from Scripts.train import main as train_main
 from Sproutly.Core.schemas import BloomConfig, LabelAssignment, LabelMode, SampleRecord
+from Sproutly.Engine.bloom_loop import SecondaryLinearProbe
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
 from Sproutly.cli import (
@@ -999,9 +1000,130 @@ class TestEndToEndSmoke(unittest.TestCase):
                     device="cpu",
                 )
             self.assertEqual(infer_res["accepted_count"], 2)
+            self.assertAlmostEqual(float(infer_res["coverage"]), 1.0, places=6)
             preds = load_assignments_from_file(infer_res["exported_path"])
             self.assertEqual(preds["q0"].labels, ["pos"])
             self.assertEqual(preds["q1"].labels, ["neg"])
+
+    def test_inference_state_probe_weights_and_infer_coverage_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            # Prototype vectors along dim 0; query has moderate prototype cosine (~0.57 < tau_sim=0.68)
+            # while the linear probe separates along dim 1 to lift blended score above tau_sim.
+            train_embs = torch.tensor(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.8, 0.6, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [-0.8, -0.6, 0.0, 0.0],
+                ],
+                dtype=torch.float32,
+            )
+            train_ids = ["s0", "s1", "s2", "s3"]
+            assigns = {
+                "s0": LabelAssignment("s0", ["alpha"], "seed", 0, 1.0, "seed"),
+                "s1": LabelAssignment("s1", ["alpha"], "auto", 1, 0.95, "auto"),
+                "s2": LabelAssignment("s2", ["beta"], "seed", 0, 1.0, "seed"),
+                "s3": LabelAssignment("s3", ["beta"], "auto", 1, 0.95, "auto"),
+            }
+            probe_w = torch.tensor([[0.0, 6.0, 0.0, 0.0], [0.0, -6.0, 0.0, 0.0]], dtype=torch.float32)
+            probe_b = torch.tensor([0.0, 0.0], dtype=torch.float32)
+            probe = SecondaryLinearProbe.from_linear_params(
+                probe_w,
+                probe_b,
+                classes=["alpha", "beta"],
+                label_mode=LabelMode.SINGLE_LABEL,
+            )
+            cfg = BloomConfig(
+                tau_sim=0.68,
+                tau_min=0.40,
+                tau_max=0.95,
+                tau_margin=0.05,
+                probe_weight=0.55,
+                probe_mode="calibrated_blend",
+                ensemble_calibrate_confidence=True,
+            )
+            state_dir = root / "probe_state"
+            state_file, meta_file = save_inference_state(
+                state_dir,
+                task_name="text_cls",
+                backbone_name="TinySyntheticTextEncoder",
+                label_mode=LabelMode.SINGLE_LABEL,
+                embeddings=train_embs,
+                sample_ids=train_ids,
+                assignments=assigns,
+                bloom_cfg=cfg,
+                calibrated_tau_sim=0.68,
+                calibrated_tau_margin=0.05,
+                per_backbone_probes=[probe],
+                per_backbone_probe_weights=[0.55],
+                learned_ensemble_weights=[1.0],
+            )
+
+            raw_pt = torch.load(state_file, map_location="cpu", weights_only=True)
+            self.assertIn("probe_weight_b0", raw_pt)
+            self.assertIn("probe_bias_b0", raw_pt)
+            self.assertEqual(tuple(raw_pt["probe_weight_b0"].shape), (2, 4))
+            self.assertEqual(tuple(raw_pt["probe_bias_b0"].shape), (2,))
+            self.assertEqual(raw_pt["probe_weight_b0"].dtype, torch.float32)
+
+            _, _, loaded_meta = load_inference_state(state_dir)
+            self.assertEqual(loaded_meta["probe_mode"], "calibrated_blend")
+            self.assertEqual(loaded_meta["per_backbone_probe_weights"], [0.55])
+            self.assertEqual(loaded_meta["ensemble_weights"], [1.0])
+            self.assertTrue(loaded_meta["ensemble_calibrate_confidence"])
+            self.assertIsNotNone(loaded_meta["_per_backbone_probe_params"][0])
+
+            meta_json = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta_json["probe_mode"], "calibrated_blend")
+
+            infer_csv = root / "probe_infer.csv"
+            with infer_csv.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["id", "text"])
+                writer.writerow(["q0", "alpha sample"])
+                writer.writerow(["q1", "beta sample"])
+
+            # Normalized query vectors have cosine ~0.45 with prototypes (< 0.68) but strong dim-1 probe signal.
+            query_embs = torch.tensor(
+                [
+                    [0.45, 0.89, 0.0, 0.0],
+                    [-0.45, -0.89, 0.0, 0.0],
+                ],
+                dtype=torch.float32,
+            )
+
+            class _FakeProbeTask:
+                def __init__(self) -> None:
+                    self.backbone = None
+                    self.backbone_name = "TinySyntheticTextEncoder"
+                    self.image_size = (224, 224)
+                    self.max_length = 256
+
+                def featurize(
+                    self, samples: list[SampleRecord], use_cache: bool = False
+                ) -> tuple[torch.Tensor, list[str]]:
+                    return query_embs, [s.id for s in samples]
+
+            infer_out = root / "infer_probe_out"
+            with patch("Sproutly.cli._create_task_plugin", return_value=_FakeProbeTask()):
+                infer_res = run_infer_pipeline(
+                    state_path=state_dir,
+                    data_path=infer_csv,
+                    output_dir=infer_out,
+                    device="cpu",
+                )
+            self.assertEqual(infer_res["accepted_count"], 2)
+            self.assertAlmostEqual(float(infer_res["coverage"]), 1.0, places=6)
+            preds = load_assignments_from_file(infer_res["exported_path"])
+            self.assertEqual(preds["q0"].labels, ["alpha"])
+            self.assertEqual(preds["q1"].labels, ["beta"])
+
+            # Verify CLI infer script smoke test reports coverage.
+            smoke_res = infer_main(["--smoke-test", "--output-dir", str(root / "cli_infer_smoke")])
+            self.assertIn("coverage", smoke_res)
+            self.assertGreaterEqual(float(smoke_res["coverage"]), 0.0)
+            self.assertLessEqual(float(smoke_res["coverage"]), 1.0)
 
 
 if __name__ == "__main__":

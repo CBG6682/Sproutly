@@ -461,147 +461,31 @@ def _run_bloom_with_trajectory(
     ground_truth: Mapping[str, Sequence[str]],
     auditor: OracleAuditor,
     label_mode: LabelMode,
+    zero_shot_scores: torch.Tensor | None = None,
 ) -> tuple[dict[str, LabelAssignment], list[Any], list[int], list[float]]:
-    """Run BloomEngine round-by-round to record per-round (human_cost, accuracy) trajectory."""
+    """Run BloomEngine.run and record per-round (human_cost, accuracy) trajectory."""
     sample_id_list = list(sample_ids)
-    n_total = len(sample_id_list)
-    if n_total == 0:
+    if not sample_id_list:
         return {}, [], [], []
 
-    raw_emb_list = [embeddings] if isinstance(embeddings, torch.Tensor) else list(embeddings)
-    if not raw_emb_list:
-        raise ValueError("embeddings must contain at least one backbone tensor.")
-
-    per_backbone_norms: list[torch.Tensor] = []
-    center_flag = bool(getattr(engine.config, "center_embeddings", False))
-    for emb in raw_emb_list:
-        if center_flag:
-            e_norm, _ = center_and_normalize_fp32(emb)
-        else:
-            e_norm = l2_normalize_fp32(emb)
-        per_backbone_norms.append(e_norm)
-
-    ensemble_mode = str(getattr(engine.config, "ensemble_mode", "softmax"))
-    if len(per_backbone_norms) >= 2 and ensemble_mode == "concat":
-        model_embs: list[torch.Tensor] = [
-            concat_ensemble_embeddings(
-                per_backbone_norms,
-                weights=engine.config.ensemble_weights,
-            )
-        ]
-    else:
-        model_embs = per_backbone_norms
-
-    banks: list[PrototypeBank] = []
-    for e_norm in model_embs:
-        bank_m = PrototypeBank(
-            max_prototypes_per_class=engine.config.max_prototypes_per_class,
-            update_mode=engine.config.prototype_update_mode,
-            ema_momentum=engine.config.ema_momentum,
-            anchor_seeds=engine.config.anchor_seeds,
-            scoring_mode=engine.config.scoring_mode,
-            centroid_weight=engine.config.centroid_weight,
-        )
-        bank_m.init_anchors(e_norm, sample_id_list, seed_labels)
-        banks.append(bank_m)
-
-    assignments: dict[str, LabelAssignment] = {}
-    for sid in sample_id_list:
-        if sid in seed_labels and len(seed_labels[sid]) > 0:
-            assignments[sid] = LabelAssignment(
-                sample_id=sid,
-                labels=list(seed_labels[sid]),
-                source="seed",
-                round_idx=0,
-                confidence=1.0,
-                status="seed",
-            )
-        else:
-            assignments[sid] = LabelAssignment(
-                sample_id=sid,
-                labels=[],
-                source="init",
-                round_idx=0,
-                confidence=0.0,
-                status="unknown",
-            )
-
-    rounds: list[Any] = []
     step_costs: list[int] = []
     step_accs: list[float] = []
-    tau_sim = float(engine.config.tau_sim)
-    eff_tau_margin = float(engine.config.tau_margin)
-    if getattr(engine.config, "auto_calibrate_tau", False):
-        unlabeled_indices = [
-            i
-            for i, sid in enumerate(sample_id_list)
-            if assignments[sid].status in ("unknown", "review_queue")
-        ]
-        if unlabeled_indices:
-            per_scores = [
-                b_m.compute_class_scores(e_m[unlabeled_indices]).clamp(0.0, 1.0)
-                for b_m, e_m in zip(banks, model_embs)
-            ]
-            if len(per_scores) == 1:
-                init_scores = per_scores[0]
-            else:
-                fuse_mode: Literal["softmax", "vote"] = (
-                    "vote" if ensemble_mode == "vote" else "softmax"
-                )
-                init_scores, _ = fuse_ensemble_scores(
-                    per_backbone_scores=per_scores,
-                    mode=fuse_mode,
-                    weights=engine.config.ensemble_weights,
-                    temperature=float(engine.config.ensemble_temperature),
-                    label_mode=label_mode.value,
-                )
-            tau_sim, eff_tau_margin = calibrate_tau_thresholds(
-                init_scores,
-                tau_min=float(engine.config.tau_min),
-                tau_max=float(engine.config.tau_max),
-                target_quantile=float(engine.config.calibrate_quantile),
-                tau_margin=float(engine.config.tau_margin),
-                label_mode=label_mode.value,
-            )
-    consecutive_rollbacks = 0
-    step_embs: torch.Tensor | Sequence[torch.Tensor] = (
-        model_embs[0] if len(model_embs) == 1 else model_embs
-    )
-    step_banks: PrototypeBank | Sequence[PrototypeBank] = (
-        banks[0] if len(banks) == 1 else banks
-    )
 
-    for round_idx in range(1, engine.config.max_rounds + 1):
-        has_pool = any(
-            assignments[sid].status in ("unknown", "review_queue")
-            for sid in sample_id_list
-        )
-        if not has_pool:
-            break
-
-        step_res = engine.step_round(
-            round_idx=round_idx,
-            embeddings=step_embs,
-            sample_ids=sample_id_list,
-            bank=step_banks,
-            assignments=assignments,
-            current_tau_sim=tau_sim,
-            auditor=auditor,
-            consecutive_rollbacks=consecutive_rollbacks,
-            session_store=None,
-            effective_tau_margin=eff_tau_margin,
-        )
-        assignments = step_res["assignments"]
-        rounds.append(step_res["summary"])
-        cur_metrics = evaluate_predictions(assignments, ground_truth, label_mode)
+    def _on_round_end(step_res: dict[str, Any]) -> None:
+        cur_metrics = evaluate_predictions(step_res["assignments"], ground_truth, label_mode)
         step_costs.append(len(seed_labels) + int(auditor.total_human_queries))
         step_accs.append(float(cur_metrics["accuracy"]))
-        tau_sim = float(step_res["next_tau_sim"])
-        consecutive_rollbacks = int(step_res["consecutive_rollbacks"])
-        if step_res["should_stop"]:
-            break
 
-    return assignments, rounds, step_costs, step_accs
+    run_res = engine.run(
+        embeddings=embeddings,
+        sample_ids=sample_id_list,
+        seed_labels={str(k): list(v) for k, v in seed_labels.items()},
+        auditor=auditor,
+        session=None,
+        zero_shot_scores=zero_shot_scores,
+        on_round_end=_on_round_end,
+    )
+    return run_res["assignments"], run_res["rounds"], step_costs, step_accs
 
 
 class BaselineRunner:
@@ -627,6 +511,8 @@ class BaselineRunner:
         samples: Sequence[SampleRecord] | None = None,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         class_embeddings: torch.Tensor | None = None,
+        zero_shot_embeddings: torch.Tensor | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
         ensemble_embeddings: Sequence[torch.Tensor] | None = None,
         ensemble_backbone_names: Sequence[str] | None = None,
         seed: int = 42,
@@ -687,8 +573,18 @@ class BaselineRunner:
                 set(classes)
                 | {str(lbl) for lbls in ground_truth.values() for lbl in lbls if str(lbl)}
             )
+            zs_emb = (
+                l2_normalize_fp32(zero_shot_embeddings.detach().cpu())
+                if zero_shot_embeddings is not None
+                else emb_fp32
+            )
             assignments, extra = self._run_b4_zero_shot(
-                emb_fp32, sample_id_list, all_classes, task=task, class_embeddings=class_embeddings
+                zs_emb,
+                sample_id_list,
+                all_classes,
+                task=task,
+                class_embeddings=class_embeddings,
+                zero_shot_scores=zero_shot_scores,
             )
         elif method_key == "B5":
             assignments, step_costs, step_accs = self._run_b5_active_learning(
@@ -710,6 +606,7 @@ class BaselineRunner:
                 ground_truth=ground_truth,
                 auditor=auditor,
                 label_mode=self.label_mode,
+                zero_shot_scores=zero_shot_scores,
             )
             cost_curve_costs.extend(step_costs)
             cost_curve_accs.extend(step_accs)
@@ -723,6 +620,7 @@ class BaselineRunner:
                 seed_labels=seed_labels,
                 auditor=auditor,
                 cfg=cfg,
+                zero_shot_scores=zero_shot_scores,
             )
             cost_curve_costs.extend(step_costs)
             cost_curve_accs.extend(step_accs)
@@ -776,6 +674,8 @@ class BaselineRunner:
         samples: Sequence[SampleRecord] | None = None,
         synthetic_images: Mapping[str, torch.Tensor] | None = None,
         class_embeddings: torch.Tensor | None = None,
+        zero_shot_embeddings: torch.Tensor | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
         ensemble_embeddings: Sequence[torch.Tensor] | None = None,
         ensemble_backbone_names: Sequence[str] | None = None,
         seed: int = 42,
@@ -784,6 +684,13 @@ class BaselineRunner:
         """Run all requested baselines on the same dataset split and seed pool."""
         results: list[dict[str, Any]] = []
         for method in baselines:
+            method_key = method.strip().upper()
+            # Keep single-backbone B7 strictly single-backbone when zero-shot comes from a separate encoder.
+            zs_for_method = (
+                None
+                if (method_key == "B7" and zero_shot_embeddings is not None)
+                else zero_shot_scores
+            )
             results.append(
                 self.run_baseline(
                     method,
@@ -795,6 +702,8 @@ class BaselineRunner:
                     samples=samples,
                     synthetic_images=synthetic_images,
                     class_embeddings=class_embeddings,
+                    zero_shot_embeddings=zero_shot_embeddings,
+                    zero_shot_scores=zs_for_method,
                     ensemble_embeddings=ensemble_embeddings,
                     ensemble_backbone_names=ensemble_backbone_names,
                     seed=seed,
@@ -971,6 +880,7 @@ class BaselineRunner:
         *,
         task: Any | None = None,
         class_embeddings: torch.Tensor | None = None,
+        zero_shot_scores: torch.Tensor | None = None,
     ) -> tuple[dict[str, LabelAssignment], dict[str, Any]]:
         if not classes:
             return {
@@ -985,60 +895,69 @@ class BaselineRunner:
                 for sid in sample_ids
             }, {"not_applicable": True, "reason": "No target classes available for zero-shot."}
 
-        proto_emb: torch.Tensor | None = None
-        if class_embeddings is not None and class_embeddings.shape[0] == len(classes):
-            proto_emb = l2_normalize_fp32(class_embeddings.detach().cpu())
-        elif task is not None:
-            backbone = getattr(task, "_backbone", None) or getattr(task, "backbone", None)
-            encode_text = getattr(task, "encode_text", None) or getattr(backbone, "encode_text", None)
-            if callable(encode_text):
-                prompts = [f"Category: {cls_name}" for cls_name in classes]
-                prompt_emb = encode_text(prompts)
-                if isinstance(prompt_emb, torch.Tensor) and prompt_emb.shape == (len(classes), emb_fp32.shape[1]):
-                    proto_emb = l2_normalize_fp32(prompt_emb.detach().cpu())
+        scores: torch.Tensor | None = None
+        if (
+            zero_shot_scores is not None
+            and zero_shot_scores.ndim == 2
+            and zero_shot_scores.shape == (len(sample_ids), len(classes))
+        ):
+            scores = zero_shot_scores.detach().cpu().float()
 
-            if proto_emb is None and hasattr(task, "featurize"):
-                modality = (
-                    "text"
-                    if getattr(task, "task_type", None) and "text" in str(task.task_type).lower()
-                    else None
-                )
-                if modality == "text":
-                    prompt_records = [
-                        SampleRecord(
-                            id=f"cls_{idx}",
-                            uri_or_text=f"Category: {cls_name}",
-                            modality="text",
-                            split="prompt",
-                        )
-                        for idx, cls_name in enumerate(classes)
-                    ]
-                    try:
-                        prompt_emb, _ = task.featurize(prompt_records, use_cache=False)
-                    except TypeError:
-                        prompt_emb, _ = task.featurize(prompt_records)
-                    if prompt_emb.shape == (len(classes), emb_fp32.shape[1]):
+        proto_emb: torch.Tensor | None = None
+        if scores is None:
+            if class_embeddings is not None and class_embeddings.shape == (len(classes), emb_fp32.shape[1]):
+                proto_emb = l2_normalize_fp32(class_embeddings.detach().cpu())
+            elif task is not None:
+                backbone = getattr(task, "_backbone", None) or getattr(task, "backbone", None)
+                encode_text = getattr(task, "encode_text", None) or getattr(backbone, "encode_text", None)
+                if callable(encode_text):
+                    prompts = [f"Category: {cls_name}" for cls_name in classes]
+                    prompt_emb = encode_text(prompts)
+                    if isinstance(prompt_emb, torch.Tensor) and prompt_emb.shape == (len(classes), emb_fp32.shape[1]):
                         proto_emb = l2_normalize_fp32(prompt_emb.detach().cpu())
 
-        if proto_emb is None:
-            reason = (
-                "Zero-shot B4 is not applicable for this vision encoder without "
-                "class_embeddings or a text-capable encoder."
-            )
-            assignments = {
-                sid: LabelAssignment(
-                    sample_id=sid,
-                    labels=[],
-                    source="b4_not_applicable",
-                    round_idx=0,
-                    confidence=0.0,
-                    status="unknown",
-                )
-                for sid in sample_ids
-            }
-            return assignments, {"not_applicable": True, "reason": reason}
+                if proto_emb is None and hasattr(task, "featurize"):
+                    modality = (
+                        "text"
+                        if getattr(task, "task_type", None) and "text" in str(task.task_type).lower()
+                        else None
+                    )
+                    if modality == "text":
+                        prompt_records = [
+                            SampleRecord(
+                                id=f"cls_{idx}",
+                                uri_or_text=f"Category: {cls_name}",
+                                modality="text",
+                                split="prompt",
+                            )
+                            for idx, cls_name in enumerate(classes)
+                        ]
+                        try:
+                            prompt_emb, _ = task.featurize(prompt_records, use_cache=False)
+                        except TypeError:
+                            prompt_emb, _ = task.featurize(prompt_records)
+                        if prompt_emb.shape == (len(classes), emb_fp32.shape[1]):
+                            proto_emb = l2_normalize_fp32(prompt_emb.detach().cpu())
 
-        scores = cosine_prototype_scores(emb_fp32, proto_emb)
+            if proto_emb is None:
+                reason = (
+                    "Zero-shot B4 is not applicable for this vision encoder without "
+                    "class_embeddings or a text-capable encoder."
+                )
+                assignments = {
+                    sid: LabelAssignment(
+                        sample_id=sid,
+                        labels=[],
+                        source="b4_not_applicable",
+                        round_idx=0,
+                        confidence=0.0,
+                        status="unknown",
+                    )
+                    for sid in sample_ids
+                }
+                return assignments, {"not_applicable": True, "reason": reason}
+
+            scores = cosine_prototype_scores(emb_fp32, proto_emb)
         assignments: dict[str, LabelAssignment] = {}
         for i, sid in enumerate(sample_ids):
             row = scores[i]
@@ -1246,6 +1165,7 @@ class BaselineRunner:
         seed_labels: Mapping[str, Sequence[str]],
         auditor: OracleAuditor,
         cfg: BloomConfig,
+        zero_shot_scores: torch.Tensor | None = None,
     ) -> tuple[dict[str, LabelAssignment], list[Any], dict[str, Any], list[int], list[float]]:
         """Run B8 Sproutly Multi-Backbone Ensemble via BloomEngine."""
         backbone_list = list(ensemble_backbone_names or [])
@@ -1281,5 +1201,6 @@ class BaselineRunner:
             ground_truth=ground_truth,
             auditor=auditor,
             label_mode=self.label_mode,
+            zero_shot_scores=zero_shot_scores,
         )
         return assignments, rounds, extra, step_costs, step_accs

@@ -7,6 +7,7 @@ import torch
 
 from Sproutly.Core import BloomConfig
 from Sproutly.Modules import (
+    blend_proto_and_probe_scores,
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
     compute_medoid,
@@ -14,6 +15,7 @@ from Sproutly.Modules import (
     cosine_prototype_scores,
     effective_rank_fp32,
     ema_update_prototype,
+    estimate_backbone_weights,
     fuse_ensemble_scores,
     l2_normalize_fp32,
     select_candidates_multi_label,
@@ -473,6 +475,177 @@ class TestBloomOps(unittest.TestCase):
             BloomConfig(probe_mode="invalid")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             BloomConfig(audit_ratio=0.0)
+
+    def test_blend_proto_and_probe_scores_modes_and_edges(self) -> None:
+        proto = torch.tensor([[0.80, 0.20, 0.10], [0.55, 0.45, 0.10]], dtype=torch.float16)
+        probe = torch.tensor([[0.90, 0.05, 0.05], [0.20, 0.70, 0.10]], dtype=torch.bfloat16)
+
+        cal = blend_proto_and_probe_scores(
+            proto, probe, weight=0.5, probe_mode="calibrated_blend", label_mode="single_label"
+        )
+        self.assertEqual(cal.shape, (2, 3))
+        self.assertEqual(cal.dtype, torch.float32)
+        self.assertTrue(torch.all((cal >= 0.0) & (cal <= 1.0)).item())
+
+        gated = blend_proto_and_probe_scores(
+            proto, probe, weight=0.6, probe_mode="gate", label_mode="single_label"
+        )
+        self.assertEqual(gated.dtype, torch.float32)
+        # Sample 0 agrees on class 0 (unchanged proto), sample 1 disagrees (scaled by 1 - weight = 0.4).
+        self.assertTrue(torch.allclose(gated[0], proto[0].float(), atol=1e-3))
+        self.assertTrue(torch.allclose(gated[1], proto[1].float() * 0.4, atol=1e-3))
+
+        plain = blend_proto_and_probe_scores(
+            proto, probe, weight=0.4, probe_mode="blend", label_mode="single_label"
+        )
+        expected_plain = 0.6 * proto.float() + 0.4 * probe.float()
+        self.assertTrue(torch.allclose(plain, expected_plain, atol=1e-2))
+
+        # Multi-label calibrated_blend & gate.
+        ml_cal = blend_proto_and_probe_scores(
+            proto, probe, weight=0.5, probe_mode="calibrated_blend", label_mode="multi_label"
+        )
+        self.assertTrue(torch.allclose(ml_cal, 0.5 * proto.float() + 0.5 * probe.float(), atol=1e-2))
+
+        ml_gate = blend_proto_and_probe_scores(
+            proto, probe, weight=0.5, probe_mode="gate", label_mode="multi_label"
+        )
+        self.assertEqual(ml_gate.dtype, torch.float32)
+        self.assertTrue(torch.all((ml_gate >= 0.0) & (ml_gate <= 1.0)).item())
+
+        # Boundary C=1 and N=0.
+        c1 = blend_proto_and_probe_scores(
+            torch.tensor([[0.7]]), torch.tensor([[0.9]]), weight=0.5, probe_mode="calibrated_blend"
+        )
+        self.assertEqual(c1.shape, (1, 1))
+        self.assertAlmostEqual(float(c1[0, 0].item()), 0.8, places=5)
+
+        n0 = blend_proto_and_probe_scores(
+            torch.empty((0, 3), dtype=torch.float16),
+            torch.empty((0, 3), dtype=torch.float32),
+            weight=0.5,
+        )
+        self.assertEqual(n0.shape, (0, 3))
+        self.assertEqual(n0.dtype, torch.float32)
+
+        with self.assertRaises(ValueError):
+            blend_proto_and_probe_scores(proto, probe[:, :2], weight=0.5)
+        with self.assertRaises(ValueError):
+            blend_proto_and_probe_scores(proto, probe, weight=1.5)
+        with self.assertRaises(ValueError):
+            blend_proto_and_probe_scores(proto, probe, weight=0.5, probe_mode="unknown")  # type: ignore[arg-type]
+
+    def test_estimate_backbone_weights_loo_k1_and_edges(self) -> None:
+        # M=1 returns [1.0].
+        single = estimate_backbone_weights([torch.randn(6, 8)], [0, 1], [0, 1], num_classes=2)
+        self.assertEqual(single, [1.0])
+
+        # Branch 1: k >= 2 (LOO). Backbone 0 is cleanly separated; backbone 1 is noisy/overlapping.
+        good_emb = torch.tensor(
+            [
+                [1.0, 0.0, 0.0],
+                [0.98, 0.2, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.2, 0.98, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.2, 0.98],
+            ],
+            dtype=torch.float16,
+        )
+        bad_emb = torch.tensor(
+            [
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            dtype=torch.bfloat16,
+        )
+        w_loo = estimate_backbone_weights(
+            [good_emb, bad_emb],
+            labeled_indices=[0, 1, 2, 3, 4, 5],
+            labeled_targets=[0, 0, 1, 1, 2, 2],
+            num_classes=3,
+            temperature=0.15,
+            min_weight_floor=0.20,
+        )
+        self.assertEqual(len(w_loo), 2)
+        self.assertAlmostEqual(sum(w_loo), 1.0, places=5)
+        self.assertGreater(w_loo[0], w_loo[1])
+        self.assertGreaterEqual(w_loo[1], 0.10 - 1e-6)
+
+        # Branch 2: k=1 with unlabeled pool (>512 samples for deterministic subsampling).
+        torch.manual_seed(42)
+        pool_good = torch.cat(
+            [
+                torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
+                torch.cat([torch.ones(300, 1), torch.zeros(300, 1)], dim=-1) + 0.05 * torch.randn(300, 2),
+                torch.cat([torch.zeros(300, 1), torch.ones(300, 1)], dim=-1) + 0.05 * torch.randn(300, 2),
+            ],
+            dim=0,
+        )
+        pool_collapsed = torch.ones(602, 2) + 0.01 * torch.randn(602, 2)
+        unlabeled = list(range(2, 602))
+        w_k1_a = estimate_backbone_weights(
+            [pool_good, pool_collapsed],
+            labeled_indices=[0, 1],
+            labeled_targets=[0, 1],
+            num_classes=2,
+            unlabeled_indices=unlabeled,
+        )
+        w_k1_b = estimate_backbone_weights(
+            [pool_good, pool_collapsed],
+            labeled_indices=[0, 1],
+            labeled_targets=[0, 1],
+            num_classes=2,
+            unlabeled_indices=unlabeled,
+        )
+        self.assertEqual(w_k1_a, w_k1_b)
+        self.assertAlmostEqual(sum(w_k1_a), 1.0, places=5)
+        self.assertGreater(w_k1_a[0], w_k1_a[1])
+
+        # k=1 without unlabeled_indices (falls back to centroids).
+        w_k1_no_pool = estimate_backbone_weights(
+            [pool_good[:2], pool_collapsed[:2]],
+            labeled_indices=[0, 1],
+            labeled_targets=[0, 1],
+            num_classes=2,
+        )
+        self.assertAlmostEqual(sum(w_k1_no_pool), 1.0, places=5)
+        self.assertGreater(w_k1_no_pool[0], w_k1_no_pool[1])
+
+        # Edge cases: empty labeled or single present class -> uniform.
+        self.assertEqual(
+            estimate_backbone_weights([good_emb, bad_emb], [], [], num_classes=3),
+            [0.5, 0.5],
+        )
+        self.assertEqual(
+            estimate_backbone_weights([good_emb, bad_emb], [0, 1], [0, 0], num_classes=3),
+            [0.5, 0.5],
+        )
+
+    def test_fuse_ensemble_scores_default_temp_and_calibrate_confidence(self) -> None:
+        s1 = torch.tensor([[0.90, 0.10, 0.05], [0.85, 0.10, 0.05]], dtype=torch.float16)
+        s2 = torch.tensor([[0.85, 0.15, 0.00], [0.05, 0.10, 0.85]], dtype=torch.float32)
+
+        fused_uncal, agree_uncal = fuse_ensemble_scores([s1, s2])
+        fused_cal, agree_cal = fuse_ensemble_scores([s1, s2], calibrate_confidence=True)
+
+        self.assertTrue(torch.equal(agree_uncal, agree_cal))
+        self.assertEqual(fused_cal.dtype, torch.float32)
+        self.assertTrue(torch.all((fused_cal >= 0.0) & (fused_cal <= 1.0)).item())
+        # Disagreeing sample (index 1, agreement=0.5) should have strictly lower top confidence when calibrated.
+        self.assertLess(
+            float(fused_cal[1].max().item()),
+            float(fused_uncal[1].max().item()),
+        )
+        # Agreeing sample (index 0) retains higher confidence than disagreeing sample (index 1).
+        self.assertGreater(
+            float(fused_cal[0].max().item()),
+            float(fused_cal[1].max().item()),
+        )
 
 
 if __name__ == "__main__":
