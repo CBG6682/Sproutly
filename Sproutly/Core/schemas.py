@@ -218,6 +218,7 @@ class BloomConfig:
     max_low_yield_rounds: int = 2
     probe_refit_min_growth: float = 0.10
     adaptive_zero_shot_prior: bool = True
+    multilabel_cold_start_soft_rollback_max_err: float = 0.60
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.tau_min <= self.tau_sim <= self.tau_max <= 1.0):
@@ -318,6 +319,8 @@ class BloomConfig:
             raise ValueError("max_low_yield_rounds must be >= 0.")
         if not (0.0 <= float(self.probe_refit_min_growth) <= 1.0):
             raise ValueError("probe_refit_min_growth must be in [0.0, 1.0].")
+        if not (0.0 <= float(self.multilabel_cold_start_soft_rollback_max_err) <= 1.0):
+            raise ValueError("multilabel_cold_start_soft_rollback_max_err must be in [0.0, 1.0].")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -55,3 +55,4 @@ multilabel_probe_weight_max: 0.80
 max_low_yield_rounds: 2
 probe_refit_min_growth: 0.10
 adaptive_zero_shot_prior: true
+multilabel_cold_start_soft_rollback_max_err: 0.60

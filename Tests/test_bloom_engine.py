@@ -2323,9 +2323,9 @@ class TestBloomEngine(unittest.TestCase):
             consecutive_low_yield_rounds=1,
         )
         self.assertTrue(res_rb["rolled_back"])
-        self.assertEqual(res_rb["consecutive_low_yield_rounds"], 2)
-        self.assertTrue(res_rb["should_stop"])
-        self.assertEqual(res_rb["stop_reason"], "low_yield_convergence")
+        self.assertEqual(res_rb["consecutive_low_yield_rounds"], 1)
+        self.assertFalse(res_rb["should_stop"])
+        self.assertIsNone(res_rb["stop_reason"])
 
     def test_probe_cadence_cache_skips_small_clean_growth_on_large_pool(self) -> None:
         embs, sids, gt, seeds = _make_clustered_embeddings(
@@ -2611,6 +2611,169 @@ class TestBloomEngine(unittest.TestCase):
         )
         self.assertTrue(res["rolled_back"])
         self.assertEqual(res["new_accepted"], 0)
+
+    def test_post_cold_start_cluster_soft_rollback_unlocks_two_of_six(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=20, dim=8, noise=0.02, seed=62
+        )
+        cfg = BloomConfig(
+            tau_sim=0.60,
+            eps=0.15,
+            rollback_mode="cluster_soft",
+            min_cluster_size=2,
+            use_secondary_probe=False,
+            adaptive_audit_budget=False,
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+
+        # Mark 4 seeds + 18 auto samples -> cur_cov = 22/40 = 0.55 >= 0.50 (post-cold-start).
+        assigns: dict[str, LabelAssignment] = {}
+        auto_left = {"class_0": 9, "class_1": 9}
+        for sid in sids:
+            if sid in seeds:
+                assigns[sid] = LabelAssignment(sid, gt[sid], "seed", 0, 1.0, "seed")
+            elif auto_left[gt[sid][0]] > 0:
+                auto_left[gt[sid][0]] -= 1
+                assigns[sid] = LabelAssignment(sid, gt[sid], "auto", 1, 0.9, "auto")
+            else:
+                assigns[sid] = LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+
+        class _TwoOfSixAuditor:
+            sample_size = 6
+
+            def audit(
+                self, proposed: list[LabelAssignment], round_idx: int = 1
+            ) -> tuple[list[LabelAssignment], float]:
+                c0_items = [item for item in proposed if item.labels == ["class_0"]][:4]
+                c1_items = [item for item in proposed if item.labels == ["class_1"]][:2]
+                reviewed: list[LabelAssignment] = []
+                for item in c0_items:
+                    reviewed.append(LabelAssignment(item.sample_id, ["class_0"], "human", round_idx, 1.0, "reviewed"))
+                for item in c1_items:
+                    reviewed.append(LabelAssignment(item.sample_id, ["class_0"], "human", round_idx, 1.0, "reviewed"))
+                return reviewed, 2.0 / 6.0
+
+        res = engine.step_round(
+            round_idx=2,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assigns,
+            current_tau_sim=0.60,
+            auditor=_TwoOfSixAuditor(),  # type: ignore[arg-type]
+            total_auto_accepted=18,
+        )
+        self.assertFalse(res["rolled_back"])
+        self.assertGreater(res["new_accepted"], 0)
+
+    def test_multilabel_cold_start_soft_rollback_allows_half_error(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=12, dim=8, noise=0.02, seed=63
+        )
+        cfg = BloomConfig(
+            tau_sim=0.60,
+            eps=0.15,
+            cold_start_soft_rollback_max_err=0.40,
+            multilabel_cold_start_soft_rollback_max_err=0.60,
+            rollback_mode="cluster_soft",
+            min_cluster_size=2,
+            use_secondary_probe=False,
+            adaptive_audit_budget=False,
+        )
+        engine = BloomEngine(cfg, label_mode=LabelMode.MULTI_LABEL)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+
+        assigns: dict[str, LabelAssignment] = {
+            sid: (
+                LabelAssignment(sid, gt[sid], "seed", 0, 1.0, "seed")
+                if sid in seeds
+                else LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+            )
+            for sid in sids
+        }
+
+        class _HalfErrorAuditor:
+            sample_size = 4
+
+            def audit(
+                self, proposed: list[LabelAssignment], round_idx: int = 1
+            ) -> tuple[list[LabelAssignment], float]:
+                c0_items = [item for item in proposed if item.labels == ["class_0"]][:2]
+                c1_items = [item for item in proposed if item.labels == ["class_1"]][:2]
+                reviewed: list[LabelAssignment] = []
+                for item in c0_items:
+                    reviewed.append(LabelAssignment(item.sample_id, ["class_0"], "human", round_idx, 1.0, "reviewed"))
+                for item in c1_items:
+                    reviewed.append(LabelAssignment(item.sample_id, ["class_0"], "human", round_idx, 1.0, "reviewed"))
+                return reviewed, 0.50
+
+        res = engine.step_round(
+            round_idx=1,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assigns,
+            current_tau_sim=0.60,
+            auditor=_HalfErrorAuditor(),  # type: ignore[arg-type]
+            total_auto_accepted=0,
+        )
+        self.assertFalse(res["rolled_back"])
+        self.assertGreater(res["new_accepted"], 0)
+
+    def test_hard_rollback_at_mid_coverage_does_not_increment_low_yield(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=10, dim=8, noise=0.02, seed=64
+        )
+        cfg = BloomConfig(
+            tau_sim=0.70,
+            tau_min=0.30,
+            tau_step_down=0.05,
+            delta=0.10,
+            max_low_yield_rounds=2,
+            max_consecutive_rollbacks=3,
+            min_cluster_size=2,
+            use_secondary_probe=False,
+            rollback_mode="round",
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+
+        # Mark 4 seeds + 8 auto samples -> cur_cov = 12/20 = 0.60 < 0.75.
+        assigns: dict[str, LabelAssignment] = {}
+        bad_gt = dict(gt)
+        auto_left = 8
+        for sid in sids:
+            if sid in seeds:
+                assigns[sid] = LabelAssignment(sid, gt[sid], "seed", 0, 1.0, "seed")
+            elif auto_left > 0:
+                auto_left -= 1
+                assigns[sid] = LabelAssignment(sid, gt[sid], "auto", 1, 0.9, "auto")
+            else:
+                assigns[sid] = LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+                other_cls = "class_1" if gt[sid][0] == "class_0" else "class_0"
+                bad_gt[sid] = [other_cls]
+
+        auditor = OracleAuditor(bad_gt, sample_size=4, seed=64)
+        res = engine.step_round(
+            round_idx=2,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assigns,
+            current_tau_sim=0.70,
+            auditor=auditor,
+            total_auto_accepted=8,
+            consecutive_rollbacks=0,
+            consecutive_low_yield_rounds=1,
+        )
+        self.assertTrue(res["rolled_back"])
+        self.assertEqual(res["consecutive_low_yield_rounds"], 1)
+        self.assertFalse(res["should_stop"])
+        self.assertIsNone(res["stop_reason"])
 
 
 if __name__ == "__main__":

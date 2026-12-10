@@ -835,6 +835,7 @@ def test_bloom_config_p0_p2_fields_yaml_and_validation() -> None:
     assert cfg.max_low_yield_rounds == 2
     assert abs(cfg.probe_refit_min_growth - 0.10) < 1e-9
     assert cfg.adaptive_zero_shot_prior is True
+    assert abs(cfg.multilabel_cold_start_soft_rollback_max_err - 0.60) < 1e-9
 
     _assert_raises(ValueError, BloomConfig, multilabel_audit_metric="hamming")
     _assert_raises(ValueError, BloomConfig, multilabel_rho=-0.01)
@@ -844,6 +845,8 @@ def test_bloom_config_p0_p2_fields_yaml_and_validation() -> None:
     _assert_raises(ValueError, BloomConfig, max_low_yield_rounds=-1)
     _assert_raises(ValueError, BloomConfig, probe_refit_min_growth=-0.01)
     _assert_raises(ValueError, BloomConfig, probe_refit_min_growth=1.01)
+    _assert_raises(ValueError, BloomConfig, multilabel_cold_start_soft_rollback_max_err=-0.01)
+    _assert_raises(ValueError, BloomConfig, multilabel_cold_start_soft_rollback_max_err=1.01)
 
     valid_custom = BloomConfig(
         multilabel_audit_metric="f1",
@@ -868,6 +871,7 @@ def test_bloom_config_p0_p2_fields_yaml_and_validation() -> None:
         assert bloom_yaml.max_low_yield_rounds == 2
         assert abs(bloom_yaml.probe_refit_min_growth - 0.10) < 1e-9
         assert bloom_yaml.adaptive_zero_shot_prior is True
+        assert abs(bloom_yaml.multilabel_cold_start_soft_rollback_max_err - 0.60) < 1e-9
 
 
 def _run_all() -> None:

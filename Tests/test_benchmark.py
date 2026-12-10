@@ -2088,6 +2088,26 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertEqual(ortho_chosen, ["c0"])
         self.assertAlmostEqual(ortho_conf, 0.95, places=5)
 
+    def test_select_multilabel_from_scores_skewed_peak_and_flat_row(self) -> None:
+        # 17-class skewed CLIP scores must select 3-5 top classes rather than collapsing to 1.
+        classes_17 = [f"c{i}" for i in range(17)]
+        skewed_row = torch.tensor(
+            [0.19] * 12 + [0.23, 0.24, 0.245, 0.25, 0.29],
+            dtype=torch.float32,
+        )
+        chosen, conf = select_multilabel_from_scores(skewed_row, classes_17)
+        self.assertGreaterEqual(len(chosen), 3)
+        self.assertLessEqual(len(chosen), 5)
+        self.assertEqual(chosen, ["c13", "c14", "c15", "c16"])
+        self.assertAlmostEqual(conf, 0.29, places=5)
+
+        # Flat equal-score row must safely fall back to single argmax class.
+        flat_classes = [f"c{i}" for i in range(10)]
+        flat_row = torch.full((10,), 0.25, dtype=torch.float32)
+        flat_chosen, flat_conf = select_multilabel_from_scores(flat_row, flat_classes)
+        self.assertEqual(flat_chosen, ["c0"])
+        self.assertAlmostEqual(flat_conf, 0.25, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1562,7 +1562,7 @@ class BloomEngine:
                 session_store.log_round(summary, session_id=session_id)
             next_low_yield = (
                 consecutive_low_yield_rounds + 1
-                if (total_auto_accepted > 0 and summary.coverage >= 0.50)
+                if (total_auto_accepted > 0 and summary.coverage >= 0.75)
                 else consecutive_low_yield_rounds
             )
             should_stop = not can_lower
@@ -1771,15 +1771,27 @@ class BloomEngine:
                 if item.sample_id in proposed_map
             }
             audited_clean_cids = audited_cids - bad_cids
+            is_cold_start = total_auto_accepted == 0 or cur_cov < 0.50
+            if is_cold_start:
+                max_soft_err = (
+                    float(getattr(self.config, "multilabel_cold_start_soft_rollback_max_err", 0.60))
+                    if self.label_mode == LabelMode.MULTI_LABEL
+                    else float(getattr(self.config, "cold_start_soft_rollback_max_err", 0.40))
+                )
+            else:
+                max_soft_err = min(0.5, max(0.40, float(self.config.eps) * 2.5))
+
+            if self.label_mode == LabelMode.MULTI_LABEL and is_cold_start:
+                high_err_guard_thr = min(
+                    0.55,
+                    float(getattr(self.config, "multilabel_cold_start_soft_rollback_max_err", 0.60)) - 0.05,
+                )
+            else:
+                high_err_guard_thr = min(0.5, max(0.35, float(self.config.eps) * 2.5))
+
             large_high_err_commit = (
                 len(proposed_assignments) / max(1, n_total) >= 0.30
-                and audit_error_rate > min(0.5, self.config.eps * 2.0)
-            )
-
-            max_soft_err = (
-                float(getattr(self.config, "cold_start_soft_rollback_max_err", 0.40))
-                if (total_auto_accepted == 0 or cur_cov < 0.50)
-                else min(0.5, self.config.eps * 2.0)
+                and audit_error_rate > high_err_guard_thr
             )
             if (
                 rollback_mode == "cluster_soft"
@@ -1876,7 +1888,7 @@ class BloomEngine:
                 new_ratio = accepted_count / max(1, n_total)
                 next_low_yield = (
                     consecutive_low_yield_rounds + 1
-                    if (total_auto_accepted > 0 and summary.coverage >= 0.50 and new_ratio < self.config.delta)
+                    if (total_auto_accepted > 0 and summary.coverage >= 0.75 and new_ratio < self.config.delta)
                     else 0
                 )
                 should_stop = not remaining_pool
@@ -1958,16 +1970,8 @@ class BloomEngine:
             )
             if session_store is not None:
                 session_store.log_round(summary, session_id=session_id)
-            next_low_yield = (
-                consecutive_low_yield_rounds + 1
-                if (total_auto_accepted > 0 and summary.coverage >= 0.50)
-                else consecutive_low_yield_rounds
-            )
+            next_low_yield = consecutive_low_yield_rounds
             stop_reason_hard: str | None = "max_consecutive_rollbacks" if should_stop else None
-            max_low_yield = int(getattr(self.config, "max_low_yield_rounds", 2))
-            if not should_stop and max_low_yield > 0 and next_low_yield >= max_low_yield:
-                should_stop = True
-                stop_reason_hard = "low_yield_convergence"
             return {
                 "summary": summary,
                 "assignments": work_assignments,
@@ -2052,7 +2056,7 @@ class BloomEngine:
         new_ratio = accepted_count / max(1, n_total)
         can_lower_more = tau_sim > float(self.config.tau_min) and next_tau_sim < tau_sim
         max_low_yield = int(getattr(self.config, "max_low_yield_rounds", 2))
-        if total_auto_accepted > 0 and summary.coverage >= 0.50 and new_ratio < self.config.delta:
+        if total_auto_accepted > 0 and summary.coverage >= 0.75 and new_ratio < self.config.delta:
             next_low_yield = consecutive_low_yield_rounds + 1
         else:
             next_low_yield = 0

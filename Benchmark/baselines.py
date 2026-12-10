@@ -177,17 +177,29 @@ def select_multilabel_from_scores(
     *,
     floor: float = 0.20,
     peak_ratio: float = 0.75,
+    z_scale: float = 0.75,
 ) -> tuple[list[str], float]:
-    """Select multi-label classes from cosine similarity row using a calibrated threshold."""
+    """Select multi-label classes from 1D similarity scores [C] (cast to FP32)."""
     if not classes:
         return [], 0.0
-    row_max = float(row.max().item())
-    row_min = float(row.min().item())
-    rel_threshold = row_min + float(peak_ratio) * (row_max - row_min)
-    threshold = max(float(floor), float(peak_ratio) * row_max, rel_threshold)
-    chosen = [classes[c] for c in range(len(classes)) if float(row[c].item()) >= threshold]
+    row_fp32 = row.detach().float()
+    row_max = float(row_fp32.max().item())
+    if row_fp32.numel() >= 3:
+        row_mean = float(row_fp32.mean().item())
+        row_std = float(row_fp32.std(unbiased=False).item())
+        stat_threshold = (
+            row_mean + float(z_scale) * row_std if row_std > 1e-6 else row_max + 1e-6
+        )
+    else:
+        stat_threshold = float(peak_ratio) * row_max
+    threshold = max(float(floor), float(peak_ratio) * row_max, stat_threshold)
+    chosen = [
+        classes[c]
+        for c in range(len(classes))
+        if float(row_fp32[c].item()) >= threshold
+    ]
     if not chosen:
-        chosen = [classes[int(row.argmax().item())]]
+        chosen = [classes[int(row_fp32.argmax().item())]]
     conf = max(0.0, min(1.0, row_max))
     return chosen, conf
 
