@@ -1,0 +1,15 @@
+{
+  "train_latency_ms": 32.048001799989834,
+  "train_throughput_samples_per_sec": 124.81277381859323,
+  "train_peak_vram_mb": 604.8818359375,
+  "infer_latency_ms": 6.8615230999967025,
+  "infer_throughput_samples_per_sec": 582.9609463825783,
+  "infer_peak_vram_mb": 465.12646484375,
+  "latency_ms": 6.8615230999967025,
+  "throughput_samples_per_sec": 582.9609463825783,
+  "peak_vram_mb": 604.8818359375,
+  "probe_train_latency_ms": 76.5936870002406,
+  "ensemble_infer_peak_vram_mb": 1691.75,
+  "clip_infer_peak_vram_mb": 1691.75,
+  "zero_shot_infer_peak_vram_mb": 1691.75
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 140" width="900" height="140" role="img" aria-label="Sproutly">
+  <title>Sproutly</title>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1800" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E91E63"/>
+      <stop offset="0.25" stop-color="#7C4DFF"/>
+      <stop offset="0.5" stop-color="#E91E63"/>
+      <stop offset="0.75" stop-color="#7C4DFF"/>
+      <stop offset="1" stop-color="#E91E63"/>
+    </linearGradient>
+    <mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="900" height="140">
+      <text x="450" y="101" text-anchor="middle" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif" font-size="88" font-weight="800" fill="#fff">Sproutly</text>
+    </mask>
+    <style>
+      .sweep { animation: sweep 6s linear infinite; }
+      @keyframes sweep { to { transform: translateX(-900px); } }
+      @media (prefers-reduced-motion: reduce) { .sweep { animation: none; } }
+    </style>
+  </defs>
+  <g mask="url(#m)">
+    <rect class="sweep" x="0" y="0" width="1800" height="140" fill="url(#g)"/>
+  </g>
+</svg>
