@@ -24,6 +24,7 @@ from Benchmark.baselines import (
     BaselineRunner,
     _label_spreading_probs,
     sample_k_seeds,
+    select_multilabel_from_scores,
 )
 from Benchmark.run_benchmark import (
     REAL_DATASET_SPECS,
@@ -2067,6 +2068,25 @@ class BenchmarkSuiteTests(unittest.TestCase):
             self.assertIsNotNone(ablation_plot)
             self.assertTrue(Path(str(ablation_plot)).exists())
             self.assertEqual(Path(str(ablation_plot)).name, "ablation_summary.png")
+
+    def test_select_multilabel_from_scores_compressed_clip_span(self) -> None:
+        # Compressed CLIP cosine range [0.19..0.29] must only select top-span labels.
+        classes = [f"c{i}" for i in range(10)]
+        compressed_row = torch.tensor(
+            [0.19, 0.20, 0.21, 0.22, 0.23, 0.24, 0.25, 0.27, 0.28, 0.29],
+            dtype=torch.float32,
+        )
+        chosen, conf = select_multilabel_from_scores(compressed_row, classes)
+        self.assertLessEqual(len(chosen), 4)
+        self.assertEqual(chosen, ["c7", "c8", "c9"])
+        self.assertAlmostEqual(conf, 0.29, places=5)
+
+        # Orthogonal scores must preserve single dominant label selection.
+        ortho_classes = ["c0", "c1", "c2", "c3"]
+        ortho_row = torch.tensor([0.95, 0.20, 0.15, 0.10], dtype=torch.float32)
+        ortho_chosen, ortho_conf = select_multilabel_from_scores(ortho_row, ortho_classes)
+        self.assertEqual(ortho_chosen, ["c0"])
+        self.assertAlmostEqual(ortho_conf, 0.95, places=5)
 
 
 if __name__ == "__main__":

@@ -205,7 +205,7 @@ class BloomConfig:
     adaptive_audit_budget: bool = True
     audit_max_total_queries: int | None = None
     max_probe_train_samples: int = 4000
-    cold_start_soft_rollback_max_err: float = 0.60
+    cold_start_soft_rollback_max_err: float = 0.40
     rollback_mode: Literal["round", "cluster_soft"] = "cluster_soft"
     adaptive_cluster_size: bool = True
     high_conf_bypass: bool = True

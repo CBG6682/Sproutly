@@ -247,7 +247,7 @@ class TestPrototypeBankAndClusterer(unittest.TestCase):
 
         probe = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, seed=42)
         self.assertEqual(probe.max_iter, 200)
-        self.assertAlmostEqual(probe.tol, 1e-3)
+        self.assertAlmostEqual(probe.tol, 1e-4)
         self.assertTrue(probe.fit(embs, labels, classes))
         if probe._backend == "sklearn" and probe._sklearn_models is not None:
             n_iter = getattr(probe._sklearn_models, "n_iter_", None)
@@ -2495,6 +2495,122 @@ class TestBloomEngine(unittest.TestCase):
         )
         self.assertFalse(res["rolled_back"])
         self.assertGreater(res["new_accepted"], 0)
+
+    def test_secondary_linear_probe_77_classes_anisotropic_converges(self) -> None:
+        torch.manual_seed(77)
+        n_classes = 77
+        per_class = 3
+        dim = 384
+        common_dir = torch.ones((1, dim), dtype=torch.float32) * 0.5
+        class_centers = torch.randn(n_classes, dim) * 0.15 + common_dir
+
+        emb_list: list[torch.Tensor] = []
+        sample_labels: list[list[str]] = []
+        classes = [f"intent_{i}" for i in range(n_classes)]
+        for c_idx, cls_name in enumerate(classes):
+            for _ in range(per_class):
+                vec = class_centers[c_idx] + torch.randn(dim) * 0.02
+                emb_list.append(vec)
+                sample_labels.append([cls_name])
+
+        embs = l2_normalize_fp32(torch.stack(emb_list, dim=0))
+        probe = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, seed=42)
+        fitted = probe.fit(embs, sample_labels, classes)
+        self.assertTrue(fitted)
+        self.assertEqual(probe._backend, "sklearn_single")
+        self.assertGreater(int(np.max(probe._sklearn_models.n_iter_)), 0)
+
+        probs = probe.predict_proba(embs)
+        self.assertIsNotNone(probs)
+        assert probs is not None
+        preds = probs.argmax(dim=1)
+        targets = torch.tensor([i for i in range(n_classes) for _ in range(per_class)], dtype=torch.int64)
+        acc = float((preds == targets).float().mean().item())
+        self.assertGreaterEqual(acc, 0.90)
+
+    def test_clusterer_minibatch_kmeans_n_init_by_cluster_count(self) -> None:
+        from sklearn.cluster import MiniBatchKMeans as RealMiniBatchKMeans
+
+        mb_kwargs_seen: list[dict[str, object]] = []
+
+        def _spy_minibatch(*args: object, **kwargs: object) -> RealMiniBatchKMeans:
+            mb_kwargs_seen.append(dict(kwargs))
+            return RealMiniBatchKMeans(*args, **kwargs)  # type: ignore[arg-type]
+
+        emb = l2_normalize_fp32(torch.randn(600, 128))
+        clusterer = BloomClusterer(min_cluster_size=2, backend="kmeans", seed=55)
+        with patch("sklearn.cluster.MiniBatchKMeans", side_effect=_spy_minibatch):
+            clusterer._cluster_embeddings(emb, num_classes=8)
+            clusterer._cluster_embeddings(emb, num_classes=12)
+
+        self.assertEqual(len(mb_kwargs_seen), 2)
+        self.assertEqual(mb_kwargs_seen[0]["n_clusters"], 16)
+        self.assertEqual(mb_kwargs_seen[0]["n_init"], 3)
+        self.assertEqual(mb_kwargs_seen[1]["n_clusters"], 24)
+        self.assertEqual(mb_kwargs_seen[1]["n_init"], 1)
+
+    def test_clusterer_adaptive_cluster_size_false_caps_at_num_classes(self) -> None:
+        torch.manual_seed(11)
+        emb = l2_normalize_fp32(torch.randn(60, 16))
+        clusterer = BloomClusterer(min_cluster_size=2, backend="kmeans", seed=11)
+        cids_false = clusterer._cluster_embeddings(emb, num_classes=6, adaptive_cluster_size=False)
+        cids_true = clusterer._cluster_embeddings(emb, num_classes=6, adaptive_cluster_size=True)
+        self.assertLessEqual(int(torch.unique(cids_false).numel()), 6)
+        self.assertGreater(int(torch.unique(cids_true).numel()), 6)
+
+    def test_large_high_err_soft_rollback_blocked_without_audited_clean_cluster(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=20, dim=8, noise=0.02, seed=61
+        )
+        cfg = BloomConfig(
+            tau_sim=0.60,
+            eps=0.15,
+            cold_start_soft_rollback_max_err=0.40,
+            rollback_mode="cluster_soft",
+            min_cluster_size=2,
+            use_secondary_probe=False,
+            adaptive_audit_budget=False,
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+
+        assigns: dict[str, LabelAssignment] = {
+            sid: (
+                LabelAssignment(sid, gt[sid], "seed", 0, 1.0, "seed")
+                if sid in seeds
+                else LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+            )
+            for sid in sids
+        }
+
+        class _SingleClusterFaultAuditor:
+            sample_size = 5
+
+            def audit(
+                self, proposed: list[LabelAssignment], round_idx: int = 1
+            ) -> tuple[list[LabelAssignment], float]:
+                # Audit only samples from class_1: 2 wrong, 3 right -> err = 0.40,
+                # so audited_clean_cids is empty while class_0 remains un-audited.
+                c1_items = [item for item in proposed if item.labels == ["class_1"]][:5]
+                reviewed: list[LabelAssignment] = []
+                for idx, item in enumerate(c1_items):
+                    lbl = ["class_0"] if idx < 2 else ["class_1"]
+                    reviewed.append(LabelAssignment(item.sample_id, lbl, "human", round_idx, 1.0, "reviewed"))
+                return reviewed, 0.40
+
+        res = engine.step_round(
+            round_idx=1,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assigns,
+            current_tau_sim=0.60,
+            auditor=_SingleClusterFaultAuditor(),  # type: ignore[arg-type]
+            total_auto_accepted=0,
+        )
+        self.assertTrue(res["rolled_back"])
+        self.assertEqual(res["new_accepted"], 0)
 
 
 if __name__ == "__main__":

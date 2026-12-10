@@ -301,7 +301,7 @@ class SecondaryLinearProbe:
         seed: int = 42,
         max_iter: int = 200,
         l2_reg: float = 0.5,
-        tol: float = 1e-3,
+        tol: float = 1e-4,
         max_train_samples: int = 4000,
     ) -> None:
         self.label_mode = LabelMode(label_mode)
@@ -459,9 +459,22 @@ class SecondaryLinearProbe:
             from sklearn.linear_model import LogisticRegression
 
             c_val = 1.0 / max(float(self.l2_reg), 1e-6)
-            clf = LogisticRegression(C=c_val, max_iter=self.max_iter, tol=self.tol, random_state=self.seed)
+            eff_tol = min(float(self.tol), 1e-4)
+            if n_classes > 20:
+                eff_tol = max(1e-5, min(eff_tol, 1e-4 / (float(n_classes) / 20.0)))
+            x_np = x_train.detach().cpu().numpy()
+            y_np = y_train.detach().cpu().numpy()
             w_np = sample_weights.detach().cpu().numpy() if sample_weights is not None else None
-            clf.fit(x_train.detach().cpu().numpy(), y_train.detach().cpu().numpy(), sample_weight=w_np)
+            clf = LogisticRegression(C=c_val, max_iter=self.max_iter, tol=eff_tol, random_state=self.seed)
+            clf.fit(x_np, y_np, sample_weight=w_np)
+            if hasattr(clf, "n_iter_") and int(np.max(clf.n_iter_)) == 0:
+                clf = LogisticRegression(
+                    C=c_val,
+                    max_iter=self.max_iter,
+                    tol=min(eff_tol * 0.1, 1e-5),
+                    random_state=self.seed,
+                )
+                clf.fit(x_np, y_np, sample_weight=w_np)
             self._sklearn_models = clf
             self._backend = "sklearn_single"
             self._is_fitted = True
@@ -508,8 +521,17 @@ class SecondaryLinearProbe:
                 if len(uniq) < 2:
                     self._constant_probs[c] = float(uniq[0])
                 else:
-                    clf = LogisticRegression(C=c_val, max_iter=self.max_iter, tol=self.tol, random_state=self.seed)
+                    eff_tol = min(float(self.tol), 1e-4)
+                    clf = LogisticRegression(C=c_val, max_iter=self.max_iter, tol=eff_tol, random_state=self.seed)
                     clf.fit(x_np, col, sample_weight=w_np)
+                    if hasattr(clf, "n_iter_") and int(np.max(clf.n_iter_)) == 0:
+                        clf = LogisticRegression(
+                            C=c_val,
+                            max_iter=self.max_iter,
+                            tol=min(eff_tol * 0.1, 1e-5),
+                            random_state=self.seed,
+                        )
+                        clf.fit(x_np, col, sample_weight=w_np)
                     models[c] = clf
             self._sklearn_models = models
             self._backend = "sklearn_multi"
@@ -741,7 +763,7 @@ class BloomClusterer:
                 return torch.tensor(raw_ids, dtype=torch.int64, device=embeddings.device)
 
         min_k = 2 if (num_classes >= 2 and n_cand >= 2) else 1
-        max_k = max(2, num_classes * 2) if adaptive_cluster_size else max(2, num_classes * 2)
+        max_k = max(2, num_classes * 2) if adaptive_cluster_size else max(2, num_classes)
         n_clusters = min(
             n_cand,
             max(min_k, min(n_cand // min_size, max_k)),
@@ -751,7 +773,7 @@ class BloomClusterer:
             if n_cand > 500 or n_clusters > 20:
                 from sklearn.cluster import MiniBatchKMeans
 
-                eff_n_init = 1 if dim > 64 else 3
+                eff_n_init = 1 if (dim > 64 and n_clusters > 20) else 3
                 km = MiniBatchKMeans(
                     n_clusters=n_clusters,
                     n_init=eff_n_init,
@@ -1743,9 +1765,19 @@ class BloomEngine:
             }
             all_cids = {sid_to_cid.get(item.sample_id, -1) for item in proposed_assignments}
             clean_cids = all_cids - bad_cids
+            audited_cids = {
+                sid_to_cid.get(item.sample_id, -1)
+                for item in reviewed_list
+                if item.sample_id in proposed_map
+            }
+            audited_clean_cids = audited_cids - bad_cids
+            large_high_err_commit = (
+                len(proposed_assignments) / max(1, n_total) >= 0.30
+                and audit_error_rate > min(0.5, self.config.eps * 2.0)
+            )
 
             max_soft_err = (
-                float(getattr(self.config, "cold_start_soft_rollback_max_err", 0.60))
+                float(getattr(self.config, "cold_start_soft_rollback_max_err", 0.40))
                 if (total_auto_accepted == 0 or cur_cov < 0.50)
                 else min(0.5, self.config.eps * 2.0)
             )
@@ -1755,6 +1787,7 @@ class BloomEngine:
                 and len(all_cids) >= 2
                 and len(bad_cids) >= 1
                 and len(clean_cids) >= 1
+                and (not large_high_err_commit or len(audited_clean_cids) >= 1)
             ):
                 # Soft rollback: demote only offending clusters to review_queue and keep clean clusters.
                 kept_clean: list[LabelAssignment] = []

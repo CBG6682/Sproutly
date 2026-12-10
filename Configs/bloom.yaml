@@ -42,7 +42,7 @@ zero_shot_prior_weight: 0.35
 adaptive_audit_budget: true
 audit_max_total_queries: null
 max_probe_train_samples: 4000
-cold_start_soft_rollback_max_err: 0.60
+cold_start_soft_rollback_max_err: 0.40
 scoring_mode: "centroid_max"
 centroid_weight: 0.5
 cluster_backend: "auto"

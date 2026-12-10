@@ -607,7 +607,7 @@ def test_bloom_config_extended_fields_and_validation() -> None:
     assert default_cfg.adaptive_audit_budget is True
     assert default_cfg.audit_max_total_queries is None
     assert default_cfg.max_probe_train_samples == 4000
-    assert abs(default_cfg.cold_start_soft_rollback_max_err - 0.60) < 1e-9
+    assert abs(default_cfg.cold_start_soft_rollback_max_err - 0.40) < 1e-9
     assert default_cfg.rollback_mode == "cluster_soft"
     assert default_cfg.adaptive_cluster_size is True
     assert default_cfg.high_conf_bypass is True
@@ -700,7 +700,7 @@ def test_bloom_config_extended_fields_and_validation() -> None:
         assert bloom_yaml.adaptive_audit_budget is True
         assert bloom_yaml.audit_max_total_queries is None
         assert bloom_yaml.max_probe_train_samples == 4000
-        assert abs(bloom_yaml.cold_start_soft_rollback_max_err - 0.60) < 1e-9
+        assert abs(bloom_yaml.cold_start_soft_rollback_max_err - 0.40) < 1e-9
 
         models_yaml = repro_mod.load_yaml_config(repo_root / "Configs" / "models.yaml")
         assert "openai/clip-vit-base-patch16" in models_yaml["ensemble_defaults"]["vision"]

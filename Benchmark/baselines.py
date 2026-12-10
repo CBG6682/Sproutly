@@ -182,7 +182,9 @@ def select_multilabel_from_scores(
     if not classes:
         return [], 0.0
     row_max = float(row.max().item())
-    threshold = max(float(floor), float(peak_ratio) * row_max)
+    row_min = float(row.min().item())
+    rel_threshold = row_min + float(peak_ratio) * (row_max - row_min)
+    threshold = max(float(floor), float(peak_ratio) * row_max, rel_threshold)
     chosen = [classes[c] for c in range(len(classes)) if float(row[c].item()) >= threshold]
     if not chosen:
         chosen = [classes[int(row.argmax().item())]]
