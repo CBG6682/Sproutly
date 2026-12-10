@@ -246,7 +246,8 @@ class TestPrototypeBankAndClusterer(unittest.TestCase):
         embs = torch.cat(emb_list, dim=0)
 
         probe = SecondaryLinearProbe(label_mode=LabelMode.SINGLE_LABEL, seed=42)
-        self.assertAlmostEqual(probe.tol, 1e-4)
+        self.assertEqual(probe.max_iter, 200)
+        self.assertAlmostEqual(probe.tol, 1e-3)
         self.assertTrue(probe.fit(embs, labels, classes))
         if probe._backend == "sklearn" and probe._sklearn_models is not None:
             n_iter = getattr(probe._sklearn_models, "n_iter_", None)
@@ -2238,6 +2239,262 @@ class TestBloomEngine(unittest.TestCase):
         self.assertEqual(len(mb_kwargs_seen), 1)
         self.assertEqual(mb_kwargs_seen[0]["n_clusters"], 24)
         self.assertEqual(cids.shape, (120,))
+
+    def test_tail_early_stop_after_hard_rollback_and_zero_candidates(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=10, dim=8, noise=0.02, seed=51
+        )
+        cfg = BloomConfig(
+            tau_sim=0.70,
+            tau_min=0.30,
+            tau_step_down=0.05,
+            delta=0.10,
+            max_low_yield_rounds=2,
+            max_consecutive_rollbacks=3,
+            min_cluster_size=2,
+            use_secondary_probe=False,
+            rollback_mode="round",
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+
+        # Case 1: len(cand_local) == 0 at tail (coverage = 16/20 = 0.80 >= 0.50).
+        assigns_zero: dict[str, LabelAssignment] = {}
+        unknown_left = 4
+        for idx_s, sid in enumerate(sids):
+            if sid in seeds:
+                assigns_zero[sid] = LabelAssignment(sid, gt[sid], "seed", 0, 1.0, "seed")
+            elif unknown_left > 0:
+                unknown_left -= 1
+                embs[idx_s] = torch.tensor([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                assigns_zero[sid] = LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+            else:
+                assigns_zero[sid] = LabelAssignment(sid, gt[sid], "auto", 1, 0.9, "auto")
+
+        auditor = OracleAuditor(gt, sample_size=4, seed=51)
+        res_zero = engine.step_round(
+            round_idx=2,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assigns_zero,
+            current_tau_sim=0.70,
+            auditor=auditor,
+            total_auto_accepted=14,
+            consecutive_low_yield_rounds=1,
+        )
+        self.assertEqual(res_zero["new_accepted"], 0)
+        self.assertEqual(res_zero["consecutive_low_yield_rounds"], 2)
+        self.assertTrue(res_zero["should_stop"])
+        self.assertEqual(res_zero["stop_reason"], "low_yield_convergence")
+
+        # Case 2: hard-rollback at tail (coverage = 16/20 = 0.80 >= 0.50).
+        embs_rb, sids_rb, gt_rb, seeds_rb = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=10, dim=8, noise=0.02, seed=52
+        )
+        bank_rb = PrototypeBank(anchor_seeds=True)
+        bank_rb.init_anchors(embs_rb, sids_rb, seeds_rb)
+        assigns_rb: dict[str, LabelAssignment] = {}
+        bad_gt = dict(gt_rb)
+        unknown_rb = 4
+        for sid in sids_rb:
+            if sid in seeds_rb:
+                assigns_rb[sid] = LabelAssignment(sid, gt_rb[sid], "seed", 0, 1.0, "seed")
+            elif unknown_rb > 0:
+                unknown_rb -= 1
+                assigns_rb[sid] = LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+                other_cls = "class_1" if gt_rb[sid][0] == "class_0" else "class_0"
+                bad_gt[sid] = [other_cls]
+            else:
+                assigns_rb[sid] = LabelAssignment(sid, gt_rb[sid], "auto", 1, 0.9, "auto")
+
+        auditor_rb = OracleAuditor(bad_gt, sample_size=4, seed=52)
+        res_rb = engine.step_round(
+            round_idx=2,
+            embeddings=embs_rb,
+            sample_ids=sids_rb,
+            bank=bank_rb,
+            assignments=assigns_rb,
+            current_tau_sim=0.70,
+            auditor=auditor_rb,
+            total_auto_accepted=14,
+            consecutive_rollbacks=0,
+            consecutive_low_yield_rounds=1,
+        )
+        self.assertTrue(res_rb["rolled_back"])
+        self.assertEqual(res_rb["consecutive_low_yield_rounds"], 2)
+        self.assertTrue(res_rb["should_stop"])
+        self.assertEqual(res_rb["stop_reason"], "low_yield_convergence")
+
+    def test_probe_cadence_cache_skips_small_clean_growth_on_large_pool(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=3, samples_per_class=20, dim=10, noise=0.05, seed=53
+        )
+        cfg = BloomConfig(
+            use_secondary_probe=True,
+            probe_weight=0.30,
+            probe_refit_min_growth=0.20,
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+        assigns = {
+            sid: LabelAssignment(
+                sid,
+                list(seeds[sid]) if sid in seeds else [],
+                "seed" if sid in seeds else "init",
+                0,
+                1.0 if sid in seeds else 0.0,
+                "seed" if sid in seeds else "unknown",
+            )
+            for sid in sids
+        }
+        unlabeled = [i for i, sid in enumerate(sids) if sid not in seeds]
+        # Mark 24 samples as reviewed so n_clean = 6 seeds + 24 reviewed = 30.
+        for idx in unlabeled[:24]:
+            sid = sids[idx]
+            assigns[sid] = LabelAssignment(sid, gt[sid], "oracle_review", 1, 1.0, "reviewed")
+        labeled_30 = [
+            i for i, sid in enumerate(sids) if assigns[sid].status in ("seed", "auto", "reviewed")
+        ]
+
+        cache: dict[object, object] = {}
+        fit_calls = 0
+        orig_fit = SecondaryLinearProbe.fit
+
+        def _spy_fit(self_probe: SecondaryLinearProbe, *args: object, **kwargs: object) -> bool:
+            nonlocal fit_calls
+            fit_calls += 1
+            return orig_fit(self_probe, *args, **kwargs)  # type: ignore[arg-type]
+
+        with patch.object(SecondaryLinearProbe, "fit", _spy_fit):
+            p1, _ = engine._fit_or_get_probe(bank, embs, labeled_30, sids, assigns, probe_cache=cache)
+            self.assertEqual(fit_calls, 1)
+
+            # Add 2 reviewed samples -> abs(32 - 30) = 2 < floor(30 * 0.20) = 6 -> cache hit.
+            for idx in unlabeled[24:26]:
+                sid = sids[idx]
+                assigns[sid] = LabelAssignment(sid, gt[sid], "oracle_review", 2, 1.0, "reviewed")
+            labeled_32 = [
+                i for i, sid in enumerate(sids) if assigns[sid].status in ("seed", "auto", "reviewed")
+            ]
+            p2, _ = engine._fit_or_get_probe(bank, embs, labeled_32, sids, assigns, probe_cache=cache)
+            self.assertIs(p2, p1)
+            self.assertEqual(fit_calls, 1)
+
+            # Add 4 more reviewed samples -> abs(36 - 30) = 6 >= 6 -> refits.
+            for idx in unlabeled[26:30]:
+                sid = sids[idx]
+                assigns[sid] = LabelAssignment(sid, gt[sid], "oracle_review", 3, 1.0, "reviewed")
+            labeled_36 = [
+                i for i, sid in enumerate(sids) if assigns[sid].status in ("seed", "auto", "reviewed")
+            ]
+            p3, _ = engine._fit_or_get_probe(bank, embs, labeled_36, sids, assigns, probe_cache=cache)
+            self.assertIsNotNone(p3)
+            self.assertIsNot(p3, p1)
+            self.assertEqual(fit_calls, 2)
+
+    def test_filter_candidates_multilabel_sparse_dominant_label_fallback(self) -> None:
+        torch.manual_seed(54)
+        n_cand = 10
+        num_classes = 6
+        base = l2_normalize_fp32(torch.randn(1, 16))
+        embs = l2_normalize_fp32(base.repeat(n_cand, 1) + 0.01 * torch.randn(n_cand, 16))
+
+        # Sparse multi-label predictions: 4 samples have class 0 (0.40 < 0.50),
+        # 3 samples have class 1 (0.30), 3 samples have class 2 (0.30).
+        preds = torch.zeros((n_cand, num_classes), dtype=torch.bool)
+        preds[:4, 0] = True
+        preds[4:7, 1] = True
+        preds[7:, 2] = True
+        confs = torch.full((n_cand,), 0.80, dtype=torch.float32)
+
+        clusterer = BloomClusterer(min_cluster_size=10, rho=0.50, seed=54, backend="kmeans")
+        # Force single cluster via n_cand=10, min_cluster_size=10 -> n_cand >= min_cluster_size,
+        # and with _cluster_embeddings mocked to 1 cluster id=0.
+        with patch.object(clusterer, "_cluster_embeddings", return_value=torch.zeros(n_cand, dtype=torch.int64)):
+            res = clusterer.filter_candidates(
+                candidate_embeddings=embs,
+                candidate_preds=preds,
+                candidate_confidences=confs,
+                num_classes=num_classes,
+                high_conf_threshold=0.90,
+                label_mode=LabelMode.MULTI_LABEL,
+                high_conf_bypass=False,
+                multilabel_rho=0.35,
+            )
+
+        self.assertGreaterEqual(res.cluster_purities[0], 0.35)
+        self.assertEqual(int(res.accepted_mask.sum().item()), 4)
+        self.assertTrue(bool(res.accepted_mask[:4].all().item()))
+        self.assertTrue(bool(res.review_mask[4:].all().item()))
+
+    def test_clusterer_minibatch_kmeans_n_init_one_for_high_dim(self) -> None:
+        from sklearn.cluster import MiniBatchKMeans as RealMiniBatchKMeans
+
+        mb_kwargs_seen: list[dict[str, object]] = []
+
+        def _spy_minibatch(*args: object, **kwargs: object) -> RealMiniBatchKMeans:
+            mb_kwargs_seen.append(dict(kwargs))
+            return RealMiniBatchKMeans(*args, **kwargs)  # type: ignore[arg-type]
+
+        emb = l2_normalize_fp32(torch.randn(120, 128))
+        clusterer = BloomClusterer(min_cluster_size=2, backend="kmeans", seed=55)
+        with patch("sklearn.cluster.MiniBatchKMeans", side_effect=_spy_minibatch):
+            cids = clusterer._cluster_embeddings(emb, num_classes=12)
+
+        self.assertEqual(len(mb_kwargs_seen), 1)
+        self.assertEqual(mb_kwargs_seen[0]["n_init"], 1)
+        self.assertEqual(mb_kwargs_seen[0]["max_no_improvement"], 5)
+        self.assertEqual(cids.shape, (120,))
+
+    def test_cold_start_soft_rollback_preserved_below_half_coverage(self) -> None:
+        embs, sids, gt, seeds = _make_clustered_embeddings(
+            num_classes=2, samples_per_class=10, dim=8, noise=0.02, seed=56
+        )
+        cfg = BloomConfig(
+            tau_sim=0.60,
+            eps=0.15,
+            cold_start_soft_rollback_max_err=0.60,
+            rollback_mode="cluster_soft",
+            min_cluster_size=2,
+            use_secondary_probe=False,
+            adaptive_audit_budget=False,
+        )
+        engine = BloomEngine(cfg)
+        bank = PrototypeBank(anchor_seeds=True)
+        bank.init_anchors(embs, sids, seeds)
+
+        # Mark 2 seeds + 2 auto samples -> cur_cov = 4/20 = 0.20 < 0.50, total_auto_accepted = 2 > 0.
+        assigns: dict[str, LabelAssignment] = {}
+        auto_left = 2
+        gt_mixed = dict(gt)
+        for sid in sids:
+            if sid in seeds:
+                assigns[sid] = LabelAssignment(sid, gt[sid], "seed", 0, 1.0, "seed")
+            elif auto_left > 0:
+                auto_left -= 1
+                assigns[sid] = LabelAssignment(sid, gt[sid], "auto", 1, 0.9, "auto")
+            else:
+                assigns[sid] = LabelAssignment(sid, [], "init", 0, 0.0, "unknown")
+                # Flip ground truth on class_1 unknown samples so class_1 cluster is bad (~50% error <= 0.60).
+                if gt[sid][0] == "class_1":
+                    gt_mixed[sid] = ["class_0"]
+
+        auditor = OracleAuditor(gt_mixed, sample_size=16, seed=56)
+        res = engine.step_round(
+            round_idx=2,
+            embeddings=embs,
+            sample_ids=sids,
+            bank=bank,
+            assignments=assigns,
+            current_tau_sim=0.60,
+            auditor=auditor,
+            total_auto_accepted=2,
+        )
+        self.assertFalse(res["rolled_back"])
+        self.assertGreater(res["new_accepted"], 0)
 
 
 if __name__ == "__main__":

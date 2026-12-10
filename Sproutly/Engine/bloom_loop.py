@@ -246,14 +246,17 @@ class PrototypeBank:
             return torch.empty((0, len(self._classes)), dtype=torch.float32, device=embeddings.device)
 
         w = min(1.0, max(0.0, float(self.centroid_weight)))
+        emb_norm = l2_normalize_fp32(embeddings)  # [N, D]
         per_class_scores: list[torch.Tensor] = []
         for cls_name in self._classes:
-            protos = self.get_class_prototypes(cls_name).to(embeddings.device)
-            sims = cosine_prototype_scores(embeddings, protos)  # [N, P_c]
+            protos = l2_normalize_fp32(
+                self.get_class_prototypes(cls_name).to(device=emb_norm.device)
+            )
+            sims = emb_norm @ protos.transpose(0, 1)  # [N, P_c]
             max_sim = sims.max(dim=1).values
             if self.scoring_mode == "centroid_max" and protos.shape[0] > 1:
                 centroid = l2_normalize_fp32(protos.mean(dim=0, keepdim=True))  # [1, D]
-                cent_sim = cosine_prototype_scores(embeddings, centroid).squeeze(1)  # [N]
+                cent_sim = (emb_norm @ centroid.transpose(0, 1)).squeeze(1)  # [N]
                 per_class_scores.append((1.0 - w) * max_sim + w * cent_sim)
             else:
                 per_class_scores.append(max_sim)
@@ -296,9 +299,9 @@ class SecondaryLinearProbe:
         self,
         label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
         seed: int = 42,
-        max_iter: int = 500,
+        max_iter: int = 200,
         l2_reg: float = 0.5,
-        tol: float = 1e-4,
+        tol: float = 1e-3,
         max_train_samples: int = 4000,
     ) -> None:
         self.label_mode = LabelMode(label_mode)
@@ -748,9 +751,11 @@ class BloomClusterer:
             if n_cand > 500 or n_clusters > 20:
                 from sklearn.cluster import MiniBatchKMeans
 
+                eff_n_init = 1 if dim > 64 else 3
                 km = MiniBatchKMeans(
                     n_clusters=n_clusters,
-                    n_init=3,
+                    n_init=eff_n_init,
+                    max_no_improvement=5,
                     batch_size=1024,
                     random_state=self.seed,
                 )
@@ -865,11 +870,17 @@ class BloomClusterer:
                     review |= in_cluster
             else:
                 preds_mat = candidate_preds[in_cluster].bool()  # [M, C]
-                mode_vec = preds_mat.float().mean(dim=0) >= 0.5
+                col_freq = preds_mat.float().mean(dim=0)
+                eff_rho = min(self.rho, float(multilabel_rho)) if multilabel_rho is not None else self.rho
+                mode_vec = col_freq >= 0.5
                 if not mode_vec.any():
-                    purities[cid] = 0.0
-                    review |= in_cluster
-                    continue
+                    if float(col_freq.max().item()) >= eff_rho:
+                        mode_vec = torch.zeros_like(col_freq, dtype=torch.bool)
+                        mode_vec[int(col_freq.argmax().item())] = True
+                    else:
+                        purities[cid] = 0.0
+                        review |= in_cluster
+                        continue
 
                 inter = (preds_mat & mode_vec.unsqueeze(0)).sum(dim=1).float()
                 union = (preds_mat | mode_vec.unsqueeze(0)).sum(dim=1).float()
@@ -880,7 +891,6 @@ class BloomClusterer:
                 )
                 purity = float(jaccard.mean().item())
                 purities[cid] = purity
-                eff_rho = min(self.rho, float(multilabel_rho)) if multilabel_rho is not None else self.rho
 
                 if purity >= eff_rho:
                     agree_mask = jaccard >= eff_rho
@@ -1011,10 +1021,11 @@ class BloomEngine:
             if isinstance(cadence_entry, tuple) and len(cadence_entry) == 4:
                 prev_probe, prev_total, prev_clean, prev_classes = cadence_entry
                 growth_thresh = max(1, int(math.ceil(float(prev_total) * min_growth)))
+                clean_growth_thresh = max(1, int(math.floor(float(prev_clean) * min_growth)))
                 if (
                     prev_probe is not None
                     and prev_classes == tuple(bank.classes)
-                    and n_clean == prev_clean
+                    and abs(n_clean - prev_clean) < clean_growth_thresh
                     and abs(len(labeled_indices) - prev_total) < growth_thresh
                 ):
                     return prev_probe, weight
@@ -1527,17 +1538,28 @@ class BloomEngine:
             )
             if session_store is not None:
                 session_store.log_round(summary, session_id=session_id)
+            next_low_yield = (
+                consecutive_low_yield_rounds + 1
+                if (total_auto_accepted > 0 and summary.coverage >= 0.50)
+                else consecutive_low_yield_rounds
+            )
+            should_stop = not can_lower
+            stop_reason_zero: str | None = None if can_lower else "no_candidates_at_tau_min"
+            max_low_yield = int(getattr(self.config, "max_low_yield_rounds", 2))
+            if not should_stop and max_low_yield > 0 and next_low_yield >= max_low_yield:
+                should_stop = True
+                stop_reason_zero = "low_yield_convergence"
             return {
                 "summary": summary,
                 "assignments": work_assignments,
                 "next_tau_sim": next_tau_sim,
                 "consecutive_rollbacks": consecutive_rollbacks,
-                "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
+                "consecutive_low_yield_rounds": next_low_yield,
                 "rolled_back": False,
                 "new_accepted": 0,
                 "audit_reviewed": 0,
-                "should_stop": not can_lower,
-                "stop_reason": None if can_lower else "no_candidates_at_tau_min",
+                "should_stop": should_stop,
+                "stop_reason": stop_reason_zero,
                 "ensemble_weights": eff_ensemble_weights,
             }
 
@@ -1616,7 +1638,7 @@ class BloomEngine:
             and cur_cov >= 0.85
             and last_audit_error_rate is not None
             and float(last_audit_error_rate) > self.config.eps
-            and len(proposed_assignments) < max(audit_min, int(n_total * 0.005))
+            and len(proposed_assignments) < max(audit_min, int(n_total * max(0.005, float(self.config.delta))))
         ):
             summary = RoundSummary(
                 round_idx=round_idx,
@@ -1724,7 +1746,7 @@ class BloomEngine:
 
             max_soft_err = (
                 float(getattr(self.config, "cold_start_soft_rollback_max_err", 0.60))
-                if total_auto_accepted == 0
+                if (total_auto_accepted == 0 or cur_cov < 0.50)
                 else min(0.5, self.config.eps * 2.0)
             )
             if (
@@ -1818,17 +1840,29 @@ class BloomEngine:
                     work_assignments[sid].status in ("unknown", "review_queue")
                     for sid in sample_ids
                 )
+                new_ratio = accepted_count / max(1, n_total)
+                next_low_yield = (
+                    consecutive_low_yield_rounds + 1
+                    if (total_auto_accepted > 0 and summary.coverage >= 0.50 and new_ratio < self.config.delta)
+                    else 0
+                )
+                should_stop = not remaining_pool
+                stop_reason_soft: str | None = "pool_exhausted" if not remaining_pool else None
+                max_low_yield = int(getattr(self.config, "max_low_yield_rounds", 2))
+                if remaining_pool and max_low_yield > 0 and next_low_yield >= max_low_yield:
+                    should_stop = True
+                    stop_reason_soft = "low_yield_convergence"
                 return {
                     "summary": summary,
                     "assignments": work_assignments,
                     "next_tau_sim": next_tau_sim,
                     "consecutive_rollbacks": next_rollbacks,
-                    "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
+                    "consecutive_low_yield_rounds": next_low_yield,
                     "rolled_back": False,
                     "new_accepted": accepted_count,
                     "audit_reviewed": audit_reviewed_count,
-                    "should_stop": not remaining_pool,
-                    "stop_reason": "pool_exhausted" if not remaining_pool else None,
+                    "should_stop": should_stop,
+                    "stop_reason": stop_reason_soft,
                     "ensemble_weights": eff_ensemble_weights,
                 }
 
@@ -1891,17 +1925,27 @@ class BloomEngine:
             )
             if session_store is not None:
                 session_store.log_round(summary, session_id=session_id)
+            next_low_yield = (
+                consecutive_low_yield_rounds + 1
+                if (total_auto_accepted > 0 and summary.coverage >= 0.50)
+                else consecutive_low_yield_rounds
+            )
+            stop_reason_hard: str | None = "max_consecutive_rollbacks" if should_stop else None
+            max_low_yield = int(getattr(self.config, "max_low_yield_rounds", 2))
+            if not should_stop and max_low_yield > 0 and next_low_yield >= max_low_yield:
+                should_stop = True
+                stop_reason_hard = "low_yield_convergence"
             return {
                 "summary": summary,
                 "assignments": work_assignments,
                 "next_tau_sim": next_tau_sim,
                 "consecutive_rollbacks": new_rollbacks,
-                "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
+                "consecutive_low_yield_rounds": next_low_yield,
                 "rolled_back": True,
                 "new_accepted": 0,
                 "audit_reviewed": len(kept_reviewed),
                 "should_stop": should_stop,
-                "stop_reason": "max_consecutive_rollbacks" if should_stop else None,
+                "stop_reason": stop_reason_hard,
                 "ensemble_weights": eff_ensemble_weights,
             }
 

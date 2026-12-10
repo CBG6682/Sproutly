@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import pandas as pd
 
 from Sproutly.Utils import plot_ablation_summary, plot_benchmark_comparison
+from Sproutly.Utils.visualize import _select_diverse_cases, plot_prediction_cases
 
 
 class TestVisualizeP3(unittest.TestCase):
@@ -113,6 +114,54 @@ class TestVisualizeP3(unittest.TestCase):
             self.assertTrue(p_full.is_file() and p_full.stat().st_size > 0)
             self.assertTrue(p_empty.is_file() and p_empty.stat().st_size > 0)
             self.assertTrue(p_missing.is_file() and p_missing.stat().st_size > 0)
+
+    def test_select_diverse_cases_and_plot_prediction_cases(self) -> None:
+        classes = ["bird", "cat", "dog", "frog"]
+        records: list[dict[str, object]] = []
+        idx = 0
+        for cls_name in classes:
+            for j in range(3):
+                records.append(
+                    {
+                        "sample_id": f"s_{idx}",
+                        "ground_truth": cls_name,
+                        "prediction": cls_name,
+                        "is_correct": True,
+                        "confidence": 1.0,
+                        "input_text": f"success sample {cls_name} {j}",
+                    }
+                )
+                idx += 1
+        for cls_name in classes:
+            for j in range(2):
+                records.append(
+                    {
+                        "sample_id": f"f_{idx}",
+                        "ground_truth": cls_name,
+                        "prediction": "other",
+                        "is_correct": False,
+                        "confidence": 1.0,
+                        "input_text": f"failure sample {cls_name} {j}",
+                    }
+                )
+                idx += 1
+
+        success_sorted = [r for r in records if r["is_correct"]]
+        picked = _select_diverse_cases(success_sorted, k=4)
+        self.assertEqual(len(picked), 4)
+        self.assertEqual(len({r["ground_truth"] for r in picked}), 4)
+
+        # Verify round-robin fallback when fewer classes than k.
+        two_cls = [r for r in success_sorted if r["ground_truth"] in {"bird", "cat"}]
+        picked_two = _select_diverse_cases(two_cls, k=4)
+        self.assertEqual([r["ground_truth"] for r in picked_two], ["bird", "cat", "bird", "cat"])
+        self.assertEqual(_select_diverse_cases([], k=4), [])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_path = Path(tmp_dir) / "prediction_cases.png"
+            saved = plot_prediction_cases(records, out_path, top_k=4)
+            self.assertEqual(saved, out_path)
+            self.assertTrue(out_path.is_file() and out_path.stat().st_size > 0)
 
 
 if __name__ == "__main__":

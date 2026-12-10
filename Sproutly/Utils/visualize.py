@@ -6,6 +6,7 @@ import math
 import os
 import sys
 import textwrap
+from collections import deque
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -666,6 +667,36 @@ def _render_case_cell(
     )
 
 
+def _select_diverse_cases(
+    sorted_records: list[dict[str, Any]],
+    k: int,
+) -> list[dict[str, Any]]:
+    """Select up to k records round-robin across ground_truth classes."""
+    if k <= 0 or not sorted_records:
+        return []
+    buckets: dict[str, deque[dict[str, Any]]] = {}
+    for rec in sorted_records:
+        cls_key = str(rec.get("ground_truth", "?"))
+        if cls_key not in buckets:
+            buckets[cls_key] = deque()
+        buckets[cls_key].append(rec)
+
+    selected: list[dict[str, Any]] = []
+    keys = list(buckets.keys())
+    while len(selected) < k and keys:
+        next_keys: list[str] = []
+        for cls_key in keys:
+            queue = buckets[cls_key]
+            if queue:
+                selected.append(queue.popleft())
+                if len(selected) >= k:
+                    break
+            if queue:
+                next_keys.append(cls_key)
+        keys = next_keys
+    return selected
+
+
 def plot_prediction_cases(
     records: list[dict[str, Any]],
     save_path: str | Path,
@@ -678,24 +709,33 @@ def plot_prediction_cases(
     if k == 1:
         axes = np.asarray(axes).reshape(2, 1)
 
-    success_pool = sorted(
-        [r for r in records if bool(r.get("is_correct", False))],
-        key=lambda r: float(r.get("confidence", 0.0)),
-        reverse=True,
-    )[:k]
+    success_pool = _select_diverse_cases(
+        sorted(
+            [r for r in records if bool(r.get("is_correct", False))],
+            key=lambda r: float(r.get("confidence", 0.0)),
+            reverse=True,
+        ),
+        k,
+    )
 
-    failure_pool = sorted(
-        [r for r in records if not bool(r.get("is_correct", False))],
-        key=lambda r: float(r.get("confidence", 0.0)),
-        reverse=True,
-    )[:k]
+    failure_pool = _select_diverse_cases(
+        sorted(
+            [r for r in records if not bool(r.get("is_correct", False))],
+            key=lambda r: float(r.get("confidence", 0.0)),
+            reverse=True,
+        ),
+        k,
+    )
 
     row2_label = "Failure / High-Error Cases"
     if not failure_pool and records:
-        failure_pool = sorted(
-            records,
-            key=lambda r: float(r.get("confidence", 0.0)),
-        )[:k]
+        failure_pool = _select_diverse_cases(
+            sorted(
+                records,
+                key=lambda r: float(r.get("confidence", 0.0)),
+            ),
+            k,
+        )
         row2_label = "Lowest-Confidence Cases (No Failures)"
 
     for col in range(k):
