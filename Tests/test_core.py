@@ -827,6 +827,49 @@ def test_oracle_and_callback_auditor_random_only_rollback_error_mode() -> None:
     assert cb_tuple_auditor.total_human_queries == 10
 
 
+def test_bloom_config_p0_p2_fields_yaml_and_validation() -> None:
+    cfg = BloomConfig()
+    assert cfg.multilabel_audit_metric == "jaccard"
+    assert abs(cfg.multilabel_rho - 0.50) < 1e-9
+    assert abs(cfg.multilabel_probe_weight_max - 0.80) < 1e-9
+    assert cfg.max_low_yield_rounds == 2
+    assert abs(cfg.probe_refit_min_growth - 0.10) < 1e-9
+    assert cfg.adaptive_zero_shot_prior is True
+
+    _assert_raises(ValueError, BloomConfig, multilabel_audit_metric="hamming")
+    _assert_raises(ValueError, BloomConfig, multilabel_rho=-0.01)
+    _assert_raises(ValueError, BloomConfig, multilabel_rho=1.01)
+    _assert_raises(ValueError, BloomConfig, probe_weight=0.4, multilabel_probe_weight_max=0.3)
+    _assert_raises(ValueError, BloomConfig, probe_weight=0.3, multilabel_probe_weight_max=1.01)
+    _assert_raises(ValueError, BloomConfig, max_low_yield_rounds=-1)
+    _assert_raises(ValueError, BloomConfig, probe_refit_min_growth=-0.01)
+    _assert_raises(ValueError, BloomConfig, probe_refit_min_growth=1.01)
+
+    valid_custom = BloomConfig(
+        multilabel_audit_metric="f1",
+        multilabel_rho=0.45,
+        probe_weight=0.30,
+        multilabel_probe_weight_max=0.90,
+        max_low_yield_rounds=0,
+        probe_refit_min_growth=0.0,
+        adaptive_zero_shot_prior=False,
+    )
+    assert valid_custom.multilabel_audit_metric == "f1"
+    assert abs(valid_custom.multilabel_rho - 0.45) < 1e-9
+    assert valid_custom.max_low_yield_rounds == 0
+    assert valid_custom.adaptive_zero_shot_prior is False
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if getattr(repro_mod, "yaml", None) is not None:
+        bloom_yaml = BloomConfig.from_yaml(repo_root / "Configs" / "bloom.yaml")
+        assert bloom_yaml.multilabel_audit_metric == "jaccard"
+        assert abs(bloom_yaml.multilabel_rho - 0.50) < 1e-9
+        assert abs(bloom_yaml.multilabel_probe_weight_max - 0.80) < 1e-9
+        assert bloom_yaml.max_low_yield_rounds == 2
+        assert abs(bloom_yaml.probe_refit_min_growth - 0.10) < 1e-9
+        assert bloom_yaml.adaptive_zero_shot_prior is True
+
+
 def _run_all() -> None:
     tests = [obj for name, obj in globals().items() if name.startswith("test_") and callable(obj)]
     for test_fn in tests:

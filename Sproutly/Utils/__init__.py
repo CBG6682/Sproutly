@@ -11,6 +11,7 @@ from Sproutly.Utils.repro import (
 )
 from Sproutly.Utils.secrets import get_hf_token, redact_secrets
 from Sproutly.Utils.visualize import (
+    plot_ablation_summary,
     plot_benchmark_comparison,
     plot_bloom_curves,
     plot_embedding_projection,
@@ -23,6 +24,7 @@ __all__ = [
     "get_hf_token",
     "get_rng_state",
     "load_yaml_config",
+    "plot_ablation_summary",
     "plot_benchmark_comparison",
     "plot_bloom_curves",
     "plot_embedding_projection",

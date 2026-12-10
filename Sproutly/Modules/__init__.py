@@ -1,5 +1,6 @@
 from .bloom_ops import (
     blend_proto_and_probe_scores,
+    calibrate_multiclass_probs_fp32,
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
     compute_medoid,
@@ -16,6 +17,7 @@ from .bloom_ops import (
 
 __all__ = [
     "blend_proto_and_probe_scores",
+    "calibrate_multiclass_probs_fp32",
     "calibrate_tau_thresholds",
     "center_and_normalize_fp32",
     "compute_medoid",

@@ -6,9 +6,40 @@ import random
 from typing import Any, Callable, Literal, Mapping, Sequence
 import warnings
 
-from Sproutly.Core.schemas import LabelAssignment
+from Sproutly.Core.schemas import LabelAssignment, LabelMode
 
 _LOGGER = logging.getLogger(__name__)
+_VALID_MULTILABEL_ERROR_METRICS = ("exact", "jaccard", "f1")
+
+
+def compute_label_set_error(
+    pred_labels: Sequence[str],
+    gt_labels: Sequence[str],
+    label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+    multilabel_error_metric: Literal["exact", "jaccard", "f1"] = "jaccard",
+) -> float:
+    """Compute per-sample label-set error in [0.0, 1.0] for single-label or multi-label mode."""
+    if multilabel_error_metric not in _VALID_MULTILABEL_ERROR_METRICS:
+        raise ValueError(
+            f"Invalid multilabel_error_metric '{multilabel_error_metric}'. "
+            f"Expected one of {_VALID_MULTILABEL_ERROR_METRICS}."
+        )
+    resolved_mode = LabelMode(label_mode)
+    pred_set = {str(x) for x in pred_labels if str(x)}
+    gt_set = {str(x) for x in gt_labels if str(x)}
+
+    if resolved_mode == LabelMode.SINGLE_LABEL or multilabel_error_metric == "exact":
+        return 0.0 if pred_set == gt_set else 1.0
+
+    if not pred_set and not gt_set:
+        return 0.0
+    if not pred_set or not gt_set:
+        return 1.0
+
+    intersection = len(pred_set & gt_set)
+    if multilabel_error_metric == "jaccard":
+        return 1.0 - float(intersection / len(pred_set | gt_set))
+    return 1.0 - float((2.0 * intersection) / (len(pred_set) + len(gt_set)))
 
 
 def _select_audit_batch_split(
@@ -83,6 +114,8 @@ class OracleAuditor(BaseAuditor):
         boundary_ratio: float = 0.5,
         seed: int = 42,
         rollback_error_mode: Literal["all", "random_only"] = "all",
+        label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+        multilabel_error_metric: Literal["exact", "jaccard", "f1"] = "jaccard",
     ) -> None:
         super().__init__()
         if sample_size < 0:
@@ -94,6 +127,11 @@ class OracleAuditor(BaseAuditor):
                 f"Invalid rollback_error_mode '{rollback_error_mode}'. "
                 "Expected 'all' or 'random_only'."
             )
+        if multilabel_error_metric not in _VALID_MULTILABEL_ERROR_METRICS:
+            raise ValueError(
+                f"Invalid multilabel_error_metric '{multilabel_error_metric}'. "
+                f"Expected one of {_VALID_MULTILABEL_ERROR_METRICS}."
+            )
 
         self.ground_truth: dict[str, list[str]] = {
             sid: list(labels) for sid, labels in ground_truth.items()
@@ -102,6 +140,8 @@ class OracleAuditor(BaseAuditor):
         self.boundary_ratio = boundary_ratio
         self.seed = seed
         self.rollback_error_mode = rollback_error_mode
+        self.label_mode = LabelMode(label_mode)
+        self.multilabel_error_metric = multilabel_error_metric
         self._rng = random.Random(seed)
 
     def audit(
@@ -119,22 +159,25 @@ class OracleAuditor(BaseAuditor):
 
         boundary_count = len(boundary_batch)
         reviewed: list[LabelAssignment] = []
-        errors = 0
+        errors = 0.0
         verified_count = 0
-        random_errors = 0
+        random_errors = 0.0
         random_verified_count = 0
         for idx, cand in enumerate(selected):
             is_random = idx >= boundary_count
             if cand.sample_id in self.ground_truth:
                 verified_count += 1
                 gt_labels = list(self.ground_truth[cand.sample_id])
-                is_error = set(cand.labels) != set(gt_labels)
-                if is_error:
-                    errors += 1
+                sample_err = compute_label_set_error(
+                    cand.labels,
+                    gt_labels,
+                    self.label_mode,
+                    self.multilabel_error_metric,
+                )
+                errors += sample_err
                 if is_random:
                     random_verified_count += 1
-                    if is_error:
-                        random_errors += 1
+                    random_errors += sample_err
                 reviewed.append(
                     LabelAssignment(
                         sample_id=cand.sample_id,
@@ -184,6 +227,8 @@ class InteractiveCallbackAuditor(BaseAuditor):
         boundary_ratio: float = 0.5,
         seed: int = 42,
         rollback_error_mode: Literal["all", "random_only"] = "all",
+        label_mode: LabelMode | str = LabelMode.SINGLE_LABEL,
+        multilabel_error_metric: Literal["exact", "jaccard", "f1"] = "jaccard",
     ) -> None:
         super().__init__()
         if sample_size < 0:
@@ -195,12 +240,19 @@ class InteractiveCallbackAuditor(BaseAuditor):
                 f"Invalid rollback_error_mode '{rollback_error_mode}'. "
                 "Expected 'all' or 'random_only'."
             )
+        if multilabel_error_metric not in _VALID_MULTILABEL_ERROR_METRICS:
+            raise ValueError(
+                f"Invalid multilabel_error_metric '{multilabel_error_metric}'. "
+                f"Expected one of {_VALID_MULTILABEL_ERROR_METRICS}."
+            )
 
         self.callback = callback
         self.sample_size = sample_size
         self.boundary_ratio = boundary_ratio
         self.seed = seed
         self.rollback_error_mode = rollback_error_mode
+        self.label_mode = LabelMode(label_mode)
+        self.multilabel_error_metric = multilabel_error_metric
         self._rng = random.Random(seed)
         if self.callback is None:
             warnings.warn(
@@ -261,9 +313,15 @@ class InteractiveCallbackAuditor(BaseAuditor):
                 ]
                 audited_count = len(audited_items)
                 mismatches = sum(
-                    1
+                    1.0
+                    if item.status == "unknown"
+                    else compute_label_set_error(
+                        cand.labels,
+                        item.labels,
+                        self.label_mode,
+                        self.multilabel_error_metric,
+                    )
                     for cand, item in audited_items
-                    if item.status == "unknown" or set(item.labels) != set(cand.labels)
                 )
                 if self.rollback_error_mode == "random_only" and random_batch:
                     random_audited_items = [
@@ -274,9 +332,15 @@ class InteractiveCallbackAuditor(BaseAuditor):
                     ]
                     if random_audited_items:
                         random_mismatches = sum(
-                            1
+                            1.0
+                            if item.status == "unknown"
+                            else compute_label_set_error(
+                                cand.labels,
+                                item.labels,
+                                self.label_mode,
+                                self.multilabel_error_metric,
+                            )
                             for cand, item in random_audited_items
-                            if item.status == "unknown" or set(item.labels) != set(cand.labels)
                         )
                         error_rate = float(random_mismatches / len(random_audited_items))
                     else:

@@ -8,6 +8,7 @@ import torch
 from Sproutly.Core import BloomConfig
 from Sproutly.Modules import (
     blend_proto_and_probe_scores,
+    calibrate_multiclass_probs_fp32,
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
     compute_medoid,
@@ -646,6 +647,69 @@ class TestBloomOps(unittest.TestCase):
             float(fused_cal[0].max().item()),
             float(fused_cal[1].max().item()),
         )
+
+    def test_calibrate_multiclass_probs_fp32_edges_and_many_class(self) -> None:
+        # C=1 and N=0 boundaries preserve FP32 and clamp to [0, 1].
+        c1 = calibrate_multiclass_probs_fp32(torch.tensor([[1.2], [-0.1]], dtype=torch.float16))
+        self.assertEqual(c1.shape, (2, 1))
+        self.assertEqual(c1.dtype, torch.float32)
+        self.assertTrue(torch.allclose(c1, torch.tensor([[1.0], [0.0]]), atol=1e-6))
+
+        n0 = calibrate_multiclass_probs_fp32(torch.empty((0, 77), dtype=torch.bfloat16))
+        self.assertEqual(n0.shape, (0, 77))
+        self.assertEqual(n0.dtype, torch.float32)
+
+        with self.assertRaises(ValueError):
+            calibrate_multiclass_probs_fp32(torch.tensor([0.5, 0.5]))
+
+        # C=77: prevents 1/C compression while keeping uniform distribution at 0.
+        uniform_77 = torch.full((1, 77), 1.0 / 77.0, dtype=torch.float32)
+        cal_uniform = calibrate_multiclass_probs_fp32(uniform_77)
+        self.assertTrue(torch.allclose(cal_uniform, torch.zeros_like(uniform_77), atol=1e-6))
+
+        peaked_77 = torch.full((1, 77), 0.01, dtype=torch.float16)
+        peaked_77[0, 3] = 0.05
+        cal_peaked = calibrate_multiclass_probs_fp32(peaked_77)
+        self.assertEqual(cal_peaked.dtype, torch.float32)
+        self.assertGreater(float(cal_peaked[0, 3].item()), 0.50)
+
+    def test_fuse_ensemble_scores_many_class_77_and_multilabel_low_scores(self) -> None:
+        # C=77 single-label: calibrated confidence avoids softmax compression below 0.15.
+        s1 = torch.full((2, 77), 0.25, dtype=torch.float16)
+        s2 = torch.full((2, 77), 0.25, dtype=torch.bfloat16)
+        s1[0, 5] = 0.85
+        s2[0, 5] = 0.82
+        s1[1, 10] = 0.80
+        s2[1, 20] = 0.78
+
+        fused_uncal, _ = fuse_ensemble_scores(
+            [s1, s2], mode="softmax", temperature=0.25, label_mode="single_label", calibrate_confidence=False
+        )
+        fused_cal, agree_cal = fuse_ensemble_scores(
+            [s1, s2], mode="softmax", temperature=0.25, label_mode="single_label", calibrate_confidence=True
+        )
+        self.assertLess(float(fused_uncal[0].max().item()), 0.15)
+        self.assertGreater(float(fused_cal[0].max().item()), 0.15)
+        self.assertAlmostEqual(float(agree_cal[0].item()), 1.0, places=5)
+        self.assertAlmostEqual(float(agree_cal[1].item()), 0.5, places=5)
+
+        # Multi-label softmax: low scores [0.05..0.10] must NOT be pushed above 0.5 by median centering.
+        low1 = torch.tensor([[0.05, 0.06, 0.08, 0.09, 0.10, 0.07]], dtype=torch.float32)
+        low2 = torch.tensor([[0.06, 0.05, 0.09, 0.08, 0.10, 0.07]], dtype=torch.float16)
+        fused_low, agree_low = fuse_ensemble_scores(
+            [low1, low2], mode="softmax", temperature=0.10, label_mode="multi_label"
+        )
+        self.assertEqual(int((fused_low > 0.5).sum().item()), 0)
+        self.assertTrue(torch.all((fused_low >= 0.04) & (fused_low <= 0.11)).item())
+        self.assertGreater(float(agree_low[0].item()), 0.95)
+
+        # Multi-label vote: when all scores < 0.5, fallback top-1 activates only the top class instead of 50%.
+        fused_vote_low, agree_vote_low = fuse_ensemble_scores(
+            [low1, low2], mode="vote", label_mode="multi_label"
+        )
+        self.assertGreater(float(fused_vote_low[0, 4].item()), 0.5)
+        self.assertEqual(int((fused_vote_low > 0.0).sum().item()), 1)
+        self.assertAlmostEqual(float(agree_vote_low[0].item()), 1.0, places=5)
 
 
 if __name__ == "__main__":

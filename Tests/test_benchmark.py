@@ -27,6 +27,7 @@ from Benchmark.baselines import (
 )
 from Benchmark.run_benchmark import (
     REAL_DATASET_SPECS,
+    _aggregate_summary,
     _infer_dataset_label_mode,
     _infer_vision_image_size,
     _load_benchmark_dataset,
@@ -1878,16 +1879,21 @@ class BenchmarkSuiteTests(unittest.TestCase):
         self.assertEqual(loaded_gt, gt)
         mock_hf.assert_called_once()
         self.assertIsNone(mock_hf.call_args.kwargs["subset"])
+        self.assertEqual(mock_hf.call_args.kwargs["verification_mode"], "no_checks")
         self.assertEqual(
             mock_hf.call_args.kwargs["data_files"],
             {"validation": "data/validation-*.parquet"},
         )
 
-        # Fallback to subset="default" when data_files loading fails.
-        with patch(
-            "Benchmark.run_benchmark.import_hf_dataset",
-            side_effect=[RuntimeError("parquet glob unavailable"), (samples, gt)],
-        ) as mock_hf_fallback:
+        # Fallback to subset="default" when data_files loading fails (and emit UserWarning).
+        with (
+            warnings.catch_warnings(record=True) as caught_warnings,
+            patch(
+                "Benchmark.run_benchmark.import_hf_dataset",
+                side_effect=[RuntimeError("parquet glob unavailable"), (samples, gt)],
+            ) as mock_hf_fallback,
+        ):
+            warnings.simplefilter("always")
             loaded_samples_fb, loaded_gt_fb, _, _ = _load_benchmark_dataset(
                 "amazon_planet",
                 task_name="image_cls",
@@ -1895,12 +1901,18 @@ class BenchmarkSuiteTests(unittest.TestCase):
                 max_samples=2,
                 seed=42,
             )
+        self.assertTrue(
+            any("data_files fast-load failed" in str(w.message) for w in caught_warnings),
+            "Expected UserWarning when data_files fast-load falls back to full subset",
+        )
         self.assertEqual(len(loaded_samples_fb), 2)
         self.assertEqual(loaded_gt_fb, gt)
         self.assertEqual(mock_hf_fallback.call_count, 2)
         self.assertEqual(mock_hf_fallback.call_args_list[0].kwargs["subset"], None)
+        self.assertEqual(mock_hf_fallback.call_args_list[0].kwargs["verification_mode"], "no_checks")
         self.assertEqual(mock_hf_fallback.call_args_list[1].kwargs["subset"], "default")
         self.assertNotIn("data_files", mock_hf_fallback.call_args_list[1].kwargs)
+        self.assertNotIn("verification_mode", mock_hf_fallback.call_args_list[1].kwargs)
 
     def test_num_workers_cli_override_and_probe_max_iter(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1985,6 +1997,76 @@ class BenchmarkSuiteTests(unittest.TestCase):
             seed=42,
             max_iter=100,
         )
+
+    def test_budget_curve_auc_zero_shot_vram_and_ablation_plot(self) -> None:
+        import pandas as pd
+
+        raw_df = pd.DataFrame(
+            [
+                {"dataset": "ds1", "method": "B1", "k_seeds": 1, "human_cost": 10, "accuracy": 0.40},
+                {"dataset": "ds1", "method": "B1", "k_seeds": 5, "human_cost": 50, "accuracy": 0.60},
+                {"dataset": "ds1", "method": "B7", "k_seeds": 1, "human_cost": 10, "accuracy": 0.70},
+                {"dataset": "ds1", "method": "B7", "k_seeds": 5, "human_cost": 50, "accuracy": 0.90},
+            ]
+        )
+        summary_df = _aggregate_summary(raw_df)
+        self.assertIn("budget_curve_auc", summary_df.columns)
+        b1_aucs = summary_df.loc[summary_df["method"] == "B1", "budget_curve_auc"].tolist()
+        b7_aucs = summary_df.loc[summary_df["method"] == "B7", "budget_curve_auc"].tolist()
+        self.assertEqual(len(b1_aucs), 2)
+        self.assertAlmostEqual(b1_aucs[0], b1_aucs[1], places=6)
+        self.assertAlmostEqual(b7_aucs[0], b7_aucs[1], places=6)
+        self.assertAlmostEqual(b1_aucs[0], 0.50, places=6)
+        self.assertAlmostEqual(b7_aucs[0], 0.80, places=6)
+
+        # Also verify _aggregate_summary when 'dataset' column is absent.
+        summary_no_ds = _aggregate_summary(raw_df.drop(columns=["dataset"]))
+        self.assertIn("budget_curve_auc", summary_no_ds.columns)
+        self.assertAlmostEqual(
+            float(summary_no_ds.loc[summary_no_ds["method"] == "B7", "budget_curve_auc"].iloc[0]),
+            0.80,
+            places=6,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            with (
+                patch(
+                    "Benchmark.run_benchmark.measure_step_latency_and_vram",
+                    return_value={
+                        "train_latency_ms": 1.0,
+                        "infer_latency_ms": 1.0,
+                        "train_peak_vram_mb": 200.0,
+                        "infer_peak_vram_mb": 120.0,
+                        "peak_vram_mb": 200.0,
+                    },
+                ),
+                patch(
+                    "Benchmark.run_benchmark._measure_backbone_infer_vram",
+                    return_value=310.0,
+                ),
+            ):
+                res = run_benchmark(
+                    task_name="image_cls",
+                    baselines=("B0", "B4", "B7"),
+                    k_seeds_list=(1,),
+                    random_seeds=(42,),
+                    run_ablation_study=True,
+                    output_dir=tmp_path / "out",
+                    assets_dir=tmp_path / "assets",
+                    smoke_test=True,
+                    num_samples=16,
+                )
+            self.assertIn("zero_shot_infer_peak_vram_mb", res["timing_vram"])
+            self.assertEqual(
+                res["timing_vram"]["zero_shot_infer_peak_vram_mb"],
+                res["timing_vram"]["clip_infer_peak_vram_mb"],
+            )
+            self.assertIn("budget_curve_auc", res["summary_df"].columns)
+            ablation_plot = res["artifacts"].get("ablation_plot")
+            self.assertIsNotNone(ablation_plot)
+            self.assertTrue(Path(str(ablation_plot)).exists())
+            self.assertEqual(Path(str(ablation_plot)).name, "ablation_summary.png")
 
 
 if __name__ == "__main__":

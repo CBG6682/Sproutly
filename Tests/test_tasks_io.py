@@ -480,6 +480,8 @@ class TestTaskPlugins(unittest.TestCase):
             boundary_ratio=0.25,
             seed=123,
             rollback_error_mode="all",
+            label_mode=LabelMode.SINGLE_LABEL,
+            multilabel_error_metric="jaccard",
         )
 
         # Fast HF tokenizer must force num_workers=0 and set TOKENIZERS_PARALLELISM=false.
@@ -542,6 +544,33 @@ class TestTaskPlugins(unittest.TestCase):
         passed_auditor = mock_engine_cls.return_value.run.call_args.kwargs["auditor"]
         self.assertIsInstance(passed_auditor, InteractiveCallbackAuditor)
         self.assertEqual(passed_auditor.rollback_error_mode, "random_only")
+
+    def test_run_bloom_propose_fallback_auditor_forwards_multilabel_metric(self) -> None:
+        samples, _ = _make_synthetic_text_samples(n_per_class=2)
+        txt_task = TextClassificationTask(max_length=32, label_mode=LabelMode.MULTI_LABEL)
+        emb = torch.nn.functional.normalize(torch.randn(len(samples), 8), dim=-1)
+        ids = [s.id for s in samples]
+        bloom_cfg = BloomConfig(
+            max_rounds=1,
+            min_cluster_size=2,
+            tau_sim=0.5,
+            tau_min=0.3,
+            tau_margin=0.01,
+            multilabel_audit_metric="f1",
+        )
+        with patch("Sproutly.Tasks.base.BloomEngine") as mock_engine_cls:
+            mock_engine_cls.return_value.run.return_value = {"assignments": {}}
+            with self.assertWarns(UserWarning):
+                txt_task._run_bloom_propose(
+                    embeddings=emb,
+                    sample_ids=ids,
+                    seed_labels={ids[0]: ["tech", "ai"], ids[2]: ["sports"]},
+                    bloom_cfg=bloom_cfg,
+                )
+        passed_auditor = mock_engine_cls.return_value.run.call_args.kwargs["auditor"]
+        self.assertIsInstance(passed_auditor, InteractiveCallbackAuditor)
+        self.assertEqual(passed_auditor.label_mode, LabelMode.MULTI_LABEL)
+        self.assertEqual(passed_auditor.multilabel_error_metric, "f1")
 
     def test_build_vision_backbone_routes_hf_clip(self) -> None:
         from Sproutly.Tasks.image_cls import _build_vision_backbone

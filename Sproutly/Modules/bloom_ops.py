@@ -455,6 +455,26 @@ def _normalize_ensemble_weights(
     return [w / total for w in w_list]
 
 
+def calibrate_multiclass_probs_fp32(probs: torch.Tensor) -> torch.Tensor:
+    """Calibrate multiclass probabilities in FP32 to prevent 1/C compression at large C.
+
+    Args:
+        probs: Probability tensor of shape [N, C] in any floating dtype.
+
+    Returns:
+        Calibrated probability tensor of shape [N, C] with dtype torch.float32 in [0.0, 1.0].
+    """
+    if probs.ndim != 2:
+        raise ValueError(f"Expected 2D tensor [N, C], got shape {tuple(probs.shape)}.")
+    num_samples, num_classes = probs.shape
+    if num_samples == 0 or num_classes < 2:
+        return probs.float().clamp(0.0, 1.0)
+    inv_c = 1.0 / float(num_classes)
+    excess = ((probs.float() - inv_c) / max(1.0 - inv_c, 1e-6)).clamp(0.0, 1.0)
+    gamma = 1.0 / (1.0 + math.log2(float(num_classes)))
+    return torch.pow(excess, gamma)
+
+
 def blend_proto_and_probe_scores(
     proto_scores: torch.Tensor,
     probe_probs: torch.Tensor,
@@ -507,10 +527,7 @@ def blend_proto_and_probe_scores(
 
     if probe_mode == "calibrated_blend":
         if label_mode == "single_label" and num_classes >= 2:
-            inv_c = 1.0 / float(num_classes)
-            excess = ((probe_f - inv_c) / max(1.0 - inv_c, 1e-6)).clamp(0.0, 1.0)
-            gamma = 1.0 / (1.0 + math.log2(float(num_classes)))
-            cal_p = torch.pow(excess, gamma)
+            cal_p = calibrate_multiclass_probs_fp32(probe_f)
         else:
             cal_p = probe_f.clamp(0.0, 1.0)
         return ((1.0 - w) * proto_f + w * cal_p).clamp(0.0, 1.0)
@@ -750,9 +767,10 @@ def fuse_ensemble_scores(
                     if num_classes == 1
                     else F.softmax(s_f / temp, dim=-1)
                 )
+                if calibrate_confidence and num_classes >= 2:
+                    p_m = calibrate_multiclass_probs_fp32(p_m)
             else:
-                ref_m = s_f.median(dim=-1, keepdim=True).values
-                p_m = torch.sigmoid((s_f - ref_m) / temp)
+                p_m = s_f.clamp(0.0, 1.0)
             probs_list.append(p_m)
             fused = fused + w_m * p_m
 
@@ -776,9 +794,8 @@ def fuse_ensemble_scores(
                 )
             return fused, agreement
         else:
-            fused_bin = fused >= 0.5
             for p_m, w_m in zip(probs_list, norm_weights):
-                match_m = ((p_m >= 0.5) == fused_bin).to(torch.float32).mean(dim=-1)
+                match_m = (1.0 - (p_m - fused).abs().mean(dim=-1)).clamp(0.0, 1.0)
                 agreement = agreement + w_m * match_m
         return fused, agreement.clamp(0.0, 1.0)
 
@@ -801,10 +818,14 @@ def fuse_ensemble_scores(
 
     vote_masks_m: list[torch.Tensor] = []
     for s_f, w_m in zip(scores_f_list, norm_weights):
-        ref_m = s_f.median(dim=-1, keepdim=True).values
-        vote_mask = s_f >= ref_m
+        clamped_s = s_f.clamp(0.0, 1.0)
+        vote_mask = clamped_s >= 0.5
+        has_any = vote_mask.any(dim=-1, keepdim=True)
+        top_idx = clamped_s.argmax(dim=-1, keepdim=True)
+        top_mask = torch.zeros_like(vote_mask).scatter_(1, top_idx, True)
+        vote_mask = torch.where(has_any, vote_mask, top_mask)
         vote_masks_m.append(vote_mask)
-        vote_weight = w_m * (0.5 + 0.5 * s_f.clamp(0.0, 1.0))
+        vote_weight = w_m * (0.5 + 0.5 * clamped_s)
         vote_scores = vote_scores + vote_weight * vote_mask.to(torch.float32)
 
     vote_scores = vote_scores.clamp(0.0, 1.0)

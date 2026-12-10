@@ -1512,6 +1512,8 @@ def run_train_pipeline(
                 boundary_ratio=bloom_cfg.audit_boundary_ratio,
                 seed=seed,
                 rollback_error_mode=bloom_cfg.audit_error_mode,
+                label_mode=label_mode,
+                multilabel_error_metric=bloom_cfg.multilabel_audit_metric,
             )
         else:
             auditor = InteractiveCallbackAuditor(
@@ -1519,6 +1521,8 @@ def run_train_pipeline(
                 boundary_ratio=bloom_cfg.audit_boundary_ratio,
                 seed=seed,
                 rollback_error_mode=bloom_cfg.audit_error_mode,
+                label_mode=label_mode,
+                multilabel_error_metric=bloom_cfg.multilabel_audit_metric,
             )
 
         seed_class_counts: dict[str, int] = {}

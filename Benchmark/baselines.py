@@ -444,8 +444,8 @@ def _normalize_cost_curve_on_domain(
     if not c_list:
         return [float(domain_min), float(domain_max)], [0.0, 0.0]
     if c_list[0] > float(domain_min):
-        c_list = [float(domain_min)] + c_list
-        a_list = [0.0] + a_list
+        c_list = [float(domain_min), float(c_list[0])] + c_list
+        a_list = [0.0, 0.0] + a_list
     if c_list[-1] < float(domain_max):
         c_list = c_list + [float(domain_max)]
         a_list = a_list + [a_list[-1]]
@@ -538,6 +538,8 @@ class BaselineRunner:
             boundary_ratio=cfg.audit_boundary_ratio,
             seed=seed,
             rollback_error_mode=cfg.audit_error_mode,
+            label_mode=self.label_mode,
+            multilabel_error_metric=cfg.multilabel_audit_metric,
         )
 
         start_time = time.perf_counter()

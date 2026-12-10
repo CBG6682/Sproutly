@@ -12,9 +12,10 @@ import torch.nn.functional as F
 from Sproutly.Core.cache import VectorIndex
 from Sproutly.Core.schemas import BloomConfig, LabelAssignment, LabelMode, RoundSummary
 from Sproutly.Core.session import SessionStore
-from Sproutly.Engine.oracle import BaseAuditor
+from Sproutly.Engine.oracle import BaseAuditor, compute_label_set_error
 from Sproutly.Modules.bloom_ops import (
     blend_proto_and_probe_scores,
+    calibrate_multiclass_probs_fp32,
     calibrate_tau_thresholds,
     center_and_normalize_fp32,
     compute_medoid,
@@ -744,7 +745,7 @@ class BloomClusterer:
         )
         if _has_sklearn():
             emb_np = norm_emb.detach().cpu().numpy()
-            if n_cand > 2000:
+            if n_cand > 500 or n_clusters > 20:
                 from sklearn.cluster import MiniBatchKMeans
 
                 km = MiniBatchKMeans(
@@ -777,6 +778,7 @@ class BloomClusterer:
         agreement_threshold: float = 0.75,
         adaptive_cluster_size: bool = True,
         high_conf_bypass: bool = True,
+        multilabel_rho: float | None = None,
     ) -> ClusterFilterResult:
         """Group candidates into clusters and accept pure clusters (>= rho) or route mixed ones to review."""
         n_cand = candidate_embeddings.shape[0]
@@ -878,9 +880,10 @@ class BloomClusterer:
                 )
                 purity = float(jaccard.mean().item())
                 purities[cid] = purity
+                eff_rho = min(self.rho, float(multilabel_rho)) if multilabel_rho is not None else self.rho
 
-                if purity >= self.rho:
-                    agree_mask = jaccard >= self.rho
+                if purity >= eff_rho:
+                    agree_mask = jaccard >= eff_rho
                     local_indices = torch.nonzero(in_cluster, as_tuple=False).squeeze(-1)
                     accepted[local_indices[agree_mask]] = True
                     review[local_indices[~agree_mask]] = True
@@ -944,7 +947,7 @@ class BloomEngine:
         sample_ids: Sequence[str],
         assignments: Mapping[str, LabelAssignment],
         *,
-        probe_cache: dict[Any, SecondaryLinearProbe | None] | None = None,
+        probe_cache: dict[Any, Any] | None = None,
         backbone_idx: int = 0,
     ) -> tuple[SecondaryLinearProbe | None, float]:
         """Fit or retrieve cached SecondaryLinearProbe and its adaptive blend weight."""
@@ -973,12 +976,14 @@ class BloomEngine:
             return None, 0.0
 
         if getattr(self.config, "adaptive_probe_weight", True) and weight_min >= 0.05:
-            weight_max = min(
-                1.0,
-                max(weight_min, float(getattr(self.config, "probe_weight_max", 0.60))),
-            )
-            min_per_cls = min(cls_counts.values()) if cls_counts else 0
-            alpha = min(1.0, max(0.0, float(min_per_cls - 1) / 4.0))
+            if self.label_mode == LabelMode.MULTI_LABEL:
+                raw_max = float(getattr(self.config, "multilabel_probe_weight_max", 0.80))
+                eff_cnt = float(np.median(list(cls_counts.values()))) if cls_counts else 0.0
+            else:
+                raw_max = float(getattr(self.config, "probe_weight_max", 0.60))
+                eff_cnt = float(min(cls_counts.values())) if cls_counts else 0.0
+            weight_max = min(1.0, max(weight_min, raw_max))
+            alpha = min(1.0, max(0.0, (eff_cnt - 1.0) / 4.0))
             weight = weight_min + alpha * (weight_max - weight_min)
         else:
             weight = weight_min
@@ -993,6 +998,26 @@ class BloomEngine:
         if probe_cache is not None and cache_key in probe_cache:
             cached = probe_cache[cache_key]
             return cached, (weight if cached is not None else 0.0)
+
+        min_growth = float(getattr(self.config, "probe_refit_min_growth", 0.10))
+        n_clean = sum(
+            1
+            for idx in labeled_indices
+            if assignments[sample_ids[idx]].status in ("seed", "reviewed")
+        )
+        cadence_key = ("__cadence__", int(backbone_idx))
+        if probe_cache is not None and min_growth > 0.0 and cadence_key in probe_cache:
+            cadence_entry = probe_cache[cadence_key]
+            if isinstance(cadence_entry, tuple) and len(cadence_entry) == 4:
+                prev_probe, prev_total, prev_clean, prev_classes = cadence_entry
+                growth_thresh = max(1, int(math.ceil(float(prev_total) * min_growth)))
+                if (
+                    prev_probe is not None
+                    and prev_classes == tuple(bank.classes)
+                    and n_clean == prev_clean
+                    and abs(len(labeled_indices) - prev_total) < growth_thresh
+                ):
+                    return prev_probe, weight
 
         max_samples = int(getattr(self.config, "max_probe_train_samples", 4000))
         probe = SecondaryLinearProbe(
@@ -1014,6 +1039,12 @@ class BloomEngine:
         result_probe = probe if fitted else None
         if probe_cache is not None:
             probe_cache[cache_key] = result_probe
+            probe_cache[cadence_key] = (
+                result_probe,
+                len(labeled_indices),
+                n_clean,
+                tuple(bank.classes),
+            )
         return result_probe, (weight if result_probe is not None else 0.0)
 
     def _score_pool(
@@ -1090,7 +1121,7 @@ class BloomEngine:
 
         cand_pos = pos_mask[cand_local]
         cand_confs = torch.stack(
-            [confidence[idx][pos_mask[idx]].min() for idx in cand_local],
+            [confidence[idx][pos_mask[idx]].mean() for idx in cand_local],
             dim=0,
         )
         return cand_local.tolist(), cand_pos, cand_confs
@@ -1150,6 +1181,69 @@ class BloomEngine:
             min_weight_floor=float(getattr(self.config, "ensemble_weight_floor", 0.20)),
         )
 
+    def _estimate_zero_shot_reliability(
+        self,
+        zero_shot_scores: torch.Tensor | None,
+        sample_ids: Sequence[str],
+        assignments: Mapping[str, LabelAssignment],
+        classes: Sequence[str],
+        zero_shot_classes: Sequence[str] | None = None,
+    ) -> float:
+        """Estimate zero-shot reliability on clean seeds in [0.0, 1.5] to suppress domain-shift noise."""
+        if zero_shot_scores is None or not bool(getattr(self.config, "adaptive_zero_shot_prior", True)):
+            return 1.0
+        if zero_shot_scores.ndim != 2 or zero_shot_scores.shape[0] != len(sample_ids):
+            return 1.0
+        src_classes = list(classes) if zero_shot_classes is None else [str(c) for c in zero_shot_classes]
+        if not src_classes or zero_shot_scores.shape[1] != len(src_classes):
+            return 1.0
+
+        seed_indices = [
+            idx
+            for idx, sid in enumerate(sample_ids)
+            if assignments.get(sid) is not None
+            and assignments[sid].status in ("seed", "reviewed")
+            and len(assignments[sid].labels) > 0
+        ]
+        if not seed_indices:
+            return 1.0
+
+        zs_seeds = zero_shot_scores[seed_indices].to(dtype=torch.float32)
+        if self.label_mode == LabelMode.SINGLE_LABEL:
+            top_cols = torch.argmax(zs_seeds, dim=-1).tolist()
+            correct = 0
+            for row_i, global_idx in enumerate(seed_indices):
+                pred_lbl = src_classes[int(top_cols[row_i])]
+                gt_lbls = assignments[sample_ids[global_idx]].labels
+                if gt_lbls and pred_lbl == str(gt_lbls[0]):
+                    correct += 1
+            zs_seed_acc = float(correct) / float(len(seed_indices))
+            chance = 1.0 / float(max(2, len(classes)))
+            rel = max(0.0, min(1.0, (zs_seed_acc - chance) / max(1.0 - chance, 1e-6)))
+            if zs_seed_acc < max(0.45, 2.0 * chance):
+                return float(rel * rel)
+            if len(classes) >= 20 and zs_seed_acc >= 0.45:
+                return float(min(1.5, 1.0 + 0.5 * rel))
+            return float(rel)
+
+        row_medians = zs_seeds.median(dim=-1, keepdim=True).values
+        pred_mask = zs_seeds > (row_medians + 0.05)
+        jaccards: list[float] = []
+        for row_i, global_idx in enumerate(seed_indices):
+            pred_top = [src_classes[c_i] for c_i, flag in enumerate(pred_mask[row_i].tolist()) if flag]
+            gt_lbls = assignments[sample_ids[global_idx]].labels
+            err = compute_label_set_error(
+                pred_top,
+                gt_lbls,
+                label_mode=LabelMode.MULTI_LABEL,
+                multilabel_error_metric="jaccard",
+            )
+            jaccards.append(1.0 - err)
+        mean_jaccard = float(sum(jaccards) / len(jaccards))
+        if mean_jaccard < 0.25:
+            return 0.0
+        return max(0.0, min(1.0, mean_jaccard))
+
     def _apply_zero_shot_prior(
         self,
         scores: torch.Tensor,
@@ -1158,12 +1252,14 @@ class BloomEngine:
         assignments: Mapping[str, LabelAssignment],
         classes: Sequence[str],
         zero_shot_classes: Sequence[str] | None = None,
+        zero_shot_reliability: float = 1.0,
     ) -> torch.Tensor:
         """Warm-start pool scores with FP32 temperature-scaled zero-shot prior aligned to classes."""
         if zero_shot_scores is None or not pool_indices:
             return scores
         prior_w = float(getattr(self.config, "zero_shot_prior_weight", 0.35))
-        if prior_w <= 0.0:
+        prior_w_eff = min(0.65, prior_w * max(0.0, float(zero_shot_reliability)))
+        if prior_w_eff <= 0.0:
             return scores
 
         clean_counts: dict[str, int] = {c: 0 for c in classes}
@@ -1186,13 +1282,15 @@ class BloomEngine:
         if not src_classes:
             return scores_fp32.clamp(0.0, 1.0)
 
-        w_zs = min(1.0, prior_w / float(max(1, min_clean_per_class)))
+        w_zs = min(1.0, prior_w_eff / float(max(1, min_clean_per_class)))
         zs_raw = zero_shot_scores[pool_indices].to(device=scores.device, dtype=torch.float32)
         temperature = 0.10
         if self.label_mode == LabelMode.MULTI_LABEL:
-            zs_norm = torch.sigmoid(zs_raw / temperature)
+            zs_centered = zs_raw - zs_raw.median(dim=-1, keepdim=True).values
+            zs_norm = torch.sigmoid(zs_centered / temperature)
         else:
-            zs_norm = torch.softmax(zs_raw / temperature, dim=-1)
+            zs_probs = torch.softmax(zs_raw / temperature, dim=-1)
+            zs_norm = calibrate_multiclass_probs_fp32(zs_probs) if len(src_classes) >= 2 else zs_probs
 
         if src_classes == [str(c) for c in classes]:
             zs_aligned = zs_norm
@@ -1279,7 +1377,8 @@ class BloomEngine:
         total_auto_accepted: int = 0,
         last_audit_error_rate: float | None = None,
         remaining_audit_budget: int | None = None,
-        probe_cache: dict[Any, SecondaryLinearProbe | None] | None = None,
+        probe_cache: dict[Any, Any] | None = None,
+        consecutive_low_yield_rounds: int = 0,
     ) -> dict[str, Any]:
         """Execute one Bloom round (score, cluster/filter, audit, rollback/commit, prototype update)."""
         n_total = len(sample_ids)
@@ -1329,6 +1428,7 @@ class BloomEngine:
                 "assignments": work_assignments,
                 "next_tau_sim": tau_sim,
                 "consecutive_rollbacks": consecutive_rollbacks,
+                "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
                 "rolled_back": False,
                 "new_accepted": 0,
                 "audit_reviewed": 0,
@@ -1381,6 +1481,17 @@ class BloomEngine:
             ensemble_weights=eff_ensemble_weights,
             probe_cache=probe_cache,
         )
+        zs_rel = (
+            self._estimate_zero_shot_reliability(
+                zero_shot_scores=zero_shot_scores,
+                sample_ids=sample_ids,
+                assignments=work_assignments,
+                classes=classes,
+                zero_shot_classes=zero_shot_classes,
+            )
+            if zero_shot_scores is not None
+            else 1.0
+        )
         scores = self._apply_zero_shot_prior(
             scores=scores,
             zero_shot_scores=zero_shot_scores,
@@ -1388,6 +1499,7 @@ class BloomEngine:
             assignments=work_assignments,
             classes=classes,
             zero_shot_classes=zero_shot_classes,
+            zero_shot_reliability=zs_rel,
         )
         cand_local, cand_preds, cand_confs = self._select_round_candidates(
             scores=scores,
@@ -1420,6 +1532,7 @@ class BloomEngine:
                 "assignments": work_assignments,
                 "next_tau_sim": next_tau_sim,
                 "consecutive_rollbacks": consecutive_rollbacks,
+                "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
                 "rolled_back": False,
                 "new_accepted": 0,
                 "audit_reviewed": 0,
@@ -1459,6 +1572,7 @@ class BloomEngine:
             agreement_threshold=float(getattr(self.config, "ensemble_agreement_threshold", 0.75)),
             adaptive_cluster_size=bool(getattr(self.config, "adaptive_cluster_size", True)),
             high_conf_bypass=bool(getattr(self.config, "high_conf_bypass", True)),
+            multilabel_rho=float(getattr(self.config, "multilabel_rho", 0.50)),
         )
 
         proposed_assignments: list[LabelAssignment] = []
@@ -1495,11 +1609,45 @@ class BloomEngine:
                     )
                 )
 
+        audit_min = max(0, int(getattr(self.config, "audit_min_samples", 3)))
+        cur_cov = self._compute_coverage(work_assignments, n_total)
+        if (
+            total_auto_accepted > 0
+            and cur_cov >= 0.85
+            and last_audit_error_rate is not None
+            and float(last_audit_error_rate) > self.config.eps
+            and len(proposed_assignments) < max(audit_min, int(n_total * 0.005))
+        ):
+            summary = RoundSummary(
+                round_idx=round_idx,
+                accepted_count=0,
+                unknown_count=self._count_status(work_assignments, "unknown"),
+                review_count=self._count_status(work_assignments, "review_queue"),
+                audit_error_rate=float(last_audit_error_rate),
+                rolled_back=False,
+                tau_sim_used=tau_sim,
+                coverage=cur_cov,
+            )
+            if session_store is not None:
+                session_store.log_round(summary, session_id=session_id)
+            return {
+                "summary": summary,
+                "assignments": work_assignments,
+                "next_tau_sim": tau_sim,
+                "consecutive_rollbacks": consecutive_rollbacks,
+                "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
+                "rolled_back": False,
+                "new_accepted": 0,
+                "audit_reviewed": 0,
+                "should_stop": True,
+                "stop_reason": "tail_noise_guard",
+                "ensemble_weights": eff_ensemble_weights,
+            }
+
         round_updates = proposed_assignments + review_assignments
         if session_store is not None:
             session_store.save_assignments(round_idx, round_updates, session_id=session_id)
 
-        audit_min = max(0, int(getattr(self.config, "audit_min_samples", 3)))
         audit_ratio = float(getattr(self.config, "audit_ratio", 1.0))
         budget_exhausted = remaining_audit_budget is not None and int(remaining_audit_budget) <= 0
         if (
@@ -1558,11 +1706,18 @@ class BloomEngine:
 
         if audit_error_rate > self.config.eps and not small_audit_ok:
             proposed_map = {item.sample_id: item for item in proposed_assignments}
+            audit_metric = getattr(self.config, "multilabel_audit_metric", "jaccard")
             bad_cids = {
                 sid_to_cid.get(item.sample_id, -1)
                 for item in reviewed_list
                 if item.sample_id in proposed_map
-                and set(item.labels) != set(proposed_map[item.sample_id].labels)
+                and compute_label_set_error(
+                    proposed_map[item.sample_id].labels,
+                    item.labels,
+                    label_mode=self.label_mode,
+                    multilabel_error_metric=audit_metric,
+                )
+                >= 0.5
             }
             all_cids = {sid_to_cid.get(item.sample_id, -1) for item in proposed_assignments}
             clean_cids = all_cids - bad_cids
@@ -1668,6 +1823,7 @@ class BloomEngine:
                     "assignments": work_assignments,
                     "next_tau_sim": next_tau_sim,
                     "consecutive_rollbacks": next_rollbacks,
+                    "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
                     "rolled_back": False,
                     "new_accepted": accepted_count,
                     "audit_reviewed": audit_reviewed_count,
@@ -1740,6 +1896,7 @@ class BloomEngine:
                 "assignments": work_assignments,
                 "next_tau_sim": next_tau_sim,
                 "consecutive_rollbacks": new_rollbacks,
+                "consecutive_low_yield_rounds": consecutive_low_yield_rounds,
                 "rolled_back": True,
                 "new_accepted": 0,
                 "audit_reviewed": len(kept_reviewed),
@@ -1817,12 +1974,21 @@ class BloomEngine:
         )
         new_ratio = accepted_count / max(1, n_total)
         can_lower_more = tau_sim > float(self.config.tau_min) and next_tau_sim < tau_sim
+        max_low_yield = int(getattr(self.config, "max_low_yield_rounds", 2))
+        if total_auto_accepted > 0 and summary.coverage >= 0.50 and new_ratio < self.config.delta:
+            next_low_yield = consecutive_low_yield_rounds + 1
+        else:
+            next_low_yield = 0
+
         if not remaining_pool:
             should_stop = True
             stop_reason: str | None = "pool_exhausted"
         elif new_ratio < self.config.delta and not can_lower_more:
             should_stop = True
             stop_reason = "delta_convergence"
+        elif max_low_yield > 0 and next_low_yield >= max_low_yield:
+            should_stop = True
+            stop_reason = "low_yield_convergence"
         else:
             should_stop = False
             stop_reason = None
@@ -1832,6 +1998,7 @@ class BloomEngine:
             "assignments": work_assignments,
             "next_tau_sim": next_tau_sim,
             "consecutive_rollbacks": 0,
+            "consecutive_low_yield_rounds": next_low_yield,
             "rolled_back": False,
             "new_accepted": accepted_count,
             "audit_reviewed": audit_reviewed_count,
@@ -1980,19 +2147,44 @@ class BloomEngine:
                             getattr(self.config, "ensemble_calibrate_confidence", True)
                         ),
                     )
+                if zero_shot_scores is not None:
+                    zs_rel_init = self._estimate_zero_shot_reliability(
+                        zero_shot_scores=zero_shot_scores,
+                        sample_ids=sample_ids,
+                        assignments=assignments,
+                        classes=banks[0].classes,
+                        zero_shot_classes=zero_shot_classes,
+                    )
+                    init_scores = self._apply_zero_shot_prior(
+                        scores=init_scores,
+                        zero_shot_scores=zero_shot_scores,
+                        pool_indices=unlabeled_indices,
+                        assignments=assignments,
+                        classes=banks[0].classes,
+                        zero_shot_classes=zero_shot_classes,
+                        zero_shot_reliability=zs_rel_init,
+                    )
+                eff_cal_quantile = (
+                    min(float(self.config.calibrate_quantile), 0.50)
+                    if self.label_mode == LabelMode.MULTI_LABEL
+                    else float(self.config.calibrate_quantile)
+                )
                 init_tau_sim, eff_tau_margin = calibrate_tau_thresholds(
                     init_scores,
                     tau_min=float(self.config.tau_min),
                     tau_max=float(self.config.tau_max),
-                    target_quantile=float(self.config.calibrate_quantile),
+                    target_quantile=eff_cal_quantile,
                     tau_margin=float(self.config.tau_margin),
                     label_mode=self.label_mode.value,
                 )
+                if self.label_mode == LabelMode.MULTI_LABEL:
+                    init_tau_sim = min(init_tau_sim, max(float(self.config.tau_min), 0.55))
 
         rounds: list[RoundSummary] = []
         tau_sim = float(init_tau_sim)
         consecutive_rollbacks = 0
-        probe_cache: dict[Any, SecondaryLinearProbe | None] = {}
+        consecutive_low_yield_rounds = 0
+        probe_cache: dict[Any, Any] = {}
         min_accepted_tau_sim: float | None = None
         total_auto_accepted = 0
         last_audit_error_rate: float | None = None
@@ -2036,11 +2228,13 @@ class BloomEngine:
                 last_audit_error_rate=last_audit_error_rate,
                 remaining_audit_budget=remaining_budget,
                 probe_cache=probe_cache,
+                consecutive_low_yield_rounds=consecutive_low_yield_rounds,
             )
             assignments = step_res["assignments"]
             rounds.append(step_res["summary"])
             tau_sim = float(step_res["next_tau_sim"])
             consecutive_rollbacks = int(step_res["consecutive_rollbacks"])
+            consecutive_low_yield_rounds = int(step_res.get("consecutive_low_yield_rounds", 0))
             last_stop_reason = step_res.get("stop_reason")
             if step_res.get("ensemble_weights") is not None:
                 learned_ensemble_weights = list(step_res["ensemble_weights"])
@@ -2098,6 +2292,17 @@ class BloomEngine:
                     ensemble_weights=eff_w,
                     probe_cache=probe_cache,
                 )
+                rec_zs_rel = (
+                    self._estimate_zero_shot_reliability(
+                        zero_shot_scores=zero_shot_scores,
+                        sample_ids=sample_ids,
+                        assignments=assignments,
+                        classes=classes,
+                        zero_shot_classes=zero_shot_classes,
+                    )
+                    if zero_shot_scores is not None
+                    else 1.0
+                )
                 rec_scores = self._apply_zero_shot_prior(
                     scores=rec_scores,
                     zero_shot_scores=zero_shot_scores,
@@ -2105,6 +2310,7 @@ class BloomEngine:
                     assignments=assignments,
                     classes=classes,
                     zero_shot_classes=zero_shot_classes,
+                    zero_shot_reliability=rec_zs_rel,
                 )
                 rec_tau = max(
                     float(self.config.tau_min),

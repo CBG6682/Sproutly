@@ -33,6 +33,7 @@ from Benchmark.ablation import run_ablation
 from Benchmark.baselines import (
     SUPPORTED_BASELINES,
     BaselineRunner,
+    _normalize_cost_curve_on_domain,
     sample_k_seeds,
 )
 from Sproutly.Core.hardware import HardwareProfile, detect_hardware, resolve_amp_dtype
@@ -45,6 +46,7 @@ from Sproutly.Data.importers import (
     import_tabular,
 )
 from Sproutly.Engine.bloom_loop import SecondaryLinearProbe
+from Sproutly.Engine.evaluator import compute_cost_curve_auc
 from Sproutly.Models.text_backbone import TfidfSvdTextBackbone, TinySyntheticTextEncoder
 from Sproutly.Models.vision_backbone import TinySyntheticViT
 from Sproutly.Tasks.image_cls import ImageClassificationTask
@@ -52,7 +54,7 @@ from Sproutly.Tasks.text_cls import TextClassificationTask
 from Sproutly.Utils.hf_hub import HFHubManager
 from Sproutly.Utils.repro import load_yaml_config, seed_everything
 from Sproutly.Utils.secrets import get_hf_token
-from Sproutly.Utils.visualize import plot_benchmark_comparison
+from Sproutly.Utils.visualize import plot_ablation_summary, plot_benchmark_comparison
 from Sproutly.cli import build_synthetic_smoke_dataset
 
 _DEFAULT_BENCHMARK_DATASETS: dict[str, list[str]] = {
@@ -424,7 +426,36 @@ def _aggregate_summary(raw_df: pd.DataFrame) -> pd.DataFrame:
             entry[f"{col}_std"] = std_val
             entry[f"{col}_mean_std"] = f"{mean_val:.4f} ± {std_val:.4f}"
         flat_rows.append(entry)
-    return pd.DataFrame(flat_rows)
+    summary_df = pd.DataFrame(flat_rows)
+    if summary_df.empty:
+        return summary_df
+
+    # Compute cross-k budget_curve_auc per (dataset, method) on each dataset's shared cost domain.
+    if "human_cost_mean" in summary_df.columns and "accuracy_mean" in summary_df.columns:
+        has_dataset = "dataset" in summary_df.columns
+        partitions = (
+            list(summary_df.groupby("dataset", sort=False))
+            if has_dataset
+            else [(None, summary_df)]
+        )
+        auc_map: dict[tuple[str | None, str], float] = {}
+        for ds_name, ds_df in partitions:
+            ds_key = str(ds_name) if has_dataset else None
+            domain_min = float(ds_df["human_cost_mean"].min())
+            domain_max = float(ds_df["human_cost_mean"].max())
+            for method, m_df in ds_df.groupby("method", sort=False):
+                norm_c, norm_a = _normalize_cost_curve_on_domain(
+                    m_df["human_cost_mean"].tolist(),
+                    m_df["accuracy_mean"].tolist(),
+                    domain_min,
+                    domain_max,
+                )
+                auc_map[(ds_key, str(method))] = float(compute_cost_curve_auc(norm_c, norm_a))
+        summary_df["budget_curve_auc"] = [
+            auc_map[(str(r["dataset"]) if has_dataset else None, str(r["method"]))]
+            for _, r in summary_df.iterrows()
+        ]
+    return summary_df
 
 
 def _load_benchmark_datasets(cfg_dict: Mapping[str, Any]) -> dict[str, list[str]]:
@@ -798,6 +829,7 @@ def _load_benchmark_dataset(
                                 split=resolved_split,
                                 subset=None,
                                 data_files=spec_data_files,
+                                verification_mode="no_checks",
                                 modality=modality,
                                 image_col=image_col,
                                 text_col=spec_text_col,
@@ -813,8 +845,13 @@ def _load_benchmark_dataset(
                             break
                         except ImportError:
                             raise
-                        except Exception:
-                            pass
+                        except Exception as data_files_exc:
+                            warnings.warn(
+                                f"data_files fast-load failed for '{hf_id}': {data_files_exc}; "
+                                "falling back to full subset.",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                     samples, ground_truth = import_hf_dataset(
                         hf_id,
                         split=resolved_split,
@@ -1516,6 +1553,7 @@ def run_benchmark(
         )
         timing_metrics["ensemble_infer_peak_vram_mb"] = float(max_ensemble_infer_vram)
         timing_metrics["clip_infer_peak_vram_mb"] = float(clip_infer_vram)
+        timing_metrics["zero_shot_infer_peak_vram_mb"] = float(clip_infer_vram)
         timing_by_dataset[ds_label] = timing_metrics
         print(
             f"[benchmark] [{ds_item}] timing_vram: done ({time.perf_counter() - t_stage:.1f}s)",
@@ -1657,9 +1695,14 @@ def run_benchmark(
 
     ablation_df = pd.concat(ablation_frames, ignore_index=True) if ablation_frames else pd.DataFrame()
     ablation_csv_path: Path | None = None
+    ablation_plot_path: Path | None = None
     if run_ablation_study:
         ablation_csv_path = out_dir / "ablation_results.csv"
         ablation_df.to_csv(ablation_csv_path, index=False)
+        if not ablation_df.empty:
+            ablation_plot_path = plot_ablation_summary(
+                ablation_df, save_path=asset_dir / "ablation_summary.png"
+            )
 
     # Plot benchmark comparison chart into Assets/.
     plot_path = plot_benchmark_comparison(raw_df, save_path=asset_dir / "benchmark_comparison.png")
@@ -1683,6 +1726,7 @@ def run_benchmark(
             "summary_json": str(summary_json_path),
             "timing_json": str(timing_json_path),
             "ablation_csv": str(ablation_csv_path) if ablation_csv_path else None,
+            "ablation_plot": str(ablation_plot_path) if ablation_plot_path else None,
             "benchmark_plot": str(plot_path),
         },
     }

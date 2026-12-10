@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import textwrap
@@ -316,15 +317,109 @@ def plot_embedding_projection(
     return out_path
 
 
+def _plot_cost_accuracy_panel(
+    ax_cost: plt.Axes,
+    df: pd.DataFrame,
+    method_col: str,
+) -> None:
+    """Plot Accuracy vs Human Cost with mean +/- std shading across seeds."""
+    cost_col = "human_cost" if "human_cost" in df.columns else ("cost" if "cost" in df.columns else None)
+    acc_col = "accuracy" if "accuracy" in df.columns else ("macro_f1" if "macro_f1" in df.columns else None)
+    if cost_col and acc_col:
+        has_k_seeds = "k_seeds" in df.columns
+        has_multi_per_cost = (not has_k_seeds) and bool(
+            len(df) > 0 and df.groupby([method_col, cost_col], sort=False).size().max() > 1
+        )
+        group_key = "k_seeds" if has_k_seeds else (cost_col if has_multi_per_cost else None)
+
+        for name, grp in df.groupby(method_col, sort=False):
+            if group_key is not None:
+                agg_grp = (
+                    grp.groupby(group_key, sort=True)
+                    .agg(
+                        cost_mean=(cost_col, "mean"),
+                        acc_mean=(acc_col, "mean"),
+                        acc_std=(acc_col, "std"),
+                    )
+                    .reset_index()
+                )
+                x_vals = agg_grp["cost_mean"].to_numpy(dtype=float)
+                y_mean = agg_grp["acc_mean"].to_numpy(dtype=float)
+                y_std = np.nan_to_num(agg_grp["acc_std"].to_numpy(dtype=float), nan=0.0)
+                (line,) = ax_cost.plot(
+                    x_vals,
+                    y_mean,
+                    marker="o",
+                    linewidth=1.8,
+                    label=str(name),
+                )
+                if np.any(y_std > 0.0):
+                    ax_cost.fill_between(
+                        x_vals,
+                        np.clip(y_mean - y_std, 0.0, 1.0),
+                        np.clip(y_mean + y_std, 0.0, 1.0),
+                        color=line.get_color(),
+                        alpha=0.15,
+                    )
+            else:
+                grp_sorted = grp.sort_values(cost_col)
+                ax_cost.plot(
+                    grp_sorted[cost_col],
+                    grp_sorted[acc_col],
+                    marker="o",
+                    linewidth=1.8,
+                    label=str(name),
+                )
+        ax_cost.set_xlabel("Human Label Cost (queries)")
+        ax_cost.set_ylabel(acc_col.replace("_", " ").title())
+        ax_cost.legend(loc="best", fontsize=7)
+    else:
+        ax_cost.text(0.5, 0.5, "Missing cost/accuracy columns", ha="center", va="center", transform=ax_cost.transAxes)
+    ax_cost.set_title("Accuracy vs Human Cost")
+    ax_cost.grid(True, linestyle="--", alpha=0.4)
+
+
+def _plot_selective_accuracy_panel(
+    ax_sel: plt.Axes,
+    df: pd.DataFrame,
+    method_col: str,
+) -> None:
+    """Plot Selective Auto-Accuracy vs Coverage per method."""
+    agg = df.groupby(method_col, sort=False).mean(numeric_only=True)
+    plotted = False
+    for method, row in agg.iterrows():
+        cov_val = float(row.get("coverage", float("nan")))
+        auto_val = float(row.get("auto_accuracy", float("nan")))
+        if not (np.isfinite(cov_val) and np.isfinite(auto_val)):
+            continue
+        plotted = True
+        ax_sel.scatter([cov_val], [auto_val], s=65, zorder=4, label=str(method))
+        ax_sel.annotate(
+            str(method),
+            (cov_val, auto_val),
+            textcoords="offset points",
+            xytext=(5, 4),
+            fontsize=8,
+        )
+    if not plotted:
+        ax_sel.text(0.5, 0.5, "No selective accuracy data", ha="center", va="center", transform=ax_sel.transAxes)
+    ax_sel.set_xlim(0.0, 1.05)
+    ax_sel.set_ylim(0.0, 1.05)
+    ax_sel.set_xlabel("Coverage")
+    ax_sel.set_ylabel("Auto-Accuracy")
+    ax_sel.set_title("Selective Auto-Accuracy vs Coverage")
+    ax_sel.grid(True, linestyle="--", alpha=0.4)
+
+
 def plot_benchmark_comparison(
     results_df: pd.DataFrame,
     save_path: str | Path,
 ) -> Path:
-    """Plot 1x3 benchmark comparison: Accuracy vs Cost, Latency/VRAM, and Coverage."""
+    """Plot benchmark comparison (2x2 with Selective Auto-Accuracy or 1x3 fallback)."""
     out_path = _prepare_save_path(save_path, "benchmark_comparison.png")
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.8), dpi=150)
 
     if results_df is None or results_df.empty:
+        fig, axes = plt.subplots(1, 3, figsize=(15, 4.8), dpi=150)
         for ax, title in zip(axes, ["Accuracy vs Human Cost", "Latency & Peak VRAM", "Label Coverage"]):
             ax.text(0.5, 0.5, "No benchmark records", ha="center", va="center", transform=ax.transAxes)
             ax.set_title(title)
@@ -339,30 +434,28 @@ def plot_benchmark_comparison(
         df["_method"] = [f"M{i}" for i in range(len(df))]
         method_col = "_method"
 
-    # Subplot 1: Accuracy vs Human Cost
-    ax_cost = axes[0]
-    cost_col = "human_cost" if "human_cost" in df.columns else ("cost" if "cost" in df.columns else None)
-    acc_col = "accuracy" if "accuracy" in df.columns else ("macro_f1" if "macro_f1" in df.columns else None)
-    if cost_col and acc_col:
-        for name, grp in df.groupby(method_col, sort=False):
-            grp_sorted = grp.sort_values(cost_col)
-            ax_cost.plot(
-                grp_sorted[cost_col],
-                grp_sorted[acc_col],
-                marker="o",
-                linewidth=1.8,
-                label=str(name),
-            )
-        ax_cost.set_xlabel("Human Label Cost (queries)")
-        ax_cost.set_ylabel(acc_col.replace("_", " ").title())
-        ax_cost.legend(loc="best", fontsize=7)
+    has_selective = ("auto_accuracy" in df.columns) and ("coverage" in df.columns)
+    if has_selective:
+        fig, axes_2d = plt.subplots(2, 2, figsize=(13.5, 9.5), dpi=150)
+        ax_cost = axes_2d[0, 0]
+        ax_sel = axes_2d[0, 1]
+        ax_lat = axes_2d[1, 0]
+        ax_cov = axes_2d[1, 1]
     else:
-        ax_cost.text(0.5, 0.5, "Missing cost/accuracy columns", ha="center", va="center", transform=ax_cost.transAxes)
-    ax_cost.set_title("Accuracy vs Human Cost")
-    ax_cost.grid(True, linestyle="--", alpha=0.4)
+        fig, axes_1d = plt.subplots(1, 3, figsize=(15, 4.8), dpi=150)
+        ax_cost = axes_1d[0]
+        ax_sel = None
+        ax_lat = axes_1d[1]
+        ax_cov = axes_1d[2]
 
-    # Subplot 2: Latency & Peak VRAM
-    ax_lat = axes[1]
+    # Subplot 1: Accuracy vs Human Cost
+    _plot_cost_accuracy_panel(ax_cost, df, method_col)
+
+    # Subplot 2 (2x2 only): Selective Auto-Accuracy vs Coverage
+    if ax_sel is not None:
+        _plot_selective_accuracy_panel(ax_sel, df, method_col)
+
+    # Subplot 3: Latency & Peak VRAM
     agg = df.groupby(method_col, sort=False).mean(numeric_only=True)
     methods = [str(m) for m in agg.index]
     x = np.arange(len(methods))
@@ -371,6 +464,7 @@ def plot_benchmark_comparison(
         None,
     )
     vram_col = "peak_vram_mb" if "peak_vram_mb" in agg.columns else None
+    acc_col = "accuracy" if "accuracy" in agg.columns else ("macro_f1" if "macro_f1" in agg.columns else None)
 
     ax_vram = None
     if lat_col is not None:
@@ -395,8 +489,7 @@ def plot_benchmark_comparison(
     ax_lat.set_title("Step Latency & Peak VRAM")
     ax_lat.grid(True, axis="y", linestyle="--", alpha=0.4)
 
-    # Subplot 3: Coverage comparison
-    ax_cov = axes[2]
+    # Subplot 4: Coverage comparison
     cov_col = "coverage" if "coverage" in agg.columns else acc_col
     if cov_col is not None:
         ax_cov.bar(x, agg[cov_col].to_numpy(), width=0.55, color="tab:green", alpha=0.85)
@@ -410,6 +503,81 @@ def plot_benchmark_comparison(
     ax_cov.grid(True, axis="y", linestyle="--", alpha=0.4)
 
     fig.tight_layout()
+    fig.savefig(out_path, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_ablation_summary(
+    ablation_df: pd.DataFrame,
+    save_path: str | Path,
+) -> Path:
+    """Plot grouped bar charts summarizing ablation factors across accuracy, coverage, and auto-accuracy."""
+    out_path = _prepare_save_path(save_path, "ablation_summary.png")
+    required_cols = {"factor", "value", "accuracy"}
+    if ablation_df is None or ablation_df.empty or not required_cols.issubset(set(ablation_df.columns)):
+        fig, ax = plt.subplots(1, 1, figsize=(8.0, 4.5), dpi=150)
+        ax.text(0.5, 0.5, "No ablation records", ha="center", va="center", transform=ax.transAxes)
+        ax.set_title("Ablation Summary")
+        fig.tight_layout()
+        fig.savefig(out_path, bbox_inches="tight")
+        plt.close(fig)
+        return out_path
+
+    df = ablation_df.copy()
+    factors = [str(f) for f in df["factor"].astype(str).unique()]
+    n_factors = len(factors)
+    n_cols = min(4, max(1, n_factors))
+    n_rows = int(math.ceil(n_factors / n_cols))
+
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(4.2 * n_cols, 3.6 * n_rows), dpi=150)
+    axes_flat = list(np.atleast_1d(axes).ravel())
+
+    metrics = ["accuracy"]
+    if "coverage" in df.columns:
+        metrics.append("coverage")
+    if "auto_accuracy" in df.columns:
+        metrics.append("auto_accuracy")
+    metric_colors = {
+        "accuracy": "tab:blue",
+        "coverage": "tab:green",
+        "auto_accuracy": "tab:orange",
+    }
+
+    bar_width = 0.8 / max(1, len(metrics))
+    for idx, factor_name in enumerate(factors):
+        ax = axes_flat[idx]
+        sub = df[df["factor"].astype(str) == factor_name].copy()
+        sub["_val_str"] = sub["value"].astype(str)
+        agg = sub.groupby("_val_str", sort=False).mean(numeric_only=True)
+        vals = [str(v) for v in agg.index]
+        x = np.arange(len(vals), dtype=float)
+        offsets = (np.arange(len(metrics), dtype=float) - 0.5 * (len(metrics) - 1)) * bar_width
+
+        for m_idx, metric in enumerate(metrics):
+            y_vals = np.nan_to_num(agg[metric].to_numpy(dtype=float), nan=0.0)
+            ax.bar(
+                x + offsets[m_idx],
+                y_vals,
+                width=bar_width,
+                label=metric.replace("_", " ").title(),
+                color=metric_colors.get(metric, None),
+                alpha=0.88,
+            )
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(vals, rotation=20, ha="right", fontsize=8)
+        ax.set_ylim(0.0, 1.08)
+        ax.set_title(factor_name, fontsize=10)
+        ax.grid(True, axis="y", linestyle="--", alpha=0.35)
+        if idx == 0:
+            ax.legend(loc="best", fontsize=7)
+
+    for ax in axes_flat[n_factors:]:
+        ax.axis("off")
+
+    fig.suptitle("Ablation Study Summary", fontsize=12, fontweight="bold")
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.96])
     fig.savefig(out_path, bbox_inches="tight")
     plt.close(fig)
     return out_path

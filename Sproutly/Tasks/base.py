@@ -105,6 +105,8 @@ class TaskPlugin(ABC):
                 boundary_ratio=cfg.audit_boundary_ratio,
                 seed=cfg.seed,
                 rollback_error_mode=cfg.audit_error_mode,
+                label_mode=self.label_mode,
+                multilabel_error_metric=cfg.multilabel_audit_metric,
             )
         else:
             active_auditor = auditor

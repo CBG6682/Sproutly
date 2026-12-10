@@ -105,6 +105,8 @@ def _evaluate_bloom_variant(
         boundary_ratio=cfg.audit_boundary_ratio,
         seed=seed,
         rollback_error_mode=cfg.audit_error_mode,
+        label_mode=label_mode,
+        multilabel_error_metric=cfg.multilabel_audit_metric,
     )
 
     engine = BloomEngine(config=cfg, label_mode=label_mode)

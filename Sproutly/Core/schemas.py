@@ -38,6 +38,7 @@ _VALID_SCORING_MODES = ("max", "centroid_max")
 _VALID_CLUSTER_BACKENDS = ("auto", "hdbscan", "kmeans")
 _VALID_ENSEMBLE_MODES = ("softmax", "vote", "concat")
 _VALID_ROLLBACK_MODES = ("round", "cluster_soft")
+_VALID_MULTILABEL_AUDIT_METRICS = ("exact", "jaccard", "f1")
 
 
 @dataclass
@@ -211,6 +212,12 @@ class BloomConfig:
     adaptive_probe_weight: bool = True
     probe_weight_max: float = 0.60
     audit_min_samples: int = 3
+    multilabel_audit_metric: Literal["exact", "jaccard", "f1"] = "jaccard"
+    multilabel_rho: float = 0.50
+    multilabel_probe_weight_max: float = 0.80
+    max_low_yield_rounds: int = 2
+    probe_refit_min_growth: float = 0.10
+    adaptive_zero_shot_prior: bool = True
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.tau_min <= self.tau_sim <= self.tau_max <= 1.0):
@@ -295,6 +302,22 @@ class BloomConfig:
             raise ValueError("max_probe_train_samples must be >= 10.")
         if not (0.0 <= float(self.cold_start_soft_rollback_max_err) <= 1.0):
             raise ValueError("cold_start_soft_rollback_max_err must be in [0.0, 1.0].")
+        if self.multilabel_audit_metric not in _VALID_MULTILABEL_AUDIT_METRICS:
+            raise ValueError(
+                f"Invalid multilabel_audit_metric '{self.multilabel_audit_metric}'. "
+                f"Expected one of {_VALID_MULTILABEL_AUDIT_METRICS}."
+            )
+        if not (0.0 <= float(self.multilabel_rho) <= 1.0):
+            raise ValueError("multilabel_rho must be in [0.0, 1.0].")
+        if not (0.0 <= float(self.probe_weight) <= float(self.multilabel_probe_weight_max) <= 1.0):
+            raise ValueError(
+                "probe_weight and multilabel_probe_weight_max must satisfy "
+                "0.0 <= probe_weight <= multilabel_probe_weight_max <= 1.0."
+            )
+        if int(self.max_low_yield_rounds) < 0:
+            raise ValueError("max_low_yield_rounds must be >= 0.")
+        if not (0.0 <= float(self.probe_refit_min_growth) <= 1.0):
+            raise ValueError("probe_refit_min_growth must be in [0.0, 1.0].")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
