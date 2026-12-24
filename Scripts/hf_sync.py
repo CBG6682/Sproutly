@@ -4,7 +4,7 @@ Usage: python Scripts/hf_sync.py upload --repo user/name [--type model] [--paths
 Token lookup: env HF_TOKEN -> Kaggle secret HF_TOKEN -> Colab userdata HF_TOKEN. Never printed.
 Layout produced: Runs/Run_NNN/<files>, DONE.json is uploaded LAST (marker for agent: run finished).
 """
-import argparse, json, os, re, subprocess, sys, time
+import argparse, fnmatch, json, os, re, subprocess, sys, tempfile, time
 
 
 def get_token():
@@ -13,14 +13,19 @@ def get_token():
         return tok
     try:
         from kaggle_secrets import UserSecretsClient
-        return UserSecretsClient().get_secret("HF_TOKEN")
+        tok = UserSecretsClient().get_secret("HF_TOKEN")
+        if tok:
+            return tok
     except Exception:
         pass
     try:
         from google.colab import userdata
-        return userdata.get("HF_TOKEN")
+        tok = userdata.get("HF_TOKEN")
+        if tok:
+            return tok
     except Exception:
-        sys.exit("HF_TOKEN not found (env / Kaggle secret / Colab secret)")
+        pass
+    sys.exit("HF_TOKEN not found (env / Kaggle secret / Colab secret)")
 
 
 def collect_env():
@@ -55,33 +60,62 @@ def main():
     ap.add_argument("--note", default="")
     a = ap.parse_args()
 
-    from huggingface_hub import HfApi
+    from huggingface_hub import CommitOperationAdd, HfApi
     api = HfApi(token=get_token())
     run = a.run or next_run(api, a.repo, a.type)
+    ignore_pats = ["*.pt", "*.pth", "*.ckpt", "*.safetensors", "*.bin"]
+    ops = []
+    seen_paths = set()
+
+    def add_op(path_in_repo, file_path):
+        if path_in_repo in seen_paths:
+            return
+        seen_paths.add(path_in_repo)
+        ops.append(CommitOperationAdd(path_in_repo=path_in_repo, path_or_fileobj=file_path))
+
     for p in a.paths:
         if not os.path.exists(p):
             continue
+        norm_p = os.path.normpath(p).replace(os.sep, "/").lstrip("/")
+        if norm_p.startswith("./"):
+            norm_p = norm_p[2:]
+        if norm_p in ("", ".") or ".." in norm_p.split("/"):
+            continue
         if os.path.isdir(p):
-            api.upload_folder(repo_id=a.repo, repo_type=a.type, folder_path=p, path_in_repo="Runs/%s/%s" % (run, os.path.basename(p)),
-                              ignore_patterns=["*.pt", "*.pth", "*.ckpt", "__pycache__/*"], commit_message="run: %s %s" % (run, p))
+            for dp, dns, fns in os.walk(p):
+                dns[:] = sorted(d for d in dns if d != "__pycache__")
+                for fn in sorted(fns):
+                    if any(fnmatch.fnmatch(fn, pat) for pat in ignore_pats):
+                        continue
+                    full = os.path.join(dp, fn)
+                    rel = os.path.relpath(full, p).replace(os.sep, "/")
+                    add_op(f"Runs/{run}/{norm_p}/{rel}", full)
         else:
-            api.upload_file(repo_id=a.repo, repo_type=a.type, path_or_fileobj=p, path_in_repo="Runs/%s/%s" % (run, os.path.basename(p)))
-    for f in os.listdir("."):  # root-level result files (executed notebook, wheels, reports)
-        if f.endswith((".ipynb", ".whl", ".ncu-rep", ".csv")):
-            api.upload_file(repo_id=a.repo, repo_type=a.type, path_or_fileobj=f, path_in_repo="Runs/%s/%s" % (run, f))
-    import tempfile
+            add_op(f"Runs/{run}/{norm_p}", p)
+    for f in sorted(os.listdir(".")):  # root-level result files (executed notebook, wheels, reports)
+        if os.path.isfile(f) and f.endswith((".ipynb", ".whl", ".ncu-rep", ".csv")):
+            add_op(f"Runs/{run}/{f}", f)
     with tempfile.TemporaryDirectory() as tmpdir:
         env = collect_env()
         env_path = os.path.join(tmpdir, "env.json")
         with open(env_path, "w") as f:
             json.dump(env, f, indent=1)
-        api.upload_file(repo_id=a.repo, repo_type=a.type, path_or_fileobj=env_path, path_in_repo="Runs/%s/env.json" % run)
-        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
-        done = {"run": run, "time": time.strftime("%F %T"), "commit": commit, "note": a.note}
+        ops.append(CommitOperationAdd(
+            path_in_repo=f"Runs/{run}/env.json",
+            path_or_fileobj=env_path,
+        ))
+        api.create_commit(
+            repo_id=a.repo,
+            repo_type=a.type,
+            operations=ops,
+            commit_message=f"run: {run}",
+        )
+        # Upload DONE.json strictly last as the completion marker
+        done = {"run": run, "time": time.strftime("%F %T"), "commit": env["commit"], "note": a.note}
         done_path = os.path.join(tmpdir, "DONE.json")
         with open(done_path, "w") as f:
             json.dump(done, f)
-        api.upload_file(repo_id=a.repo, repo_type=a.type, path_or_fileobj=done_path, path_in_repo="Runs/%s/DONE.json" % run)
+        api.upload_file(repo_id=a.repo, repo_type=a.type, path_or_fileobj=done_path, path_in_repo=f"Runs/{run}/DONE.json")
     print("uploaded", run)
 
 
